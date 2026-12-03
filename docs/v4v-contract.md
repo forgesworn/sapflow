@@ -269,6 +269,20 @@ content-type: application/json
 | Recording finished | `{"event":"recordSegmentComplete","path":"live/<eventId>","segmentPath":"/recordings/live/<eventId>/<unix-start>.mp4","segmentDuration":"3723.5","recordingState":"finalised","recordingReason":null}` |
 | While live, every `SAPFLOW_HEALTH_INTERVAL` (sapflow only; default 30 s) | `{"event":"health","path":"live/<eventId>","health":{"bitrateKbps":2620,"keyframeIntervalMs":1000,"audio":true,"breaks":0,"transportDropped":0}}` |
 
+Both legacy and scoped recording completions may carry `recordingGaps`, for
+example `[{"atMs":8000,"skippedMs":null}]`. Each entry gives the resume
+position on the standalone MP4 timeline. `skippedMs` gives the source media
+time removed by a forward rebase after transport damage. It is `null` when
+the input clock cannot be compared, including after a reconnect. A gap the
+muxer covered by holding the picture requires no timeline correction.
+
+Entries are in ascending order and limited to 32. An unknown entry also
+covers any suffix the writer could not track within that limit. The outbox
+preserves the timeline when resending a finished recording. A crash before
+finalisation can still leave playable fragments, whose gap map cannot be
+recovered from their output timestamps alone. An absent field means there is
+no timeline report.
+
 v4v reads `health.bitrateKbps` (Studio's bitrate and its lagging and
 unstable thresholds) and leaves the stage's status alone for an event name
 it does not know. It works out the keyframe interval from the playlist
@@ -341,8 +355,8 @@ while encoders connect:
 - A file that was finished, but whose callback was never delivered (v4v was
   down, the stop deadline passed, the queue was full), gets the callback it
   had, byte for byte: the same `recordingState`, `recordingReason`,
-  `segmentDuration`, `segmentPath` and, for a scoped recording, identity and
-  `eventSequence`.
+  `segmentDuration`, `segmentPath`, optional `recordingGaps` and, for a
+  scoped recording, identity and `eventSequence`.
 - A file whose writer never finished (SIGKILL, OOM kill, crash, power cut,
   or a stop whose deadline came first) gets `recordingState: "incomplete"`
   with `recordingReason: "server-interrupted"` and, as `segmentDuration`,
@@ -355,13 +369,14 @@ while encoders connect:
 - A file that has gone, or is older than `SAPFLOW_RECORD_DELETE_AFTER`, is
   not reported, and what it owed is forgotten.
 
-Each owed callback is stored with a format version. This sapflow writes
-version 1 and also reads version 2, which is version 1 with fields added
+Each owed callback is stored with a format version. Entries with a gap map
+use version 2 and entries without one use version 1. Version 2 can add fields
 that a reader may leave out. That matters after a rollback: an entry a newer
 sapflow left in version 2 is reported by this one with the fields it knows
 (the same `recordingState`, `recordingReason`, `segmentDuration`,
-`segmentPath` and identity) and without what the newer sapflow added. Until
-v4v answers 2xx the entry stays on disk exactly as it was written, so the
+`segmentPath`, identity and any gap map it understands) and without fields
+it does not recognise. Until v4v answers 2xx the entry stays on disk as
+written, so the
 newer sapflow, started again, still reports all of it. This is the one case
 where a resend can differ from the body first sent: a callback the newer
 sapflow had already sent, and v4v had not answered, comes again without the

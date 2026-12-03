@@ -202,8 +202,35 @@ pub struct Part {
     /// Whether the part can be decoded independently (`INDEPENDENT=YES`): a
     /// video keyframe, or complete audio-only AAC frames or Opus packets.
     pub independent: bool,
+    /// The first sealed part after a cut that rebased the media clock.
+    pub recording_cut: Option<RecordingCut>,
     /// The part's `moof` + `mdat` fragment.
     pub data: Bytes,
+}
+
+/// A file-timeline boundary produced by a muxer clock rebase.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordingCut {
+    /// Resumed presentation time in the muxer's 90 kHz clock.
+    pub pts_90khz: u64,
+    /// Media time removed by a forward rebase after reported transport damage.
+    /// Across other cuts, continuity of the input clock is unverified.
+    pub skipped: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rebase {
+    end: i64,
+    continuous_clock: bool,
+}
+
+impl Rebase {
+    fn unknown(end: i64) -> Self {
+        Self {
+            end,
+            continuous_clock: false,
+        }
+    }
 }
 
 /// Immutable segment bytes in fragment order, sharing each part's allocation.
@@ -611,7 +638,8 @@ pub struct Muxer {
     /// output time carries on where the last segment ended.
     offset: i64,
     /// After a break: the output time the next keyframe is moved to.
-    rebase_to: Option<i64>,
+    rebase_to: Option<Rebase>,
+    recording_cut: Option<RecordingCut>,
     /// The latest presentation end of any video frame placed so far, in
     /// output time. A resuming keyframe is never presented before it.
     presented_end: Option<i64>,
@@ -817,6 +845,7 @@ impl Muxer {
             target: None,
             offset: duration_to_ticks(START_OFFSET, VIDEO_TIMESCALE),
             rebase_to: None,
+            recording_cut: None,
             presented_end: None,
             audio_floor: 0,
             discontinuity_next: false,
@@ -875,6 +904,7 @@ impl Muxer {
             target,
             offset,
             rebase_to,
+            recording_cut,
             presented_end,
             audio_floor,
             discontinuity_next,
@@ -984,7 +1014,7 @@ impl Muxer {
              {tagged:?} {retained:?} \
              {parts_released_early} {segments_released_early} {next_segment:?} \
              {part:?} {next_part_id} \
-             {timing:?} {learning:?} {target:?} {offset} {rebase_to:?} \
+             {timing:?} {learning:?} {target:?} {offset} {rebase_to:?} {recording_cut:?} \
              {presented_end:?} {audio_floor} {discontinuity_next} \
              {discontinuity_sequence} {breaks} {hold_gap} {window_byte_capped} \
              {last_frame_ticks:?} {:?} {open_at_keyframe} {late_audio:?} {late_lost:?} {late_dropped} {part_tags_floor:?} \
@@ -1419,6 +1449,7 @@ impl Muxer {
     fn check_video_entry_admission(&self, dts: i64, sync: bool) -> Result<(), MuxError> {
         let next_dts = if self.pending_video.is_none() && self.next_segment.is_none() {
             self.rebase_to
+                .map(|rebase| rebase.end)
                 .unwrap_or_else(|| dts.saturating_add(self.offset))
         } else {
             dts.saturating_add(self.offset)
@@ -1499,10 +1530,8 @@ impl Muxer {
         let mut dts = dts.saturating_add(self.offset);
         if self.pending_video.is_none() && self.next_segment.is_none() {
             // The keyframe that resumes the stream after a break.
-            if let Some(end) = self.rebase_to.take() {
-                let to = self.resume_at(end, cts);
-                self.rebase(dts, to);
-                dts = to;
+            if let Some(rebase) = self.rebase_to.take() {
+                dts = self.resume_video(rebase, dts, cts);
             }
         }
         let mut next = Pending {
@@ -1530,7 +1559,7 @@ impl Muxer {
         let held = self.holds_gap(hold_gap, cur.dts, next.dts, next.sync);
         if (next.dts - cur.dts).abs() > BREAK_GAP && !held {
             let end = cur.dts;
-            return self.break_stream(end, next, now);
+            return self.break_stream(end, next, now, false);
         }
         if next.dts < cur.dts {
             next.dts = cur.dts;
@@ -1547,7 +1576,7 @@ impl Muxer {
             && next_dts - seg.start_dts > t.limit_ticks()
         {
             let end = current_dts;
-            return self.break_stream(end, next, now);
+            return self.break_stream(end, next, now, held);
         }
         if held && next_dts - current_dts > BREAK_GAP {
             // Not a break, so nothing else says the picture stood still.
@@ -1622,6 +1651,7 @@ impl Muxer {
         end: i64,
         next: Pending,
         now: SystemTime,
+        continuous_clock: bool,
     ) -> Result<Update, MuxError> {
         self.pending_video = None;
         if self.timing.is_none() {
@@ -1640,14 +1670,16 @@ impl Muxer {
             "media broke off (stall, late keyframe or jump in time); new segment from the next keyframe, marked as a discontinuity"
         );
         let (closed, end) = self.close_run(end, now)?;
+        let rebase = Rebase {
+            end,
+            continuous_clock,
+        };
         if next.sync {
             let mut next = next;
-            let to = self.resume_at(end, next.cts);
-            self.rebase(next.dts, to);
-            next.dts = to;
+            next.dts = self.resume_video(rebase, next.dts, next.cts);
             self.pending_video = Some(next);
         } else {
-            self.rebase_to = Some(end);
+            self.rebase_to = Some(rebase);
         }
         Ok(Update {
             part: closed,
@@ -1707,7 +1739,7 @@ impl Muxer {
                 Err(_) if self.fragment_refused => return self.interrupt_refused(now),
                 Err(_) => (false, end, true),
             };
-            self.rebase_to = Some(end);
+            self.rebase_to = Some(Rebase::unknown(end));
             return Update {
                 part: closed,
                 segment: closed,
@@ -1722,7 +1754,7 @@ impl Muxer {
             // The audio carried for the keyframe's part has no part now.
             let mut media_loss = false;
             if let Some(end) = self.cut_end.take() {
-                self.rebase_to = Some(end);
+                self.rebase_to = Some(Rebase::unknown(end));
                 media_loss = !self.carried_audio.is_empty();
                 self.carried_audio.clear();
             }
@@ -1758,7 +1790,7 @@ impl Muxer {
             Err(_) if self.fragment_refused => return self.interrupt_refused(now),
             Err(_) => (false, end, true),
         };
-        self.rebase_to = Some(end);
+        self.rebase_to = Some(Rebase::unknown(end));
         // A clock that carries on past a gap too long to hold: its audio
         // stamped before the next keyframe can still arrive, and has no
         // part to join once the next run is rebased. It is counted.
@@ -2131,7 +2163,7 @@ impl Muxer {
             .filter(|segment| !segment.parts.is_empty())
             .map(|segment| segment.media_end);
         let closed = if let Some(end) = end {
-            self.rebase_to = Some(end);
+            self.rebase_to = Some(Rebase::unknown(end));
             self.note_run_end();
             self.rotate_segment(end, now, false).is_ok()
         } else {
@@ -2192,6 +2224,28 @@ impl Muxer {
     fn resume_at(&self, end: i64, cts: i32) -> i64 {
         self.presented_end
             .map_or(end, |presented| end.max(presented - i64::from(cts)))
+    }
+
+    fn resume_video(&mut self, rebase: Rebase, from: i64, cts: i32) -> i64 {
+        let to = self.resume_at(rebase.end, cts);
+        let skipped = (rebase.continuous_clock && from >= to)
+            .then(|| ticks_to_duration(from.saturating_sub(to), VIDEO_TIMESCALE));
+        self.note_recording_cut(to.saturating_add(i64::from(cts)), skipped);
+        self.rebase(from, to);
+        to
+    }
+
+    fn note_recording_cut(&mut self, pts: i64, skipped: Option<Duration>) {
+        // If another cut happens before this run ever seals a part, keep
+        // the next real resume position, but the missing span is uncertain.
+        self.recording_cut = u64::try_from(pts).ok().map(|pts_90khz| RecordingCut {
+            pts_90khz,
+            skipped: if self.recording_cut.is_some() {
+                None
+            } else {
+                skipped
+            },
+        });
     }
 
     /// Moves output time so that input now at output `from` lands at `to`.
@@ -2378,7 +2432,7 @@ impl Muxer {
                 // rebase or this timestamp puts it.
                 let at = match (discontinuous, self.rebase_to) {
                     (true, _) => self.audio_end.ok_or(MuxError::Timestamp)?,
-                    (false, Some(at)) => at,
+                    (false, Some(rebase)) => rebase.end,
                     (false, None) => pts.checked_add(self.offset).ok_or(MuxError::Timestamp)?,
                 };
                 if at < 0 {
@@ -2433,7 +2487,9 @@ impl Muxer {
             }
         }
         if self.audio_run.is_none() {
-            self.rebase_to = None;
+            if self.rebase_to.take().is_some() {
+                self.note_recording_cut(at, None);
+            }
             self.audio_run = Some(AudioRun {
                 input_origin: pts,
                 samples: 0,
@@ -2612,12 +2668,15 @@ impl Muxer {
             }
         }
         if self.audio_run.is_none() {
-            let at = self
-                .rebase_to
-                .take()
+            let rebase = self.rebase_to.take();
+            let at = rebase
+                .map(|rebase| rebase.end)
                 .unwrap_or(pts.checked_add(self.offset).ok_or(MuxError::Timestamp)?);
             if at < 0 {
                 return Err(MuxError::Timestamp);
+            }
+            if rebase.is_some() {
+                self.note_recording_cut(at, None);
             }
             let next_sample = i64::try_from(
                 (i128::from(at) * i128::from(rate) + i128::from(VIDEO_TIMESCALE) - 1)
@@ -2920,6 +2979,7 @@ impl Muxer {
             duration: ticks_to_duration(end_dts - part.start_dts, VIDEO_TIMESCALE),
             span: ticks_to_duration(next_start - part.start_dts, VIDEO_TIMESCALE),
             independent: part.independent,
+            recording_cut: self.recording_cut.take(),
             data,
         });
         if let Some(seg) = self.next_segment.as_mut() {
@@ -4846,6 +4906,11 @@ pub(crate) mod tests {
         let clean = feed_loss_gap(0, 0, false);
         let held = feed_loss_gap(305, 360, true);
         assert_eq!(held.breaks(), 0);
+        assert!(
+            all_parts(&held)
+                .iter()
+                .all(|(_, part)| part.recording_cut.is_none())
+        );
         assert_eq!(assert_clean_timeline(&held), 0);
         assert_eq!(audio_frames(&held), audio_frames(&clean));
 
@@ -4864,6 +4929,21 @@ pub(crate) mod tests {
         let m = feed_loss_gap(305, 420, true);
         assert_eq!(m.breaks(), 1);
         assert_eq!(assert_clean_timeline(&m), 1);
+        let cuts: Vec<_> = all_parts(&m)
+            .iter()
+            .filter_map(|(discontinuity, part)| part.recording_cut.map(|cut| (*discontinuity, cut)))
+            .collect();
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0].0, "first sealed part of the resumed segment");
+        let cut = cuts[0].1;
+        let resume_input_pts = 420 * 3000;
+        assert_eq!(
+            cut.skipped,
+            Some(ticks_to_duration(
+                resume_input_pts - cut.pts_90khz as i64,
+                VIDEO_TIMESCALE
+            )),
+        );
     }
 
     /// The hold covers only the next frame: a later jump still breaks, and

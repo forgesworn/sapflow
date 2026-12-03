@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generated UDP publisher ownership and decoded smoke-fixture cadence."""
+"""Generated UDP publisher, decoded cadence and A/V sync checks."""
 
 import argparse
 from fractions import Fraction
@@ -31,7 +31,7 @@ def stop(child):
         child.wait(timeout=2)
 
 
-def publish(uri, seconds, port, ffmpeg="ffmpeg", srt="srt-live-transmit", drain=2.1):
+def publish(uri, seconds, port, ffmpeg="ffmpeg", srt="srt-live-transmit", drain=2.1, source=None):
     if not 0 < seconds <= 60 or not 0 <= drain <= 3:
         raise ValueError("bounded generated publisher duration required")
     udp.check_free([port], [])
@@ -55,14 +55,18 @@ def publish(uri, seconds, port, ffmpeg="ffmpeg", srt="srt-live-transmit", drain=
             if cancelled:
                 return 130
             raise ValueError("sender exited or did not own its UDP input before deadline")
-        encoder = subprocess.Popen([
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
+        media_args = [
+            "-f", "lavfi", "-i",
             "testsrc=size=1280x720:rate=30", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000", "-t", str(seconds), "-pix_fmt", "yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-g", "30",
-            "-b:v", "2500k", "-c:a", "aac", "-b:a", "128k", "-f", "mpegts",
-            f"udp://127.0.0.1:{port}?pkt_size=1316",
-        ], stdin=subprocess.DEVNULL)
+            "-b:v", "2500k", "-c:a", "aac", "-b:a", "128k",
+        ]
+        if source is not None:
+            media_args = ["-copyts", "-i", str(source), "-map", "0", "-c", "copy", "-mpegts_copyts", "1"]
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-re", *media_args, "-f", "mpegts",
+                   f"udp://127.0.0.1:{port}?pkt_size=1316"]
+        encoder = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + seconds + 10
         while not cancelled and time.monotonic() < deadline:
             if sender.poll() is not None:
@@ -123,6 +127,73 @@ def check_media(media):
     return cadence(result.stdout)
 
 
+SYNC_FRAME = Fraction(1, 25)
+SYNC_FLASHES = (1.4, 5.4, 6.4)
+
+
+def make_sync_source(path, delay_ms):
+    # Eight quiet seconds with white flashes and audible tone onsets. Leave
+    # room at either end for the publisher and viewer to start and drain.
+    def pulses(delay):
+        return "+".join(f"between(t,{at + delay:.3f},{at + delay + 0.16:.3f})" for at in SYNC_FLASHES)
+
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=black:size=320x240:rate=25",
+        "-f", "lavfi", "-i", f"aevalsrc='0.45*sin(2*PI*880*t)*({pulses(delay_ms / 1000)})':s=48000",
+        "-t", "8", "-vf", f"drawbox=color=white:t=fill:enable='{pulses(0)}'",
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+        "-g", "25", "-sc_threshold", "0", "-c:a", "aac", "-f", "mpegts", str(path),
+    ], check=True, timeout=30)
+
+
+def marker_offsets(path):
+    # Decode with a common timestamp origin. A packet-PTS or duration check
+    # alone can miss a decodable recording that plays the wrong audio frame.
+    def inspect(track, filters):
+        flags = ["-fps_mode", "passthrough"] if track == "v" else []
+        result = subprocess.run([
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-copyts", "-i", str(path),
+            "-map", f"0:{track}:0", f"-filter:{track}", filters, *flags, "-f", "null", "-",
+        ], capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise ValueError(f"{path}: {track} marker decoding failed: {result.stderr.strip()}")
+        return result.stdout
+
+    video = inspect("v", "scale=16:16,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-")
+    audio = inspect("a", "silencedetect=n=-32dB:d=0.1,ametadata=print:key=lavfi.silence_end:file=-")
+    flashes = []
+    was_bright = False
+    for timestamp, luma in re.findall(r"pts_time:([^\s]+)\s+lavfi\.signalstats\.YAVG=([^\s]+)", video):
+        bright = float(luma) > 160
+        if bright and not was_bright:
+            flashes.append(Fraction(timestamp))
+        was_bright = bright
+    tones = [Fraction(at) for at in re.findall(r"lavfi\.silence_end=([^\s]+)", audio)]
+    if not flashes or len(flashes) != len(tones):
+        raise ValueError(f"{path}: found {len(flashes)} flashes and {len(tones)} tones")
+    return [tone - flash for flash, tone in zip(flashes, tones)]
+
+
+def check_sync_offsets(actual, expected):
+    if len(actual) != len(expected):
+        raise ValueError(f"expected {len(expected)} marker pairs, found {len(actual)}")
+    error = [received - sent for received, sent in zip(actual, expected)]
+    if any(abs(delta) > SYNC_FRAME for delta in error):
+        raise ValueError(f"A/V offset changed beyond one 25fps frame: {[round(float(d) * 1000, 1) for d in error]} ms")
+    return [round(float(delta) * 1000, 1) for delta in error]
+
+
+def check_sync(media, sources):
+    expected = []
+    for source in sources:
+        offsets = marker_offsets(source)
+        if len(offsets) != len(SYNC_FLASHES):
+            raise ValueError(f"{source}: expected {len(SYNC_FLASHES)} source marker pairs, found {len(offsets)}")
+        expected.extend(offsets)
+    return check_sync_offsets(marker_offsets(media), expected)
+
+
 def check_tcp_ports(ports):
     # Match a restarting server: permit TIME_WAIT, refuse a live listener.
     owned = []
@@ -145,15 +216,28 @@ def main():
     publisher.add_argument("--uri", required=True)
     publisher.add_argument("--seconds", type=float, required=True)
     publisher.add_argument("--port", type=udp.port_number, required=True)
+    publisher.add_argument("--source", type=Path, help="play a generated H.264/AAC TS fixture")
     media = commands.add_parser("cadence")
     media.add_argument("media", type=Path)
+    source = commands.add_parser("sync-source")
+    source.add_argument("path", type=Path)
+    source.add_argument("--delay-ms", type=int, choices=(0, 240), default=0)
+    sync = commands.add_parser("sync")
+    sync.add_argument("media", type=Path)
+    sync.add_argument("sources", type=Path, nargs="+")
     ports = commands.add_parser("ports")
     ports.add_argument("--tcp", type=udp.port_number, nargs="+", required=True)
     args = parser.parse_args()
     if args.command == "publish":
-        return publish(args.uri, args.seconds, args.port)
+        return publish(args.uri, args.seconds, args.port, source=args.source)
     if args.command == "ports":
         check_tcp_ports(args.tcp)
+        return 0
+    if args.command == "sync-source":
+        make_sync_source(args.path, args.delay_ms)
+        return 0
+    if args.command == "sync":
+        print(json.dumps({"av_offset_change_ms": check_sync(args.media, args.sources)}))
         return 0
     print(json.dumps(check_media(args.media), sort_keys=True))
     return 0
@@ -162,6 +246,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print("Smoke media: " + str(error), file=sys.stderr)
         sys.exit(1)

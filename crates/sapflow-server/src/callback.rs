@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::http_lite::{self, Endpoint, ParsedResponse};
 use crate::publish_observer::{CallbackScope, CallbackTicket, RecordingObservation};
-use crate::recording_outbox::{Outbox, OutboxEntry, ScopedIdentity};
+use crate::recording_outbox::{Outbox, OutboxEntry, RecordingGap, ScopedIdentity};
 
 const QUEUE: usize = 512;
 const MAX_BODY: usize = 16 * 1024;
@@ -294,8 +294,9 @@ impl Callbacks {
         event: StreamEvent,
         complete: bool,
         reason: Option<&str>,
+        gaps: &[RecordingGap],
     ) {
-        self.send_inner(path, event, Some((complete, reason)));
+        self.send_inner(path, event, Some((complete, reason, gaps)));
     }
 
     /// The body of a recording's completion that has an outbox entry, with
@@ -310,11 +311,12 @@ impl Callbacks {
         complete: bool,
         reason: Option<&str>,
         sequence: Option<u64>,
+        gaps: &[RecordingGap],
     ) -> Option<Bytes> {
         tracing::info!(path = %path.as_path(), event = event.name(), "stream event");
         let body = self.tx.as_ref().and_then(|_| {
             let _order = self.scope.as_ref().map(|scope| scope.event_lock());
-            self.completion(path, event, complete, reason, sequence)
+            self.completion(path, event, complete, reason, sequence, gaps)
         });
         if body.is_none() {
             if let Some(scope) = &self.scope {
@@ -362,7 +364,7 @@ impl Callbacks {
         &self,
         path: &StreamPath,
         event: StreamEvent,
-        completion: Option<(bool, Option<&str>)>,
+        completion: Option<(bool, Option<&str>, &[RecordingGap])>,
     ) {
         tracing::info!(path = %path.as_path(), event = event.name(), "stream event");
         // Allocation, sequencing and enqueue are serialised per immutable
@@ -384,7 +386,9 @@ impl Callbacks {
         }
         let body = match completion {
             None => self.body(path, &event, None).map(Bytes::from),
-            Some((complete, reason)) => self.completion(path, &event, complete, reason, None),
+            Some((complete, reason, gaps)) => {
+                self.completion(path, &event, complete, reason, None, gaps)
+            }
         };
         let Some(body) = body else {
             if let Some(scope) = &self.scope {
@@ -404,13 +408,14 @@ impl Callbacks {
         complete: bool,
         reason: Option<&str>,
         sequence: Option<u64>,
+        gaps: &[RecordingGap],
     ) -> Option<Bytes> {
         if !matches!(event, StreamEvent::RecordSegmentComplete { .. }) {
             return None;
         }
         let body = self.body(path, event, sequence)?;
         let mut body: serde_json::Value = serde_json::from_str(&body).ok()?;
-        completion_fields(body.as_object_mut()?, complete, reason)?;
+        completion_fields(body.as_object_mut()?, complete, reason, gaps)?;
         let body = serde_json::to_string(&body).ok()?;
         (body.len() <= MAX_BODY).then(|| Bytes::from(body))
     }
@@ -555,6 +560,7 @@ fn completion_fields(
     object: &mut serde_json::Map<String, serde_json::Value>,
     complete: bool,
     reason: Option<&str>,
+    gaps: &[RecordingGap],
 ) -> Option<()> {
     let state = if complete { "finalised" } else { "incomplete" };
     if object
@@ -568,12 +574,16 @@ fn completion_fields(
         "recordingReason".into(),
         if complete { None } else { reason }.into(),
     );
+    if !gaps.is_empty() {
+        object.insert("recordingGaps".into(), serde_json::to_value(gaps).ok()?);
+    }
     Some(())
 }
 
 /// A `recordSegmentComplete` body for a recording reported after a restart,
 /// built as the live one is: the same fields, and for a scoped recording the
 /// identity it had, with the sequence it reserved ([`ScopedIdentity`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_body(
     path: &StreamPath,
     segment_path: String,
@@ -582,6 +592,7 @@ pub(crate) fn completion_body(
     scoped: Option<&ScopedIdentity>,
     complete: bool,
     reason: Option<&str>,
+    gaps: &[RecordingGap],
 ) -> Option<Bytes> {
     let event = StreamEvent::RecordSegmentComplete {
         segment_path,
@@ -610,7 +621,7 @@ pub(crate) fn completion_body(
             recording_tracks,
         );
     }
-    completion_fields(object, complete, reason)?;
+    completion_fields(object, complete, reason, gaps)?;
     let body = serde_json::to_string(&body).ok()?;
     (body.len() <= MAX_BODY).then(|| Bytes::from(body))
 }
@@ -1014,6 +1025,7 @@ mod tests {
                     completion(),
                     complete,
                     (!complete).then_some("ingest-discarded-packets"),
+                    &[],
                 );
                 let queued = rx.try_recv().expect("synchronised completion");
                 let body: serde_json::Value = serde_json::from_slice(&queued.body).expect("JSON");
@@ -1049,10 +1061,10 @@ mod tests {
         let (callbacks, observation) = callbacks.for_recording().expect("writer");
         let observation = observation.expect("scoped");
         observation.active();
-        callbacks.send_recording(&scope.key().path, completion(), true, None);
+        callbacks.send_recording(&scope.key().path, completion(), true, None, &[]);
         assert!(rx.try_recv().is_err());
         observation.synced_incomplete();
-        callbacks.send_recording(&scope.key().path, completion(), true, None);
+        callbacks.send_recording(&scope.key().path, completion(), true, None, &[]);
         assert!(rx.try_recv().is_err());
     }
 
@@ -1620,7 +1632,7 @@ mod tests {
         let other = fixture_scope("b", 1, 1, 1).key().path.clone();
 
         callbacks.send(&stage, StreamEvent::Unpublish);
-        callbacks.send_recording(&stage, completion(), true, None);
+        callbacks.send_recording(&stage, completion(), true, None, &[]);
         callbacks.send(&other, StreamEvent::Publish);
 
         // The other stage's `publish` is delivered while the import runs.
@@ -1687,10 +1699,11 @@ mod tests {
                     complete: true,
                     reason: None,
                     duration_ms: 1_000,
+                    recording_gaps: vec![],
                 })
                 .await;
             let body = callbacks
-                .recording_body(&stage, &completion(), true, None, None)
+                .recording_body(&stage, &completion(), true, None, None, &[])
                 .expect("body");
             callbacks.enqueue_recording(&stage, body, entry);
         };

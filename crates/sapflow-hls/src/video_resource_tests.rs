@@ -55,7 +55,7 @@ fn snapshot(muxer: &Muxer) -> Snapshot {
             .as_ref()
             .map(|seg| (seg.id, seg.start_dts, seg.bytes)),
         offset: muxer.offset,
-        rebase_to: muxer.rebase_to,
+        rebase_to: muxer.rebase_to.map(|rebase| rebase.end),
         audio_floor: muxer.audio_floor,
         next_part_id: muxer.next_part_id,
         breaks: muxer.breaks,

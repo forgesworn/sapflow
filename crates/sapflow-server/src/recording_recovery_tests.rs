@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use sapflow_core::StreamPath;
-use sapflow_hls::muxer::Part;
+use sapflow_hls::muxer::{Part, RecordingCut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::callback::Callbacks;
 use crate::recorder::{Recorder, duration_ms};
 use crate::recording_outbox::tests::Scratch;
-use crate::recording_outbox::{Entry, Finished, Outbox};
+use crate::recording_outbox::{Entry, Finished, Outbox, RecordingGap};
 use crate::recording_recovery::{self, MAX_PER_START, Pacing, Pending, Summary};
 use crate::stream::Tracks;
 
@@ -474,7 +474,15 @@ fn undelivered(dir: &Path, scoped: bool) -> serde_json::Value {
             None => crate::callback::legacy_test_queue(16),
         };
         let callbacks = callbacks.with_outbox(outbox);
-        let (tracks, parts) = fixture_parts();
+        let (tracks, mut parts) = fixture_parts();
+        for (index, pts_90khz, skipped) in [
+            (5, 90_000, Some(Duration::from_millis(1250))),
+            (10, 180_000, None),
+        ] {
+            Arc::get_mut(&mut parts[index])
+                .expect("fixture owns part")
+                .recording_cut = Some(RecordingCut { pts_90khz, skipped });
+        }
         let mut recorder = Recorder::start(dir, &path(), callbacks, 0);
         recorder.feed(tracks, parts);
         recorder.mark_incomplete(crate::recorder::IncompleteReason::MediaLoss);
@@ -501,6 +509,12 @@ fn a_finished_recording_whose_callback_was_lost_is_reported_once_as_it_was() {
         assert_eq!(live["recordingReason"], "media-loss");
         let stored = entries(&dir);
         assert_eq!(stored.len(), 1);
+        let recording_gaps: Vec<RecordingGap> =
+            serde_json::from_value(live["recordingGaps"].clone()).expect("two gaps in live body");
+        assert_eq!(recording_gaps.len(), 2);
+        assert_eq!(recording_gaps[0].skipped_ms, Some(1250));
+        assert_eq!(recording_gaps[1].skipped_ms, None);
+        assert_eq!(recording_gaps[1].at_ms - recording_gaps[0].at_ms, 1000);
         assert_eq!(
             stored[0].finished,
             Some(Finished {
@@ -513,6 +527,7 @@ fn a_finished_recording_whose_callback_was_lost_is_reported_once_as_it_was() {
                     .expect("number")
                     * 1000.0)
                     .round() as u64,
+                recording_gaps,
             })
         );
         block_on(async {
@@ -651,6 +666,7 @@ fn pending_files(dir: &Path, count: u64) -> Vec<String> {
                 complete: true,
                 reason: None,
                 duration_ms: 1000 + i,
+                recording_gaps: vec![],
             });
             outbox.write(&entry).expect("entry");
             file
