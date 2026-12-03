@@ -2,6 +2,7 @@
 # Local check of M1-M3 and WHIP (A3.9): SRT, RTMP and WHIP in, LL-HLS out,
 # callbacks, refusals, recording.
 #
+# Pass --sync to run only the SRT A/V timing cases.
 # Needs ffmpeg and srt-live-transmit (Homebrew's ffmpeg has no SRT, so
 # ffmpeg emits whole TS datagrams to srt-live-transmit's verified UDP input).
 # The WHIP publisher is FFmpeg's WHIP muxer, which needs FFmpeg 8 or later:
@@ -64,12 +65,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 fail() { echo "FAIL: $*" >&2; echo "--- sapflow log" >&2; [ ! -f "$WORK/sapflow.log" ] || tail -20 "$WORK/sapflow.log" >&2; exit 1; }
 echo "smoke work: $WORK"
-python3 scripts/srt-loss-udp.py free --udp 18890 18891 18892 $(seq 18900 18914)
+python3 scripts/srt-loss-udp.py free --udp 18890 18891 18892 $(seq 18900 18916)
 python3 -B scripts/smoke-media.py ports --tcp 18888 18887 18886 18885 18884 11935 18899
 WHIP_FFMPEG=${SMOKE_WHIP_FFMPEG:-ffmpeg}
 
-if [ -z "${SAPFLOW_BIN:-}" ]; then cargo build -q; SAPFLOW_BIN=./target/debug/sapflow; fi
+if [ -z "${SAPFLOW_BIN:-}" ]; then cargo build -q -p sapflow; SAPFLOW_BIN=./target/debug/sapflow; fi
+if [ -z "${SMOKE_LOSS_PROXY_BIN:-}" ]; then
+  cargo build -q -p sapflow-bench --bin srt-loss-proxy
+  SMOKE_LOSS_PROXY_BIN=./target/debug/srt-loss-proxy
+fi
 [ -x "$SAPFLOW_BIN" ] || fail "SAPFLOW_BIN is not executable"
+[ -x "$SMOKE_LOSS_PROXY_BIN" ] || fail "SMOKE_LOSS_PROXY_BIN is not executable"
 cat > "$WORK/cb.py" <<'EOF'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
@@ -92,12 +98,101 @@ sleep 1
 grep 'SRT listening' "$WORK/sapflow.log" | grep -q 'implementation="own"' || fail "SRT is not served by our own receiver"
 echo "ok   SRT served by our own receiver"
 
-start_publish() { # streamid seconds UDP-input-port [SRT-port] [extra-options]
+start_publish() { # streamid seconds UDP-input-port [SRT-port] [extra-URI-options] [TS-source]
+  local source=()
+  [ -z "${6:-}" ] || source=(--source "$6")
   python3 -B scripts/smoke-media.py publish --seconds "$2" --port "$3" \
-    --uri "srt://127.0.0.1:${4:-$SRT_PORT}?streamid=$1&latency=2000${5:-}" &
+    --uri "srt://127.0.0.1:${4:-$SRT_PORT}?streamid=$1&latency=${SMOKE_PUBLISH_LATENCY:-2000}${5:-}" \
+    ${source[@]+"${source[@]}"} &
   publisher=$!; pids+=("$publisher")
 }
 publish() { start_publish "$@"; wait_child "$publisher"; }
+
+srt_sync_smoke() {
+  local R L init linit lrec rec secs check proxy
+  # An encoder that drops and comes back within the grace period carries on
+  # the same playlist (same chunk names, after a discontinuity) and the same
+  # recording; v4v still hears unpublish and publish.
+  R=event-resume
+  python3 -B scripts/smoke-media.py sync-source "$WORK/flash.ts"
+  python3 -B scripts/smoke-media.py sync-source "$WORK/delayed.ts" --delay-ms 240
+  capture_sync_run() { # base playlist init output [newest]
+    curl -fsS "$1/$3" > "$4" || fail "A/V sync HLS init unavailable"
+    # Read the newest continuous run. Leading HLS gaps have no media. In the
+    # reconnected playlist the latest discontinuity starts the second source.
+    awk -v newest="${5:-}" '
+         newest && /^#EXT-X-DISCONTINUITY$/ { count=0 } /_seg.*\.mp4$/ { files[++count]=$0 }
+         END { for (i=1; i<=count; i++) print files[i] }' "$2" |
+      while IFS= read -r segment; do curl -fsS "$1/$segment" || exit 1; done >> "$4" \
+      || fail "A/V sync HLS segment unavailable"
+  }
+  publish "publish:live/$R:pub:secret" 8 18903 "" "" "$WORK/flash.ts" > "$WORK/sync-publish.log" 2>&1 \
+    || { tail -5 "$WORK/sync-publish.log" >&2; fail "A/V sync publisher failed"; }
+  for _ in $(seq 1 20); do grep -q "\"unpublish\",\"path\":\"live/$R\"" "$WORK/cb.log" && break; sleep 0.25; done
+  grep -q "\"unpublish\",\"path\":\"live/$R\"" "$WORK/cb.log" || fail "no unpublish at the drop"
+  curl -sf "http://$HTTP/live/$R/stream.m3u8" -o "$WORK/held.m3u8" || fail "held stream not served"
+  init=$(grep -o '[0-9a-f]*_init.mp4' "$WORK/held.m3u8")
+  capture_sync_run "http://$HTTP/live/$R" "$WORK/held.m3u8" "$init" "$WORK/held.mp4"
+  python3 -I scripts/check-playlist.py "http://$HTTP/live/$R/stream.m3u8" 12 > "$WORK/resume-check.log" 2>&1 & check=$!
+  pids+=("$check")
+  publish "publish:live/$R:pub:secret" 8 18904 "" "" "$WORK/delayed.ts" > "$WORK/sync-publish.log" 2>&1 \
+    || { tail -5 "$WORK/sync-publish.log" >&2; fail "A/V sync reconnect publisher failed"; }
+  curl -sf "http://$HTTP/live/$R/stream.m3u8" -o "$WORK/resumed.m3u8" || fail "resumed stream not served"
+  grep -q "$init" "$WORK/resumed.m3u8" || fail "reconnect did not keep the chunk names"
+  # A small window may already have rotated the discontinuity out; the
+  # discontinuity sequence then records it.
+  grep -q '^#EXT-X-DISCONTINUITY$' "$WORK/resumed.m3u8" \
+    || ! grep -q '^#EXT-X-DISCONTINUITY-SEQUENCE:0$' "$WORK/resumed.m3u8" \
+    || fail "no discontinuity at the reconnect"
+  capture_sync_run "http://$HTTP/live/$R" "$WORK/resumed.m3u8" "$init" "$WORK/resumed.mp4" newest
+  wait_child "$check" || { cat "$WORK/resume-check.log" >&2; fail "playlist rules broken across the reconnect"; }
+  [ "$(grep -c "\"publish\",\"path\":\"live/$R\"" "$WORK/cb.log")" = 2 ] || fail "expected two publish callbacks"
+  for _ in $(seq 1 30); do grep -q "recordSegmentComplete\",\"path\":\"live/$R\"" "$WORK/cb.log" && break; sleep 0.5; done
+  [ "$(grep -c "recordSegmentComplete\",\"path\":\"live/$R\"" "$WORK/cb.log")" = 1 ] || fail "expected one recording across the reconnect"
+  rec=$(grep "live/$R" "$WORK/cb.log" | grep -o '"segmentPath":"[^"]*"' | cut -d'"' -f4)
+  secs=$(grep "live/$R" "$WORK/cb.log" | grep -o '"segmentDuration":"[0-9.]*"' | cut -d'"' -f4)
+  awk "BEGIN { exit !($secs > 12) }" || fail "recording too short across the reconnect ($secs s)"
+  grep "recordSegmentComplete\",\"path\":\"live/$R\"" "$WORK/cb.log" | cut -d' ' -f2- | python3 -c '
+import json, sys
+[gap] = json.load(sys.stdin)["recordingGaps"]
+assert 7900 <= gap["atMs"] <= 8100 and gap["skippedMs"] is None, gap
+  ' || fail "reconnect should report its recording position and an unknown missing duration"
+  ffmpeg -hide_banner -v error -xerror -i "$rec" -f null - || fail "resumed recording does not decode"
+  echo "ok   reconnect within grace: same playlist, discontinuity, one recording (${secs}s)"
+  python3 -B scripts/smoke-media.py sync "$WORK/held.mp4" "$WORK/flash.ts" || fail "A/V sync in HLS before reconnect"
+  python3 -B scripts/smoke-media.py sync "$WORK/resumed.mp4" "$WORK/delayed.ts" || fail "A/V sync in HLS after reconnect"
+  python3 -B scripts/smoke-media.py sync "$rec" "$WORK/flash.ts" "$WORK/delayed.ts" || fail "A/V sync in recording"
+  echo "ok   decoded flash and tone timing preserved in HLS and the recording across an SRT reconnect"
+
+  # A data-only blackout between marker pairs. Leave control packets working
+  # and insist the receiver reports unrecovered loss, not just retransmissions.
+  L=event-sync-loss
+  "$SMOKE_LOSS_PROXY_BIN" --listen 127.0.0.1:18915 --target "127.0.0.1:$SRT_PORT" \
+    --blackout-ms 2200,4200 --latency-ms 300 > "$WORK/sync-proxy.log" 2>&1 &
+  proxy=$!; pids+=("$proxy")
+  python3 -I scripts/srt-loss-udp.py wait --pid "$proxy" --port 18915 > /dev/null \
+    || { cat "$WORK/sync-proxy.log" >&2; fail "A/V sync proxy did not bind"; }
+  SMOKE_PUBLISH_LATENCY=300 publish "publish:live/$L:pub:secret" 8 18916 18915 "" "$WORK/delayed.ts" \
+    > "$WORK/loss-publish.log" 2>&1 || { tail -5 "$WORK/loss-publish.log" >&2; fail "A/V sync loss publisher failed"; }
+  kill -TERM "$proxy"
+  wait_child "$proxy" || fail "A/V sync proxy failed"
+  grep -Eq "\"path\":\"live/$L\".*\"transportDropped\":[1-9][0-9]*" "$WORK/cb.log" \
+    || fail "A/V sync loss fixture never reported dropped SRT packets"
+  curl -fsS "http://$HTTP/live/$L/stream.m3u8" -o "$WORK/loss.m3u8" || fail "A/V sync loss stream unavailable"
+  linit=$(grep -o '[0-9a-f]*_init.mp4' "$WORK/loss.m3u8")
+  capture_sync_run "http://$HTTP/live/$L" "$WORK/loss.m3u8" "$linit" "$WORK/loss.mp4"
+  for _ in $(seq 1 30); do grep -q "recordSegmentComplete\",\"path\":\"live/$L\"" "$WORK/cb.log" && break; sleep 0.5; done
+  lrec=$(grep "recordSegmentComplete\",\"path\":\"live/$L\"" "$WORK/cb.log" | grep -o '"segmentPath":"[^"]*"' | cut -d'"' -f4)
+  python3 -B scripts/smoke-media.py sync "$WORK/loss.mp4" "$WORK/delayed.ts" || fail "A/V sync in HLS across SRT packet loss"
+  python3 -B scripts/smoke-media.py sync "$lrec" "$WORK/delayed.ts" || fail "A/V sync in recording across SRT packet loss"
+  echo "ok   decoded flash and tone timing preserved in HLS and the recording across SRT packet loss"
+}
+
+if [ "${1:-}" = --sync ]; then
+  srt_sync_smoke
+  echo "PASS"
+  exit 0
+fi
 
 start_publish "publish:live/$EVENT:pub:secret" 25 18900 > /dev/null 2>&1
 BASE="http://$HTTP/live/$EVENT"
@@ -227,34 +322,7 @@ grep -q '"unpublish","path":"live/event-norec"' "$WORK/cb.log" || fail "no RTMP 
 [ ! -e "$WORK/rec/live/event-norec" ] || fail "skipped path was recorded"
 echo "ok   RTMP publish, refusal, takeover, callbacks; skipped path not recorded"
 
-# An encoder that drops and comes back within the grace period carries on
-# the same playlist (same chunk names, after a discontinuity) and the same
-# recording; v4v still hears unpublish and publish.
-R=event-resume
-publish "publish:live/$R:pub:secret" 8 18903 > /dev/null 2>&1
-for _ in $(seq 1 20); do grep -q "\"unpublish\",\"path\":\"live/$R\"" "$WORK/cb.log" && break; sleep 0.25; done
-grep -q "\"unpublish\",\"path\":\"live/$R\"" "$WORK/cb.log" || fail "no unpublish at the drop"
-curl -sf "http://$HTTP/live/$R/stream.m3u8" -o "$WORK/held.m3u8" || fail "held stream not served"
-init=$(grep -o '[0-9a-f]*_init.mp4' "$WORK/held.m3u8")
-python3 -I scripts/check-playlist.py "http://$HTTP/live/$R/stream.m3u8" 12 > "$WORK/resume-check.log" 2>&1 & check=$!
-pids+=("$check")
-publish "publish:live/$R:pub:secret" 8 18904 > /dev/null 2>&1
-curl -sf "http://$HTTP/live/$R/stream.m3u8" -o "$WORK/resumed.m3u8" || fail "resumed stream not served"
-grep -q "$init" "$WORK/resumed.m3u8" || fail "reconnect did not keep the chunk names"
-# A small window may already have rotated the discontinuity out; the
-# discontinuity sequence then records it.
-grep -q '^#EXT-X-DISCONTINUITY$' "$WORK/resumed.m3u8" \
-  || ! grep -q '^#EXT-X-DISCONTINUITY-SEQUENCE:0$' "$WORK/resumed.m3u8" \
-  || fail "no discontinuity at the reconnect"
-wait_child "$check" || { cat "$WORK/resume-check.log" >&2; fail "playlist rules broken across the reconnect"; }
-[ "$(grep -c "\"publish\",\"path\":\"live/$R\"" "$WORK/cb.log")" = 2 ] || fail "expected two publish callbacks"
-for _ in $(seq 1 30); do grep -q "recordSegmentComplete\",\"path\":\"live/$R\"" "$WORK/cb.log" && break; sleep 0.5; done
-[ "$(grep -c "recordSegmentComplete\",\"path\":\"live/$R\"" "$WORK/cb.log")" = 1 ] || fail "expected one recording across the reconnect"
-rec=$(grep "live/$R" "$WORK/cb.log" | grep -o '"segmentPath":"[^"]*"' | cut -d'"' -f4)
-secs=$(grep "live/$R" "$WORK/cb.log" | grep -o '"segmentDuration":"[0-9.]*"' | cut -d'"' -f4)
-awk "BEGIN { exit !($secs > 12) }" || fail "recording too short across the reconnect ($secs s)"
-ffmpeg -hide_banner -v error -xerror -i "$rec" -f null - || fail "resumed recording does not decode"
-echo "ok   reconnect within grace: same playlist, discontinuity, one recording (${secs}s)"
+srt_sync_smoke
 
 # The same publisher connecting again takes its stream over once its old
 # connection has gone quiet (SAPFLOW_TAKEOVER_SILENCE): an encoder that

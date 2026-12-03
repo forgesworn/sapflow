@@ -315,7 +315,7 @@ async fn send_one(
     if entry.written_by_newer() {
         tracing::info!(
             file,
-            "recording outbox entry from a newer sapflow reported without the fields added since"
+            "recording outbox version 2 entry reported with the supported fields"
         );
     }
     let outcome =
@@ -432,6 +432,10 @@ fn prepare(
         entry.scoped.as_ref(),
         complete,
         reason.as_deref(),
+        entry
+            .finished
+            .as_ref()
+            .map_or(&[], |finished| finished.recording_gaps.as_slice()),
     ) else {
         return Prepared::Leave {
             why: "callback body refused",

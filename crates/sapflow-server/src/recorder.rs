@@ -22,7 +22,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::callback::Callbacks;
 use crate::publish_observer::RecordingObservation;
-use crate::recording_outbox::{Entry, Finished, Outbox, OutboxEntry};
+use crate::recording_outbox::{
+    Entry, Finished, MAX_RECORDING_GAPS, Outbox, OutboxEntry, RecordingGap,
+};
 use crate::stream::Tracks;
 
 /// Writes behind ingest by at most this many parts (about 50 s) before
@@ -826,6 +828,7 @@ async fn publish_recording(
     duration: Duration,
     recording_tracks: RecordingTracks,
     entry: Option<OutboxEntry>,
+    recording_gaps: Vec<RecordingGap>,
 ) {
     if let Some(observation) = &receipt.observation {
         if complete {
@@ -850,12 +853,17 @@ async fn publish_recording(
     };
     let reason = reason.map(IncompleteReason::as_str);
     let Some(mut entry) = entry else {
-        callbacks.send_recording(path, event, complete, reason);
+        callbacks.send_recording(path, event, complete, reason, &recording_gaps);
         return;
     };
-    let Some(body) =
-        callbacks.recording_body(path, &event, complete, reason, entry.reserved_sequence())
-    else {
+    let Some(body) = callbacks.recording_body(
+        path,
+        &event,
+        complete,
+        reason,
+        entry.reserved_sequence(),
+        &recording_gaps,
+    ) else {
         entry.remove().await;
         return;
     };
@@ -868,6 +876,7 @@ async fn publish_recording(
                 reason.map(str::to_owned)
             },
             duration_ms: duration_ms(duration),
+            recording_gaps,
         })
         .await;
     callbacks.enqueue_recording(path, body, entry);
@@ -880,6 +889,23 @@ struct Written {
     reason: Option<IncompleteReason>,
     duration: Duration,
     tracks: RecordingTracks,
+    gaps: Vec<RecordingGap>,
+}
+
+fn remember_gap(gaps: &mut Vec<RecordingGap>, mut gap: RecordingGap) {
+    if gaps.last().is_some_and(|last| last.at_ms >= gap.at_ms) {
+        gaps.retain(|last| last.at_ms < gap.at_ms);
+        gap.skipped_ms = None;
+    }
+    // An unknown marker before the first omitted boundary prevents a
+    // downstream reader from treating an untracked suffix as continuous.
+    if gaps.len() == MAX_RECORDING_GAPS {
+        if let Some(last) = gaps.last_mut() {
+            last.skipped_ms = None;
+        }
+        return;
+    }
+    gaps.push(gap);
 }
 
 /// A callback's duration, in whole milliseconds as `segmentDuration` gives
@@ -1064,6 +1090,7 @@ impl RecordingWriter {
                     written.duration,
                     written.tracks,
                     entry,
+                    written.gaps,
                 )
                 .await
             }
@@ -1096,6 +1123,7 @@ impl RecordingWriter {
         }
         let mut duration = Duration::ZERO;
         let mut origin = None;
+        let mut gaps = Vec::new();
         let mut failed = file.write_all(&init).await.is_err();
         let mut parts = 0u64;
         if failed {
@@ -1117,8 +1145,25 @@ impl RecordingWriter {
                     rx.close();
                     break;
                 }
+                let cut = p.part.recording_cut;
                 match write_part(file, p, tracks.audio_rate(), &mut origin).await {
-                    Ok(end) => duration = duration.max(end),
+                    Ok(end) => {
+                        duration = duration.max(end);
+                        if parts > 1
+                            && let Some(cut) = cut
+                            && let Some(at) =
+                                origin.and_then(|base| base.recording_offset_90khz(cut.pts_90khz))
+                            && duration_ms(at) > 0
+                        {
+                            remember_gap(
+                                &mut gaps,
+                                RecordingGap::bounded(
+                                    duration_ms(at),
+                                    cut.skipped.map(duration_ms),
+                                ),
+                            );
+                        }
+                    }
                     Err(_) => {
                         failed = true;
                         rx.close();
@@ -1150,6 +1195,10 @@ impl RecordingWriter {
             reason: self.status.reason(),
             duration,
             tracks: recording_tracks,
+            gaps: {
+                gaps.retain(|gap| gap.at_ms < duration_ms(duration));
+                gaps
+            },
         })
     }
 }
@@ -1552,6 +1601,7 @@ mod tests {
                 duration: part.duration,
                 span: part.span,
                 independent: part.independent,
+                recording_cut: part.recording_cut,
                 data: bytes::Bytes::from_owner(payload),
             }),
             owner,
@@ -1968,6 +2018,7 @@ mod tests {
                     duration: source[0].duration,
                     span: source[0].span,
                     independent: source[0].independent,
+                    recording_cut: None,
                     data: if mode == "fatal" {
                         bytes::Bytes::from(vec![0; size + 1])
                     } else {
@@ -3002,6 +3053,7 @@ mod tests {
                     duration: first.duration,
                     span: first.span,
                     independent: first.independent,
+                    recording_cut: None,
                     data: bytes::Bytes::from(vec![0; size + 1]),
                 });
                 recorder.feed(tracks, vec![oversized.clone()]);
@@ -3083,6 +3135,7 @@ mod tests {
                     duration: part.duration,
                     span: part.span,
                     independent: part.independent,
+                    recording_cut: part.recording_cut,
                     data: bytes::Bytes::from_static(b"invalid-moof"),
                 })
             } else {
@@ -3268,6 +3321,7 @@ mod tests {
                     duration: first.duration,
                     span: first.span,
                     independent: first.independent,
+                    recording_cut: None,
                     data: bytes::Bytes::from(vec![0; size + 1]),
                 });
                 if fatal_first {
@@ -3295,6 +3349,7 @@ mod tests {
                         first.span,
                         RecordingTracks::AudioVideo,
                         None,
+                        vec![],
                     )
                     .await;
                 }
@@ -3476,6 +3531,7 @@ mod tests {
                     duration: part.duration,
                     span: part.span,
                     independent: part.independent,
+                    recording_cut: part.recording_cut,
                     data: bytes::Bytes::from_static(b"invalid-moof"),
                 })
             };
@@ -3537,6 +3593,7 @@ mod tests {
             Duration::from_secs(1),
             RecordingTracks::AudioVideo,
             Some(entry),
+            vec![],
         )
         .await;
         assert!(queue.try_recv().is_err(), "nothing queued");

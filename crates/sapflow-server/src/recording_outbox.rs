@@ -34,9 +34,9 @@
 //! `SAPFLOW_RECORD_DELETE_AFTER`; the recordings expiry itself only touches
 //! `live/*/` and so never this directory.
 //!
-//! Entries carry a format version. This sapflow writes version 1 and reads
-//! versions 1 and 2. Version 2 is version 1 with fields added, at the top
-//! level or inside `scoped` or `finished`, that a reader may leave out: every
+//! Entries carry a format version. This sapflow writes version 1, or version 2
+//! for a finished recording with a timeline. Version 2 is version 1 with fields
+//! added at the top level or inside `scoped` or `finished` that an older reader may leave out. Every
 //! version 1 field keeps its meaning and its allowed values. An entry in
 //! version 2 is reported with the fields known here and is never written
 //! back, so a newer sapflow started later still finds what it wrote. Version
@@ -68,9 +68,9 @@ use crate::recorder::IncompleteReason;
 /// The outbox's directory inside the recordings directory.
 pub const DIRECTORY: &str = ".sapflow-outbox";
 const LOCK: &str = ".lock";
-/// The entry format this sapflow writes.
+/// The base format used for open entries and completions without a timeline.
 const VERSION: u32 = 1;
-/// The newest entry format this sapflow reads. It never writes it.
+/// The additive format, used for new finished entries with a timeline.
 const READ_VERSION: u32 = 2;
 /// The fields of [`VERSION`]: what an entry in [`READ_VERSION`] is cut down
 /// to before it is read. `fields_match_what_is_written` holds them to the
@@ -91,7 +91,7 @@ const SCOPED_FIELDS: &[&str] = &[
     "eventSequence",
     "recordingId",
 ];
-const FINISHED_FIELDS: &[&str] = &["complete", "reason", "durationMs"];
+const FINISHED_FIELDS: &[&str] = &["complete", "reason", "durationMs", "recordingGaps"];
 /// Far above any entry: paths are at most a couple of hundred bytes.
 const MAX_ENTRY_BYTES: u64 = 8 * 1024;
 /// The largest JavaScript-safe integer, as the callback contract bounds
@@ -99,6 +99,7 @@ const MAX_ENTRY_BYTES: u64 = 8 * 1024;
 const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
 /// Recordings are hours long; a longer duration is a damaged entry.
 const MAX_DURATION_MS: u64 = 366 * 24 * 3600 * 1000;
+pub(crate) const MAX_RECORDING_GAPS: usize = 32;
 
 /// One recording's owed callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +141,24 @@ pub struct Finished {
     pub complete: bool,
     pub reason: Option<String>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_gaps: Vec<RecordingGap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingGap {
+    pub at_ms: u64,
+    pub skipped_ms: Option<u64>,
+}
+
+impl RecordingGap {
+    pub(crate) fn bounded(at_ms: u64, skipped_ms: Option<u64>) -> Self {
+        Self {
+            at_ms,
+            skipped_ms: skipped_ms.filter(|&ms| ms <= MAX_DURATION_MS),
+        }
+    }
 }
 
 impl Entry {
@@ -207,6 +226,15 @@ impl Entry {
             };
         let finished_ok = self.finished.as_ref().is_none_or(|f| {
             f.duration_ms <= MAX_DURATION_MS
+                && f.recording_gaps.len() <= MAX_RECORDING_GAPS
+                && f.recording_gaps.iter().all(|gap| {
+                    gap.at_ms > 0
+                        && gap.at_ms < f.duration_ms
+                        && gap.skipped_ms.is_none_or(|ms| ms <= MAX_DURATION_MS)
+                })
+                && f.recording_gaps
+                    .windows(2)
+                    .all(|pair| pair[0].at_ms < pair[1].at_ms)
                 && match (&f.reason, f.complete) {
                     (None, _) => true,
                     (Some(_), true) => false,
@@ -220,11 +248,13 @@ impl Entry {
             && finished_ok
     }
 
-    /// What this sapflow may write: a well formed entry in its own version.
-    /// One read in a newer version is never written back, since that would
-    /// drop the fields it was read without.
+    /// Validate the format before storing an entry built by the writer.
     fn writable(&self) -> bool {
-        self.version == VERSION && self.check()
+        let has_gaps = self
+            .finished
+            .as_ref()
+            .is_some_and(|f| !f.recording_gaps.is_empty());
+        self.check() && self.version == if has_gaps { READ_VERSION } else { VERSION }
     }
 }
 
@@ -620,6 +650,12 @@ fn decode(bytes: &[u8], name: &OsStr) -> Result<Entry, ReadError> {
     let newer = version.is_some_and(|version| version > u64::from(VERSION));
     if newer {
         forget_added_fields(&mut value);
+    } else if value
+        .get("finished")
+        .and_then(|f| f.get("recordingGaps"))
+        .is_some()
+    {
+        return Err(ReadError::Unusable);
     }
     // What a newer sapflow wrote and this one cannot read is still that
     // sapflow's to report, as it was before this one read version 2 at all.
@@ -717,6 +753,12 @@ impl OutboxEntry {
     /// failed write the `open` entry stays: a crash then reports the file
     /// interrupted rather than not at all.
     pub async fn finish(&mut self, finished: Finished) {
+        if self.entry.written_by_newer() {
+            return;
+        }
+        if !finished.recording_gaps.is_empty() {
+            self.entry.version = READ_VERSION;
+        }
         self.entry.finished = Some(finished);
         self.store().await;
     }
@@ -804,6 +846,7 @@ pub(crate) mod tests {
             complete: false,
             reason: Some("server-stopped".into()),
             duration_ms: 3_210,
+            recording_gaps: vec![],
         });
         outbox.write(&entry).expect("rewrite finished");
         let legacy = legacy("live/event-b/200.mp4");
@@ -855,6 +898,7 @@ pub(crate) mod tests {
             complete: false,
             reason: Some("anything <b>".into()),
             duration_ms: 1,
+            recording_gaps: vec![],
         });
         bad.push(unknown_reason);
         let mut complete_with_reason = legacy("live/event-a/1.mp4");
@@ -862,6 +906,7 @@ pub(crate) mod tests {
             complete: true,
             reason: Some("disk-low".into()),
             duration_ms: 1,
+            recording_gaps: vec![],
         });
         bad.push(complete_with_reason);
         let scratch = Scratch::new("malformed");
@@ -984,6 +1029,7 @@ pub(crate) mod tests {
             complete: false,
             reason: Some("media-loss".into()),
             duration_ms: 3_210,
+            recording_gaps: vec![],
         });
         let mut value = serde_json::to_value(&entry).expect("json");
         value["version"] = 2.into();
@@ -1001,7 +1047,12 @@ pub(crate) mod tests {
         // The lists a newer entry is cut down to are exactly what this
         // sapflow writes: a field added to a struct and not to its list
         // would be dropped from every newer entry.
-        let (entry, _) = newer(scoped(100));
+        let (mut entry, _) = newer(scoped(100));
+        entry
+            .finished
+            .as_mut()
+            .expect("finished entry")
+            .recording_gaps = vec![RecordingGap::bounded(100, None)];
         let value = serde_json::to_value(&entry).expect("json");
         let keys = |value: &serde_json::Value| {
             let mut keys: Vec<String> =
@@ -1112,6 +1163,7 @@ pub(crate) mod tests {
                     complete: true,
                     reason: None,
                     duration_ms: 1,
+                    recording_gaps: vec![],
                 })
                 .await;
         });
@@ -1206,6 +1258,7 @@ mod durability_tests {
             complete: true,
             reason: None,
             duration_ms: 1_000,
+            recording_gaps: vec![],
         };
         handle.finish(finished.clone()).await;
         let listed = names(&outbox);

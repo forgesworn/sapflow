@@ -811,6 +811,17 @@ pub struct FileTimeBase {
     timescale: u32,
 }
 
+impl FileTimeBase {
+    /// Maps a muxer presentation timestamp onto the standalone MP4 clock.
+    pub fn recording_offset_90khz(self, timestamp: u64) -> Option<std::time::Duration> {
+        let origin = u64::try_from(
+            u128::from(self.ticks) * u128::from(VIDEO_TIMESCALE) / u128::from(self.timescale),
+        )
+        .ok()?;
+        media_end(timestamp.checked_sub(origin)?, 0, VIDEO_TIMESCALE).ok()
+    }
+}
+
 /// [`rebase_part_for_file`] refused its input: it is not one of our own `moof`
 /// + `mdat` fragments, or it is too large.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

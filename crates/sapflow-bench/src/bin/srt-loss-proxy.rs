@@ -4,6 +4,7 @@
 //!     srt-loss-proxy --listen 127.0.0.1:8891 --target 127.0.0.1:8890 \
 //!         --loss random:10 --delay-ms 30 --seed 1 --stats stats.txt
 //!         [--jitter-ms 20] [--jitter-order reorder|keep] [--protocol srt|whip]
+//!         [--blackout-ms 2200,4200]
 //!
 //! Forwards datagrams between one client and one target. Each direction
 //! drops packets with its own loss process and delays every packet by a fixed
@@ -44,6 +45,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -514,6 +516,19 @@ struct Args {
     protocol: Protocol,
     seed: u64,
     stats: Option<PathBuf>,
+    /// Publisher-to-receiver SRT data outage, relative to the first data packet.
+    blackout: Option<Range<Duration>>,
+}
+
+fn parse_blackout(value: &str) -> Result<Range<Duration>, String> {
+    let bad = || "--blackout-ms: expected two increasing millisecond offsets".to_owned();
+    let (start, end) = value.split_once(',').ok_or_else(bad)?;
+    let start = start.parse::<u64>().map_err(|_| bad())?;
+    let end = end.parse::<u64>().map_err(|_| bad())?;
+    if start >= end {
+        return Err(bad());
+    }
+    Ok(Duration::from_millis(start)..Duration::from_millis(end))
 }
 
 fn args() -> Result<Args, String> {
@@ -528,6 +543,7 @@ fn args() -> Result<Args, String> {
         protocol: Protocol::Srt,
         seed: 1,
         stats: None,
+        blackout: None,
     };
     let mut have_target = false;
     let mut it = std::env::args().skip(1);
@@ -565,11 +581,15 @@ fn args() -> Result<Args, String> {
             }
             "--seed" => a.seed = v.parse().map_err(|_| "--seed: a number")?,
             "--stats" => a.stats = Some(v.into()),
+            "--blackout-ms" => a.blackout = Some(parse_blackout(&v)?),
             _ => return Err(format!("unknown option {k}")),
         }
     }
     if !have_target {
         return Err("--target host:port is required".into());
+    }
+    if a.blackout.is_some() && a.protocol != Protocol::Srt {
+        return Err("--blackout-ms requires SRT".into());
     }
     Ok(a)
 }
@@ -595,6 +615,7 @@ async fn run(a: Args) -> std::io::Result<Stats> {
     // pattern is the same with and without it.
     let mut spread = Spread::new(a.seed, a.jitter, a.keep_order, a.delay);
     let mut client: Option<SocketAddr> = None;
+    let mut first_data = None;
     // Direction 0 is client to target, 1 is target to client.
     let mut queue: DelayQueue<(usize, Vec<u8>)> = DelayQueue::new(a.delay);
     let (mut fbuf, mut ubuf) = (vec![0u8; 65536], vec![0u8; 65536]);
@@ -608,7 +629,11 @@ async fn run(a: Args) -> std::io::Result<Stats> {
                 stats.account(0, &d);
                 let now = Instant::now();
                 let hit = impaired(a.protocol, &d);
-                let dropped = hit && loss[0].drops();
+                let blackout = a.blackout.as_ref().is_some_and(|range| {
+                    matches!(classify(&d), Kind::Data { .. })
+                        && range.contains(&now.duration_since(*first_data.get_or_insert(now)))
+                });
+                let dropped = (hit && loss[0].drops()) || blackout;
                 stats.note_data(now, &d, dropped);
                 if dropped {
                     stats.dropped[0] += 1;
@@ -659,7 +684,7 @@ async fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "{e}\nusage: srt-loss-proxy --target host:port [--listen host:port] [--loss none|random:P|burst:P,L] [--delay-ms N] [--jitter-ms N] [--jitter-order reorder|keep] [--latency-ms N] [--protocol srt|whip] [--seed N] [--stats file]"
+                "{e}\nusage: srt-loss-proxy --target host:port [--listen host:port] [--loss none|random:P|burst:P,L] [--delay-ms N] [--jitter-ms N] [--jitter-order reorder|keep] [--latency-ms N] [--protocol srt|whip] [--blackout-ms START,END] [--seed N] [--stats file]"
             );
             return ExitCode::from(2);
         }

@@ -126,6 +126,7 @@ fn build(config: &Config) -> Vec<CachedStream> {
                                 duration: Duration::from_millis(200),
                                 span: Duration::from_millis(200),
                                 independent: part == 0,
+                                recording_cut: None,
                                 data: Bytes::from(data),
                             });
                             part_index.push(part.clone());
