@@ -8,6 +8,8 @@ MP4, and tell your app how the stream is doing. One 3.3 MB binary, a handful
 of environment variables, no `unsafe`. The SRT, RTMP and LL-HLS code is our
 own, written as sans-IO Rust libraries that an iOS or Android app can share.
 
+**Needs:** Rust 1.94+ to build, and a server you run. The internet for SRT or RTMP publishers and viewers, plus an HTTP callback to your app. No money, no account.
+
 It was built to replace [mediamtx](https://github.com/bluenviron/mediamtx)
 behind a live music stage, and is deliberately narrow. If you need RTSP,
 WebRTC, pulling from cameras, an API or many codecs, use mediamtx (see
