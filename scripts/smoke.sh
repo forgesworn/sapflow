@@ -3,6 +3,7 @@
 # callbacks, refusals, recording.
 #
 # Pass --sync to run only the SRT A/V timing cases.
+# SMOKE_LOSS_PROXY_BIN can supply a prebuilt proxy for the SRT packet-loss case.
 # Needs ffmpeg and srt-live-transmit (Homebrew's ffmpeg has no SRT, so
 # ffmpeg emits whole TS datagrams to srt-live-transmit's verified UDP input).
 # The WHIP publisher is FFmpeg's WHIP muxer, which needs FFmpeg 8 or later:
@@ -70,12 +71,7 @@ python3 -B scripts/smoke-media.py ports --tcp 18888 18887 18886 18885 18884 1193
 WHIP_FFMPEG=${SMOKE_WHIP_FFMPEG:-ffmpeg}
 
 if [ -z "${SAPFLOW_BIN:-}" ]; then cargo build -q -p sapflow; SAPFLOW_BIN=./target/debug/sapflow; fi
-if [ -z "${SMOKE_LOSS_PROXY_BIN:-}" ]; then
-  cargo build -q -p sapflow-bench --bin srt-loss-proxy
-  SMOKE_LOSS_PROXY_BIN=./target/debug/srt-loss-proxy
-fi
 [ -x "$SAPFLOW_BIN" ] || fail "SAPFLOW_BIN is not executable"
-[ -x "$SMOKE_LOSS_PROXY_BIN" ] || fail "SMOKE_LOSS_PROXY_BIN is not executable"
 cat > "$WORK/cb.py" <<'EOF'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
@@ -109,7 +105,7 @@ start_publish() { # streamid seconds UDP-input-port [SRT-port] [extra-URI-option
 publish() { start_publish "$@"; wait_child "$publisher"; }
 
 srt_sync_smoke() {
-  local R L init linit lrec rec secs check proxy
+  local R L init linit lrec rec secs check proxy loss_proxy
   # An encoder that drops and comes back within the grace period carries on
   # the same playlist (same chunk names, after a discontinuity) and the same
   # recording; v4v still hears unpublish and publish.
@@ -167,7 +163,12 @@ assert 7900 <= gap["atMs"] <= 8100 and gap["skippedMs"] is None, gap
   # A data-only blackout between marker pairs. Leave control packets working
   # and insist the receiver reports unrecovered loss, not just retransmissions.
   L=event-sync-loss
-  "$SMOKE_LOSS_PROXY_BIN" --listen 127.0.0.1:18915 --target "127.0.0.1:$SRT_PORT" \
+  loss_proxy=${SMOKE_LOSS_PROXY_BIN:-./target/debug/srt-loss-proxy}
+  if [ -z "${SMOKE_LOSS_PROXY_BIN:-}" ]; then
+    cargo build -q -p sapflow-bench --bin srt-loss-proxy
+  fi
+  [ -x "$loss_proxy" ] || fail "SRT loss proxy is not executable: $loss_proxy"
+  "$loss_proxy" --listen 127.0.0.1:18915 --target "127.0.0.1:$SRT_PORT" \
     --blackout-ms 2200,4200 --latency-ms 300 > "$WORK/sync-proxy.log" 2>&1 &
   proxy=$!; pids+=("$proxy")
   python3 -I scripts/srt-loss-udp.py wait --pid "$proxy" --port 18915 > /dev/null \
