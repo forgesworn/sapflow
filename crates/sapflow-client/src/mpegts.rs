@@ -15,7 +15,9 @@
 //! Storage is bounded by max_sample_bytes plus metadata for at most 1024
 //! NALs, <=8192 configuration bytes, one <=1316-byte returned chunk and small
 //! packet scratch. Piece capacity is reported in stats; metadata has no
-//! payload copies. Sample media duration and PCR gaps have separate caps.
+//! payload copies. One empty metadata queue of at most 32 pieces is retained
+//! between samples; larger queues are dropped at drain, and reset drops the cache.
+//! Sample media duration and PCR gaps have separate caps.
 //! Residence time is the adapter's responsibility: this pull API has no
 //! wall-clock timer. Dropping or resetting the muxer releases its sample.
 //! Copy counters expose scratch/packet/writer staging; emitted_bytes counts
@@ -43,6 +45,7 @@ pub const VIDEO_PID: u16 = 0x100;
 pub const AUDIO_PID: u16 = 0x101;
 pub const PMT_PID: u16 = 0x1000;
 const MAX_NALS: usize = 1024;
+const CACHED_PIECES: usize = 32;
 const START: [u8; 4] = [0, 0, 0, 1];
 
 #[derive(Debug, Clone)]
@@ -133,6 +136,8 @@ pub struct MuxStats {
     pub buffered_sample_bytes: usize,
     pub buffered_media_duration_ns: u64,
     pub peak_sample_bytes: usize,
+    /// Actual allocated piece capacity, including the empty idle cache.
+    /// This retains no sample/configuration handle or encoded payload.
     pub piece_metadata_bytes: usize,
     pub resets: u64,
     pub discarded_sample_bytes: u64,
@@ -153,27 +158,40 @@ struct Elementary {
     remaining: usize,
 }
 impl Elementary {
-    fn new(sample: SharedSample) -> Result<Self, MuxError> {
-        let mut pieces = VecDeque::new();
+    fn new(sample: SharedSample, pieces: &mut VecDeque<Piece>) -> Result<Self, MuxError> {
+        debug_assert!(pieces.is_empty());
+        // A rejected sample must not resize an existing cache. Before its first
+        // growth, validate the full immutable layout; ordinary <=32-piece frames
+        // reuse the queue without this second pass. A new queue can simply be
+        // discarded on failure.
+        let mut growth_validated = pieces.capacity() == 0;
+        let mut add = |piece| -> Result<(), MuxError> {
+            if !growth_validated && pieces.len() == pieces.capacity() {
+                Self::validate_layout(&sample)?;
+                growth_validated = true;
+            }
+            pieces.push_back(piece);
+            Ok(())
+        };
         let mut total = 0;
         match sample.config().as_ref() {
             CodecConfig::Aac(config) => {
                 let header = adts_header(*config, sample.payload().len())?;
                 total = 7 + sample.payload().len();
-                pieces.push_back(Piece::Header(header));
-                pieces.push_back(Piece::Sample {
+                add(Piece::Header(header))?;
+                add(Piece::Sample {
                     start: 0,
                     len: sample.payload().len(),
-                });
+                })?;
             }
             CodecConfig::H264(config) => {
-                pieces.push_back(Piece::Literal(&[0, 0, 0, 1, 9, 0xf0]));
+                add(Piece::Literal(&[0, 0, 0, 1, 9, 0xf0]))?;
                 total += 6;
                 if sample.is_keyframe() {
-                    pieces.push_back(Piece::Literal(&START));
-                    pieces.push_back(Piece::Sps);
-                    pieces.push_back(Piece::Literal(&START));
-                    pieces.push_back(Piece::Pps);
+                    add(Piece::Literal(&START))?;
+                    add(Piece::Sps)?;
+                    add(Piece::Literal(&START))?;
+                    add(Piece::Pps)?;
                     total += 8 + config.sps().len() + config.pps().len();
                 }
                 let payload = sample.payload();
@@ -197,8 +215,8 @@ impl Elementary {
                         .ok_or(MuxError::InvalidAvcc)?;
                     // Exactly one AUD, before parameter sets, per access unit.
                     if nal.first().is_some_and(|b| b & 0x1f != 9) {
-                        pieces.push_back(Piece::Literal(&START));
-                        pieces.push_back(Piece::Sample { start: offset, len });
+                        add(Piece::Literal(&START))?;
+                        add(Piece::Sample { start: offset, len })?;
                         total += 4 + len;
                     }
                     offset += len;
@@ -207,11 +225,38 @@ impl Elementary {
         }
         Ok(Self {
             sample,
-            pieces,
+            pieces: std::mem::take(pieces),
             offset: 0,
             remaining: total,
         })
     }
+    fn validate_layout(sample: &SharedSample) -> Result<(), MuxError> {
+        if let CodecConfig::Aac(config) = sample.config().as_ref() {
+            adts_header(*config, sample.payload().len())?;
+            return Ok(());
+        }
+        let mut rest = sample.payload().as_ref();
+        let mut nals = 0;
+        while !rest.is_empty() {
+            nals += 1;
+            if nals > MAX_NALS {
+                return Err(MuxError::TooManyNals);
+            }
+            let prefix: [u8; 4] = rest
+                .get(..4)
+                .ok_or(MuxError::InvalidAvcc)?
+                .try_into()
+                .map_err(|_| MuxError::InvalidAvcc)?;
+            let len = u32::from_be_bytes(prefix) as usize;
+            rest = rest.get(4..).ok_or(MuxError::InvalidAvcc)?;
+            if len == 0 {
+                return Err(MuxError::InvalidAvcc);
+            }
+            rest = rest.get(len..).ok_or(MuxError::InvalidAvcc)?;
+        }
+        Ok(())
+    }
+
     fn front(&self) -> Result<Option<&[u8]>, MuxError> {
         let Some(piece) = self.pieces.front() else {
             return Ok(None);
@@ -300,6 +345,7 @@ struct Pending {
 pub struct MpegTsMuxer {
     config: MpegTsConfig,
     pending: Option<Pending>,
+    cached_pieces: VecDeque<Piece>,
     counters: [ContinuityCounter; 4], // PAT, PMT, video, audio: next payload CC
     payload_seen: [bool; 4],
     discontinuity: [bool; 4],
@@ -319,6 +365,7 @@ impl MpegTsMuxer {
         Ok(Self {
             config,
             pending: None,
+            cached_pieces: VecDeque::new(),
             counters: [ContinuityCounter::new(); 4],
             payload_seen: [false; 4],
             discontinuity: [true; 4],
@@ -415,7 +462,20 @@ impl MpegTsMuxer {
             0
         };
         let bytes = sample.payload().len();
-        let elementary = Elementary::new(sample)?;
+        let cached_capacity = self.cached_pieces.capacity();
+        let elementary = match Elementary::new(sample, &mut self.cached_pieces) {
+            Ok(elementary) => elementary,
+            Err(error) => {
+                self.cached_pieces.clear();
+                if self.cached_pieces.capacity() != cached_capacity {
+                    // Only a previously empty allocation may grow before a
+                    // rejection; an existing cache is prevalidated at growth.
+                    debug_assert_eq!(cached_capacity, 0);
+                    self.cached_pieces = VecDeque::new();
+                }
+                return Err(error);
+            }
+        };
         let total = elementary.remaining;
         self.stats.piece_metadata_bytes =
             elementary.pieces.capacity() * std::mem::size_of::<Piece>();
@@ -493,6 +553,21 @@ impl MpegTsMuxer {
         replacement.stats.piece_metadata_bytes = 0;
         *self = replacement;
         Ok(())
+    }
+
+    fn finish_sample(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let mut pieces = pending.elementary.pieces;
+            pieces.clear();
+            if pieces.capacity() <= CACHED_PIECES {
+                self.cached_pieces = pieces;
+            }
+            // All remaining fields, including the sample Arc, drop here.
+        }
+        self.stats.buffered_sample_bytes = 0;
+        self.stats.buffered_media_duration_ns = 0;
+        self.stats.piece_metadata_bytes =
+            self.cached_pieces.capacity() * std::mem::size_of::<Piece>();
     }
 
     fn write_packet(&mut self, output: &mut Vec<u8>, packet: &TsPacket) -> Result<(), MuxError> {
@@ -575,10 +650,7 @@ impl MpegTsMuxer {
                 write_continuation(output, &header, data.get(..count).ok_or(MuxError::Writer)?)?;
                 pending.elementary.advance(count)?;
                 if pending.elementary.remaining == 0 {
-                    self.pending = None;
-                    self.stats.buffered_sample_bytes = 0;
-                    self.stats.buffered_media_duration_ns = 0;
-                    self.stats.piece_metadata_bytes = 0;
+                    self.finish_sample();
                 }
                 self.stats.emitted_packets += 1;
                 self.stats.emitted_bytes += TS_PACKET_BYTES as u64;
@@ -630,10 +702,7 @@ impl MpegTsMuxer {
             *discontinuity = false;
         }
         if finished {
-            self.pending = None;
-            self.stats.buffered_sample_bytes = 0;
-            self.stats.buffered_media_duration_ns = 0;
-            self.stats.piece_metadata_bytes = 0;
+            self.finish_sample();
         }
         let packet = TsPacket {
             header,
