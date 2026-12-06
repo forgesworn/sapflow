@@ -818,3 +818,115 @@ fn direct_continuation_refuses_invalid_extent_without_touching_output() {
         assert_eq!(output, vec![0xab; 3]);
     }
 }
+
+fn video_with_nals(ticks: i64, key: bool, nals: usize) -> SharedSample {
+    let mut payload = [0, 0, 0, 2, 0x41, 0x80].repeat(nals);
+    if key {
+        payload[4] = 0x65;
+    }
+    Arc::new(
+        EncodedSample::new(
+            Arc::new(CodecConfig::H264(video_config())),
+            SampleTiming::new(ticks, ticks, 3000, 90000).expect("timing"),
+            key,
+            Arc::from(payload),
+        )
+        .expect("framed sample"),
+    )
+}
+
+#[test]
+fn metadata_cache_reuses_capacity_and_releases_samples() {
+    let mut mux = MpegTsMuxer::new(config()).expect("mux");
+    // 13 NALs plus the keyframe headers fill 31 of the 32 reusable slots.
+    let video = video_with_nals(0, true, 13);
+    let video_ref = Arc::downgrade(&video);
+    mux.push(video).expect("video");
+    drain(&mut mux);
+    assert!(video_ref.upgrade().is_none());
+    assert!(mux.cached_pieces.is_empty());
+    assert_eq!(mux.cached_pieces.capacity(), CACHED_PIECES);
+    let retained_bytes = CACHED_PIECES * std::mem::size_of::<Piece>();
+    assert_eq!(mux.stats().piece_metadata_bytes, retained_bytes);
+    assert_eq!(mux.stats().buffered_sample_bytes, 0);
+
+    let audio = audio_at(0, &[1, 2, 3]);
+    let audio_ref = Arc::downgrade(&audio);
+    mux.push(audio).expect("audio");
+    assert_eq!(
+        mux.cached_pieces.capacity(),
+        0,
+        "queue moved into the sample"
+    );
+    assert_eq!(mux.stats().piece_metadata_bytes, retained_bytes);
+    drain(&mut mux);
+    assert!(audio_ref.upgrade().is_none());
+    assert!(mux.cached_pieces.is_empty());
+    assert_eq!(mux.cached_pieces.capacity(), CACHED_PIECES);
+}
+
+#[test]
+fn metadata_cache_discards_capacity_above_the_limit() {
+    let mut mux = MpegTsMuxer::new(config()).expect("mux");
+    mux.push(video_with_nals(0, true, 13)).expect("warm");
+    drain(&mut mux);
+    for (ticks, count) in [(3000, 16), (6000, MAX_NALS)] {
+        let sample = video_with_nals(ticks, false, count);
+        let sample_ref = Arc::downgrade(&sample);
+        mux.push(sample).expect("video");
+        assert!(mux.stats().piece_metadata_bytes > CACHED_PIECES * std::mem::size_of::<Piece>());
+        assert!(!drain(&mut mux).is_empty());
+        assert!(sample_ref.upgrade().is_none());
+        assert_eq!(mux.cached_pieces.capacity(), 0);
+        assert_eq!(mux.stats().piece_metadata_bytes, 0);
+    }
+}
+
+#[test]
+fn metadata_cache_keeps_state_on_rejection() {
+    for warm in [false, true] {
+        let mut mux = MpegTsMuxer::new(config()).expect("mux");
+        let ticks = if warm {
+            mux.push(video_with_nals(0, true, 13)).expect("warm");
+            drain(&mut mux);
+            3000
+        } else {
+            0
+        };
+        let before = mux.stats();
+        let capacity = mux.cached_pieces.capacity();
+        let sample = video_with_nals(ticks, true, MAX_NALS + 1);
+        let sample_ref = Arc::downgrade(&sample);
+        assert_eq!(mux.push(sample), Err(MuxError::TooManyNals));
+        assert_eq!(mux.push(audio_at(0, &[1; 8185])), Err(MuxError::AdtsLength));
+        assert!(sample_ref.upgrade().is_none());
+        assert!(mux.is_idle() && mux.cached_pieces.is_empty());
+        assert_eq!(mux.cached_pieces.capacity(), capacity);
+        assert_eq!(mux.stats(), before);
+        mux.push(video_with_nals(ticks, true, 13)).expect("retry");
+        drain(&mut mux);
+    }
+}
+
+#[test]
+fn metadata_cache_reset_drops_idle_capacity_and_pending_sample() {
+    let mut mux = MpegTsMuxer::new(config()).expect("mux");
+    mux.push(video_with_nals(0, true, 13)).expect("warm");
+    drain(&mut mux);
+    let before = mux.stats();
+    assert!(before.piece_metadata_bytes > 0);
+    let mut invalid = config();
+    invalid.pcr_interval = Duration::ZERO;
+    assert_eq!(mux.reset(invalid), Err(MuxError::InvalidConfig));
+    assert_eq!(mux.stats(), before);
+    mux.reset(config()).expect("idle reset");
+    assert_eq!(mux.cached_pieces.capacity(), 0);
+    assert_eq!(mux.stats().piece_metadata_bytes, 0);
+
+    let sample = video_with_nals(0, true, 13);
+    let sample_ref = Arc::downgrade(&sample);
+    mux.push(sample).expect("pending");
+    mux.reset(config()).expect("pending reset");
+    assert!(sample_ref.upgrade().is_none() && mux.is_idle());
+    assert_eq!(mux.stats().piece_metadata_bytes, 0);
+}
