@@ -72,10 +72,12 @@ Publish in dependency order. Each internal `path` dependency needs a
 
 ## Credentials
 
-Prefer crates.io trusted publishing from GitHub Actions (OpenID Connect):
-configure the `forgesworn/sapflow` repository and a release workflow as a
-trusted publisher for each crate on crates.io, and the workflow publishes
-without a long-lived token. The first publish of a new crate still has to be
+Releases publish by crates.io trusted publishing from GitHub Actions (OpenID
+Connect), with no stored token. Each published crate lists `forgesworn/sapflow`,
+`release-crates.yml` and the `crates-publish` environment as its trusted
+publisher. Run the Release crates workflow by hand from main with the release
+tag; `verify_only` checks the token exchange and runs a dry run without
+uploading. The first publish of a new crate still has to be
 done by an owner with an API token; scope it to `publish-new`, give it a
 short expiry, and revoke it afterwards.
 
