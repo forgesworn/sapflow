@@ -1972,3 +1972,55 @@ bitrates, TLS handshake cost under reconnect storms, or a real network.
 2026-10-20, the user: **keep experimenting.** Before any production
 switch: v4v's ingest gate against sapflow, Safari on an iPhone, and a test
 on separate machines.
+
+## Fragment assembly and transport stream ingest (13 December 2026)
+
+The HLS writer now checks the box sizes and run offsets before it allocates
+the output. It writes sample fields into the fragment once. This removes the
+probe header, the vector of offsets and the second set of per-sample fields.
+The byte comparison uses a frozen reference writer for streaming and recording,
+including shortened final audio durations. A size mismatch rejects the fragment.
+
+The following local measurements compare the library at `f4d00e51` with this
+change. Both used the same benchmark source, Rust 1.94.1 release builds and an
+Apple M1 running macOS 14.6.1. Eight process pairs alternated the order of
+the builds. Each value is the median across those eight processes.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Mixed video and audio, ns per part | 2,292 | 1,232 |
+| Large keyframe and audio, ns per part | 21,713 | 18,753 |
+| Ten audio samples, ns per part | 951 | 158 |
+| One small audio sample, ns per part | 585 | 59 |
+| Fragment output, MiB/s | 25,363 | 36,019 |
+| Fragment process CPU time, s | 0.555 | 0.440 |
+| Fragment process maximum RSS, MiB | 16.80 | 15.65 |
+| Transport stream input, MiB/s | 198.5 | 210.5 |
+| Ingest process CPU time, s | 0.985 | 0.935 |
+| Ingest process maximum RSS, MiB | 4.95 | 4.95 |
+
+To reproduce, use this revision's example source with both library revisions.
+Build each separately and save the executables between builds. Warm each
+once with one round before alternating the following runs.
+
+```sh
+cargo build --locked --release -p sapflow-hls \
+  --example fmp4-encode-bench --example ts-ingest-bench
+/usr/bin/time -l target/release/examples/fmp4-encode-bench \
+  --candidate-only --iterations 8000 --rounds 3
+/usr/bin/time -l target/release/examples/ts-ingest-bench --rounds 3000
+```
+
+Fragment times use the median of three rounds in each process. Throughput
+divides total bytes by total timed seconds per process. The fragment test
+reuses synthetic compressed payloads in memory. Its timed batches exclude
+fixture generation and equality checks. Process counters include both.
+Output sizes and final checksums agreed in every pair. The ingest example
+demuxes the same three-second fixture through the muxer in 1,316-byte chunks.
+
+Fragment CPU fell in all eight pairs and ingest CPU in seven. Maximum RSS
+fell in six fragment pairs and was effectively unchanged for ingest. Large
+keyframe time fell in five pairs. Scheduling, allocator state and cache reuse
+can affect these figures. They describe a local library workload. Server
+capacity, live latency, retained playlist memory and rankings against other
+engines require separate measurements.

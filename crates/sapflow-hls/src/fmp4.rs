@@ -1,14 +1,14 @@
 //! Fragmented MP4: the init segment and one `moof` + `mdat` per part.
 //!
-//! Box encoding comes from `mp4-atom`; this module only decides what goes in
-//! them. Track 1 is optional H.264 video at 90 kHz; track 2 is optional audio:
+//! Box framing uses `mp4-atom`. The fixed track run fields are written
+//! directly into the fragment. Track 1 is optional H.264 video at 90 kHz; track 2 is optional audio:
 //! AAC at its sample rate, or Opus at 48 kHz.
 
 use bytes::Bytes;
 use mp4_atom::{
     Audio, Avc1, Avcc, BufMut, Dinf, Dops, Dref, Encode, Esds, Ftyp, Hdlr, Mdhd, Mdia, Mfhd, Minf,
-    Moof, Moov, Mp4a, Mvex, Mvhd, Opus, Smhd, Stbl, Stco, Stsc, Stsd, Stsz, Stts, Tfdt, Tfhd, Tkhd,
-    Traf, Trak, Trex, Trun, TrunEntry, Url, Visual, Vmhd, esds,
+    Moov, Mp4a, Mvex, Mvhd, Opus, Smhd, Stbl, Stco, Stsc, Stsd, Stsz, Stts, Tfdt, Tfhd, Tkhd, Trak,
+    Trex, Url, Visual, Vmhd, esds,
 };
 
 use crate::codec::{AacConfig, AudioConfig, H264Config, OPUS_SAMPLE_RATE, OpusConfig};
@@ -690,81 +690,126 @@ pub(crate) fn encode_part_charged(
     )
 }
 
+// Sizes of the boxes we emit through mp4-atom. The tfdt is always version
+// 1, and every trun entry carries duration, size, flags and composition
+// offset. For a single sample its flags move to first_sample_flags without
+// changing the byte count. Check the actual encoded size before writing mdat.
+fn fragment_header_len(runs: &[TrackRun<'_>], native_recording: bool) -> Option<usize> {
+    const MOOF_MFHD: usize = 8 + 16;
+    const TRAF_TFHD_TFDT_TRUN: usize = 8 + 16 + 20 + 20;
+    const SAMPLE_FIELDS: usize = 4 * 4;
+    const AUDIO_ROLL_GROUP: usize = 28;
+
+    let mut len = MOOF_MFHD;
+    for run in runs.iter().filter(|run| !run.samples.is_empty()) {
+        len = len.checked_add(TRAF_TFHD_TFDT_TRUN)?;
+        len = len.checked_add(run.samples.len().checked_mul(SAMPLE_FIELDS)?)?;
+        if native_recording && run.track_id == AUDIO_TRACK {
+            len = len.checked_add(AUDIO_ROLL_GROUP)?;
+        }
+    }
+    u32::try_from(len).ok()?;
+    Some(len)
+}
+
+// ISO/IEC 14496-12, 8.8.8. The layout is fixed for our writer. Emit each
+// entry into the final buffer without allocating a second table of samples.
+// The layout check has already bounded every run start and the entire mdat.
+fn encode_track_run(
+    output: &mut Vec<u8>,
+    samples: &[Sample],
+    data_offset: &mut usize,
+    final_duration: Option<u32>,
+) -> mp4_atom::Result<()> {
+    const VERSION_1: u32 = 1 << 24; // signed composition offsets
+    const OFFSET_DURATION_SIZE_CTS: u32 = 0x001 | 0x100 | 0x200 | 0x800;
+    const FIRST_FLAGS: u32 = 0x004;
+    const SAMPLE_FLAGS: u32 = 0x400;
+    let flags = |s: &Sample| if s.sync { FLAGS_SYNC } else { FLAGS_NON_SYNC };
+    let single = samples.len() == 1;
+    output.encode_atom(b"trun", |output| {
+        let fields = if single { FIRST_FLAGS } else { SAMPLE_FLAGS };
+        (VERSION_1 | OFFSET_DURATION_SIZE_CTS | fields).encode(output)?;
+        (samples.len() as u32).encode(output)?;
+        (*data_offset as i32).encode(output)?;
+        if single {
+            flags(&samples[0]).encode(output)?;
+        }
+        for (index, sample) in samples.iter().enumerate() {
+            let duration = if index + 1 == samples.len() {
+                final_duration.unwrap_or(sample.duration)
+            } else {
+                sample.duration
+            };
+            duration.encode(output)?;
+            (sample.data.len() as u32).encode(output)?;
+            if !single {
+                flags(sample).encode(output)?;
+            }
+            sample.cts.encode(output)?;
+            *data_offset += sample.data.len();
+        }
+        Ok(())
+    })
+}
+
 fn encode_part_buffer(
     sequence_number: u32,
     runs: &[TrackRun<'_>],
     native_recording: bool,
     final_audio_duration: Option<u32>,
 ) -> Vec<u8> {
-    let runs: Vec<&TrackRun<'_>> = runs.iter().filter(|r| !r.samples.is_empty()).collect();
-
-    let build = |offsets: &[i32]| Moof {
-        mfhd: Mfhd { sequence_number },
-        traf: runs
-            .iter()
-            .zip(offsets)
-            .map(|(run, &offset)| Traf {
-                tfhd: Tfhd {
+    let Some(moof_len) = fragment_header_len(runs, native_recording) else {
+        return Vec::new();
+    };
+    let active = runs.iter().filter(|r| !r.samples.is_empty());
+    let lengths = active.clone().map(|run| {
+        run.samples.iter().try_fold(0usize, |length, sample| {
+            length.checked_add(sample.data.len())
+        })
+    });
+    let Some(capacity) = checked_part_layout(moof_len, lengths) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(capacity);
+    let mut data_offset = moof_len + 8;
+    let header = buf.encode_atom(b"moof", |output| {
+        Mfhd { sequence_number }.encode(output)?;
+        for run in active {
+            output.encode_atom(b"traf", |output| {
+                Tfhd {
                     track_id: run.track_id,
                     default_base_is_moof: true,
                     ..Default::default()
-                },
-                tfdt: Some(Tfdt {
+                }
+                .encode(output)?;
+                Tfdt {
                     base_media_decode_time: run.base_time,
-                }),
-                trun: vec![Trun {
-                    data_offset: Some(offset),
-                    entries: run
-                        .samples
-                        .iter()
-                        .enumerate()
-                        .map(|(index, s)| TrunEntry {
-                            duration: Some(
-                                if run.track_id == AUDIO_TRACK && index + 1 == run.samples.len() {
-                                    final_audio_duration.unwrap_or(s.duration)
-                                } else {
-                                    s.duration
-                                },
-                            ),
-                            size: Some(s.data.len() as u32),
-                            flags: Some(if s.sync { FLAGS_SYNC } else { FLAGS_NON_SYNC }),
-                            cts: Some(s.cts),
-                        })
-                        .collect(),
-                }],
-                sbgp: if native_recording && run.track_id == AUDIO_TRACK {
-                    vec![mp4_atom::Sbgp {
+                }
+                .encode(output)?;
+                let duration = if run.track_id == AUDIO_TRACK {
+                    final_audio_duration
+                } else {
+                    None
+                };
+                encode_track_run(output, run.samples, &mut data_offset, duration)?;
+                if native_recording && run.track_id == AUDIO_TRACK {
+                    mp4_atom::Sbgp {
                         grouping_type: b"roll".into(),
                         grouping_type_parameter: None,
                         entries: vec![mp4_atom::SbgpEntry {
                             sample_count: run.samples.len() as u32,
                             group_description_index: 1,
                         }],
-                    }]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            })
-            .collect(),
-    };
-
-    // The data offsets depend on the moof's own size, which does not depend
-    // on their values: encode once to measure, then again with real offsets.
-    let mut probe = Vec::new();
-    if build(&vec![0; runs.len()]).encode(&mut probe).is_err() {
-        return Vec::new();
-    }
-    let lengths = runs.iter().map(|run| {
-        run.samples.iter().try_fold(0usize, |length, sample| {
-            length.checked_add(sample.data.len())
-        })
+                    }
+                    .encode(output)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     });
-    let Some((offsets, capacity)) = checked_part_layout(probe.len(), lengths) else {
-        return Vec::new();
-    };
-    let mut buf = Vec::with_capacity(capacity);
-    if build(&offsets).encode(&mut buf).is_err() {
+    if header.is_err() || buf.len() != moof_len || data_offset != capacity {
         return Vec::new();
     }
     // Write shared sample payloads directly into the final fragment. Keep the
@@ -772,7 +817,7 @@ fn encode_part_buffer(
     // reallocations, or a second copy of every compressed sample.
     if buf
         .encode_atom(b"mdat", |output| {
-            for run in &runs {
+            for run in runs {
                 for sample in run.samples {
                     output.extend_from_slice(&sample.data);
                 }
@@ -791,16 +836,15 @@ fn encode_part_buffer(
 fn checked_part_layout(
     moof_len: usize,
     lengths: impl Iterator<Item = Option<usize>>,
-) -> Option<(Vec<i32>, usize)> {
+) -> Option<usize> {
     let header = moof_len.checked_add(8)?;
-    let mut offsets = Vec::with_capacity(lengths.size_hint().0);
     let mut data_len = 0usize;
     for length in lengths {
-        offsets.push(i32::try_from(header.checked_add(data_len)?).ok()?);
+        i32::try_from(header.checked_add(data_len)?).ok()?;
         data_len = data_len.checked_add(length?)?;
     }
     u32::try_from(data_len.checked_add(8)?).ok()?;
-    Some((offsets, header.checked_add(data_len)?))
+    header.checked_add(data_len)
 }
 
 /// Shared rational origin for a standalone recording. Each track subtracts
@@ -1381,7 +1425,7 @@ mod fmp4_reference;
 #[cfg(test)]
 mod direct_mdat_tests {
     use super::*;
-    use mp4_atom::{Decode, Mdat};
+    use mp4_atom::{Decode, Mdat, Moof};
 
     use super::fmp4_reference::before_direct_mdat;
 
@@ -1443,14 +1487,14 @@ mod direct_mdat_tests {
         let offset_limit = i32::MAX as usize - header;
         assert_eq!(
             layout(24, &[Some(offset_limit), Some(0)]),
-            Some((vec![header as i32, i32::MAX], i32::MAX as usize))
+            Some(i32::MAX as usize)
         );
         assert!(layout(24, &[Some(offset_limit + 1), Some(0)]).is_none());
         let mdat_limit = u32::MAX as usize - 8;
         if usize::BITS > 32 {
             assert_eq!(
                 layout(24, &[Some(mdat_limit)]),
-                Some((vec![header as i32], header + mdat_limit)),
+                Some(header + mdat_limit),
                 "one run can extend beyond signed offsets if its start fits"
             );
         }
@@ -1502,6 +1546,40 @@ mod direct_mdat_tests {
             encode_native_recording_part_with_final_audio_duration(1, &oversized_offset, 576)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn single_pass_header_preserves_offsets_when_track_tables_grow_and_shrink() {
+        let samples: Vec<_> = (0..97)
+            .map(|i| Sample {
+                duration: 1024 + i,
+                cts: i as i32 - 32,
+                sync: i % 3 == 0,
+                data: Bytes::from(vec![i as u8; (i % 11) as usize]),
+            })
+            .collect();
+        let run = |track_id, count| TrackRun {
+            track_id,
+            base_time: u64::MAX,
+            samples: &samples[..count],
+        };
+        for runs in [
+            vec![run(AUDIO_TRACK, 1), run(VIDEO_TRACK, 97)],
+            vec![
+                run(VIDEO_TRACK, 97),
+                run(AUDIO_TRACK, 0),
+                run(AUDIO_TRACK, 1),
+            ],
+            vec![run(VIDEO_TRACK, 3), run(AUDIO_TRACK, 97), run(3, 2)],
+        ] {
+            for (native, duration) in [(false, None), (true, Some(576))] {
+                let encoded = encode_part_buffer(1, &runs, native, duration);
+                let expected = before_direct_mdat(1, &runs, native, duration);
+                assert_eq!(encoded, expected);
+                assert_eq!(encoded.capacity(), encoded.len());
+                assert_layout(&Bytes::from(encoded), &runs, native, duration);
+            }
+        }
     }
 
     #[test]
@@ -1608,7 +1686,7 @@ mod direct_mdat_tests {
 #[cfg(test)]
 mod file_time_tests {
     use super::*;
-    use mp4_atom::Decode;
+    use mp4_atom::{Decode, Moof};
 
     fn fragment(video: u64, audio: u64) -> Bytes {
         let samples = [Sample {
