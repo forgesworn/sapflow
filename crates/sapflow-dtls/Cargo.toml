@@ -18,7 +18,7 @@ workspace = true
 [dependencies]
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 der = { version = "=0.8.3", features = ["alloc", "oid"] }
-ecdsa = { version = "=0.17.0", default-features = false, features = ["der"] }
+ecdsa = { version = "=0.17.1", default-features = false, features = ["der"] }
 getrandom = "=0.4.3"
 hmac = { version = "=0.13.0", features = ["zeroize"] }
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "precomputed-tables", "std"] }
