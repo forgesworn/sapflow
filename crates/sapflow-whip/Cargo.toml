@@ -16,13 +16,13 @@ categories = ["network-programming", "multimedia::video"]
 workspace = true
 
 [dependencies]
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 hmac = { version = "=0.13.0", features = ["zeroize"] }
 sapflow-dtls = { path = "../sapflow-dtls", version = "=0.2.0-rc.1" }
 sapflow-rtp = { path = "../sapflow-rtp", version = "=0.2.0-rc.1" }
 sha1 = { version = "=0.11.0", features = ["zeroize"] }
 subtle = "=2.6.1"
-zeroize = "=1.9.1"
+zeroize = "=1.9.2"
 
 [dev-dependencies]
 sapflow-dtls = { path = "../sapflow-dtls", features = ["testing"] }
