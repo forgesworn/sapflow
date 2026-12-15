@@ -21,7 +21,9 @@ updates:
   - package-ecosystem: cargo
     # Set `directories` per repo when the crates do not live at the root, e.g.
     # a repo with `/core` and `/linux` workspaces lists both.
-    directory: "/"
+    directories:
+      - "/"
+      - "/fuzz"
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
