@@ -1,4 +1,4 @@
-//! Finite, generated-input comparison of fragment encoding before/after direct mdat.
+//! Finite, generated-input comparison of the previous direct-mdat encoder and the integrated kit.
 //!
 //! cargo run --release -p sapflow-hls --example fmp4-encode-bench -- \
 //!   --iterations 2000 --rounds 6
@@ -30,7 +30,7 @@ impl Writer {
 
     fn encode(self, sequence: u32, runs: &[TrackRun<'_>]) -> Bytes {
         match self {
-            Self::Reference => reference::before_direct_mdat(sequence, runs, false, None),
+            Self::Reference => reference::before_kit(sequence, runs),
             Self::Candidate => fmp4::encode_part(sequence, runs),
         }
     }
@@ -161,6 +161,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // All generated sample allocation and warm-up happen outside timed batches.
     for workload in &workloads {
         let runs = workload.runs();
+        assert_eq!(
+            reference::before_direct_mdat(1, &runs, false, None),
+            Writer::Reference.encode(1, &runs),
+            "both independent baselines agree",
+        );
         for sequence in 0..16 {
             assert_eq!(
                 Writer::Reference.encode(sequence, &runs),
@@ -170,7 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     println!(
-        "{{\"kind\":\"method\",\"synthetic_payloads\":true,\"architecture\":\"{}\",\"debug_assertions\":{},\"iterations\":{},\"rounds\":{},\"timing\":\"encoding, allocation and drop; excludes fixture generation, checksum and equality checks\"}}",
+        "{{\"kind\":\"method\",\"reference\":\"3e751a1 direct mdat\",\"candidate\":\"integrated fmp4-kit\",\"synthetic_payloads\":true,\"architecture\":\"{}\",\"debug_assertions\":{},\"iterations\":{},\"rounds\":{},\"timing\":\"encoding, allocation and drop; excludes fixture generation, checksum and equality checks\"}}",
         std::env::consts::ARCH,
         cfg!(debug_assertions),
         iterations,

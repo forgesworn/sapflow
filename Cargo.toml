@@ -12,7 +12,7 @@ members = [
     "crates/sapflow-signet-ffi",
     "crates/sapflow-realtime-wasm",
 ]
-exclude = ["fuzz", "vendor/nostr-connect", "vendor/nostr-sdk", "vendor/async-wsocket"]
+exclude = ["fuzz", "vendor/fmp4-kit", "vendor/nostr-connect", "vendor/nostr-sdk", "vendor/async-wsocket"]
 
 [workspace.package]
 version = "0.1.0"

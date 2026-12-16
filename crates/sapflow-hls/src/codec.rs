@@ -32,9 +32,14 @@ pub struct H264Config {
 
 impl H264Config {
     /// Builds a config from raw SPS and PPS NAL units (with their headers,
-    /// without start codes). Fails if the SPS does not parse.
+    /// without start codes). Require the NAL types and lengths used by avcC
+    /// before accepting a new codec epoch. The SPS must also parse.
     pub fn new(sps: &[u8], pps: &[u8]) -> Option<Self> {
-        if sps.len() < 4 || pps.is_empty() {
+        if !(4..=usize::from(u16::MAX)).contains(&sps.len())
+            || !(1..=usize::from(u16::MAX)).contains(&pps.len())
+            || sps[0] & 0x9f != 7
+            || pps[0] & 0x9f != 8
+        {
             return None;
         }
         let nal = RefNal::new(sps, &[], true);

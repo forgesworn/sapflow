@@ -668,6 +668,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "fmp4-kit"
+version = "0.1.0"
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1947,6 +1951,7 @@ version = "0.1.0"
 dependencies = [
  "adts-reader",
  "bytes",
+ "fmp4-kit",
  "h264-reader",
  "mp4-atom",
  "mpeg2ts",

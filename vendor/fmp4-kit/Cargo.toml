@@ -1,0 +1,21 @@
+[package]
+name = "fmp4-kit"
+version = "0.1.0"
+authors = ["TheCryptoDonkey"]
+edition = "2024"
+rust-version = "1.94"
+description = "Bounded fragmented MP4 writing for live H.264 and AAC"
+license = "MIT"
+publish = false
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

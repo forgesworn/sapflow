@@ -34,14 +34,19 @@ fuzz_target!(|data: &[u8]| {
             file.rsplit('/').next().expect("generated file name")
         ));
     }
-    let _ = AacConfig::from_audio_specific_config(data);
-    let _ = codec::avc_decoder_config(data);
+    let audio = AacConfig::from_audio_specific_config(data);
+    if let Some((sps, pps, _)) = codec::avc_decoder_config(data)
+        && let Some(video) = codec::H264Config::new(&sps, &pps)
+    {
+        assert!(!sapflow_hls::fmp4::init_segment(&video, audio.as_ref()).is_empty());
+    }
     let _ = codec::adts_frames(data);
     let _ = codec::access_unit(data);
     for n in 1..=4 {
         let _ = codec::access_unit_avcc(data, n);
     }
     if data.len() > 4 {
-        let _ = codec::H264Config::new(data, &data[..2]);
+        // Give raw SPS input a distinct PPS header so it can reach the SPS parser.
+        let _ = codec::H264Config::new(data, &[0x68]);
     }
 });

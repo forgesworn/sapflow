@@ -1,34 +1,24 @@
 //! Fragmented MP4: the init segment and one `moof` + `mdat` per part.
 //!
-//! Box encoding comes from `mp4-atom`; this module only decides what goes in
-//! them. Track 1 is optional H.264 video at 90 kHz; track 2 is optional AAC at its
-//! sample rate.
+//! Sapflow owns stream configuration and recording timing. The kit writes
+//! H.264 on track 1 at 90 kHz and AAC on track 2 at the configured rate.
 
 use bytes::Bytes;
-use mp4_atom::{
-    Audio, Avc1, Avcc, BufMut, Dinf, Dref, Encode, Esds, Ftyp, Hdlr, Mdhd, Mdia, Mfhd, Minf, Moof,
-    Moov, Mp4a, Mvex, Mvhd, Smhd, Stbl, Stco, Stsc, Stsd, Stsz, Stts, Tfdt, Tfhd, Tkhd, Traf, Trak,
-    Trex, Trun, TrunEntry, Url, Visual, Vmhd, esds,
-};
+use fmp4_kit as kit;
 
 use crate::codec::{AacConfig, H264Config};
 use crate::recording_programme::ProgrammeRecordingPresentation;
 use crate::recording_timing::{MOVIE_TIMESCALE, RecordingPresentation, TimingError};
 
 /// `track_ID` of the video track.
-pub const VIDEO_TRACK: u32 = 1;
+pub const VIDEO_TRACK: u32 = kit::Track::Video as u32;
 /// `track_ID` of the audio track.
-pub const AUDIO_TRACK: u32 = 2;
+pub const AUDIO_TRACK: u32 = kit::Track::Audio as u32;
 /// Ticks per second on the video track: 90 kHz, the MPEG-TS clock.
 pub const VIDEO_TIMESCALE: u32 = 90_000;
 /// Largest generated fragment accepted by [`rebase_part_for_file`]. Recording
 /// admission can apply this same limit before retaining a fragment for writing.
 pub const MAX_FILE_FRAGMENT_BYTES: usize = 64 * 1024 * 1024;
-
-/// Sample flags (ISO/IEC 14496-12 8.8.3.1): a sync sample depends on
-/// nothing; any other sample depends on others and is not a sync sample.
-const FLAGS_SYNC: u32 = 0x0200_0000;
-const FLAGS_NON_SYNC: u32 = 0x0101_0000;
 
 /// One encoded frame, ready to place in a part.
 #[derive(Debug, Clone)]
@@ -101,26 +91,33 @@ pub fn init_segment_for_native_recording(
     {
         return Err(TimingError::Unsupported);
     }
-    native_recording_init(
+    let video_edit = presentation
+        .video_start
+        .zip(presentation.video_end)
+        .map(|(start, end)| -> Result<_, TimingError> {
+            Ok(kit::Edit {
+                delay: movie_ticks(start, VIDEO_TIMESCALE)?,
+                media_time: start,
+                duration: movie_ticks(
+                    end.checked_sub(start).ok_or(TimingError::Inconsistent)?,
+                    VIDEO_TIMESCALE,
+                )?,
+            })
+        })
+        .transpose()?;
+    write_init(
         video,
-        audio,
-        NativeInitPresentation {
-            movie_duration: presentation.movie_duration()?,
-            audio: NativeAudioPresentation {
-                delay: presentation
-                    .audio_start
-                    .checked_mul(15)
-                    .ok_or(TimingError::Overflow)?,
+        Some(audio),
+        kit::Presentation::Edited {
+            audio: kit::Edit {
+                delay: movie_ticks(presentation.audio_start, 48_000)?,
                 media_time: presentation
                     .audio_start
                     .checked_add(u64::from(presentation.leading_frames))
                     .ok_or(TimingError::Overflow)?,
-                duration: presentation
-                    .valid_audio_frames()
-                    .checked_mul(15)
-                    .ok_or(TimingError::Overflow)?,
+                duration: movie_ticks(presentation.valid_audio_frames(), 48_000)?,
             },
-            video: presentation.video_start.zip(presentation.video_end),
+            video: video_edit,
         },
     )
 }
@@ -136,373 +133,73 @@ pub fn init_segment_for_programme_recording(
     if audio.audio_specific_config() != [0x11, 0x88] {
         return Err(TimingError::Unsupported);
     }
-    native_recording_init(
+    presentation.movie_extent()?;
+    write_init(
         None,
-        audio,
-        NativeInitPresentation {
-            movie_duration: presentation.movie_extent()?.duration_ticks,
-            audio: NativeAudioPresentation {
+        Some(audio),
+        kit::Presentation::Edited {
+            audio: kit::Edit {
                 delay: presentation.movie_delay_ticks(),
                 media_time: presentation.media_time(),
-                duration: presentation
-                    .presented_frames()
-                    .checked_mul(15)
-                    .ok_or(TimingError::Overflow)?,
+                duration: movie_ticks(presentation.presented_frames(), 48_000)?,
             },
             video: None,
         },
     )
 }
 
-struct NativeAudioPresentation {
-    delay: u64,
-    media_time: u64,
-    duration: u64,
-}
+const _: () = assert!(MOVIE_TIMESCALE == kit::EDIT_TIMESCALE);
 
-struct NativeInitPresentation {
-    movie_duration: u64,
-    audio: NativeAudioPresentation,
-    video: Option<(u64, u64)>,
-}
-
-fn native_recording_init(
-    video: Option<&H264Config>,
-    audio: &AacConfig,
-    presentation: NativeInitPresentation,
-) -> Result<Bytes, TimingError> {
-    let encode = |result: mp4_atom::Result<()>| result.map_err(|_| TimingError::Unsupported);
-    let mut output = Vec::new();
-    encode(
-        Ftyp {
-            major_brand: b"iso5".into(),
-            minor_version: 1,
-            compatible_brands: vec![b"iso5".into(), b"iso6".into(), b"mp41".into()],
-        }
-        .encode(&mut output),
-    )?;
-    let mut movie = Vec::new();
-    let duration = presentation.movie_duration;
-    encode(
-        Mvhd {
-            timescale: MOVIE_TIMESCALE,
-            duration,
-            rate: 1.into(),
-            volume: 1.into(),
-            next_track_id: 3,
-            ..Default::default()
-        }
-        .encode(&mut movie),
-    )?;
-    let mut trex = Vec::with_capacity(2);
-    if let Some(config) = video {
-        let mut track = video_trak(config);
-        let (first, end) = presentation.video.ok_or(TimingError::Inconsistent)?;
-        track.tkhd.duration = end.checked_mul(8).ok_or(TimingError::Overflow)?;
-        track.mdia.mdhd.duration = 0; // Empty fragmented init: media duration comes from truns.
-        native_track(
-            &track,
-            first.checked_mul(8).ok_or(TimingError::Overflow)?,
-            first,
-            end.checked_sub(first)
-                .ok_or(TimingError::Inconsistent)?
-                .checked_mul(8)
-                .ok_or(TimingError::Overflow)?,
-            &mut movie,
-        )?;
-        trex.push(Trex {
-            track_id: VIDEO_TRACK,
-            default_sample_description_index: 1,
-            ..Default::default()
-        });
-    }
-    let mut track = audio_trak(audio);
-    let delay = presentation.audio.delay;
-    let audio_duration = presentation.audio.duration;
-    track.tkhd.duration = delay
-        .checked_add(audio_duration)
-        .ok_or(TimingError::Overflow)?;
-    track.mdia.mdhd.duration = 0; // Do not add the fragment coded extent twice in Apple readers.
-    track.mdia.minf.stbl.sgpd = vec![mp4_atom::Sgpd {
-        grouping_type: b"roll".into(),
-        default_length: Some(2),
-        default_group_description_index: None,
-        static_group_description: false,
-        static_mapping: false,
-        essential: false,
-        entries: vec![mp4_atom::SgpdEntry {
-            description_length: Some(2),
-            entry: mp4_atom::AnySampleGroupEntry::UnknownGroupingType(
-                b"roll".into(),
-                vec![255, 255],
-            ),
-        }],
-    }];
-    native_track(
-        &track,
-        delay,
-        presentation.audio.media_time,
-        audio_duration,
-        &mut movie,
-    )?;
-    trex.push(Trex {
-        track_id: AUDIO_TRACK,
-        default_sample_description_index: 1,
-        ..Default::default()
-    });
-    encode(
-        Mvex {
-            trex,
-            mehd: Some(mp4_atom::Mehd {
-                fragment_duration: duration,
-            }),
-        }
-        .encode(&mut movie),
-    )?;
-    native_box(b"moov", &movie, &mut output)?;
-    Ok(Bytes::from(output))
-}
-
-// Only serialises metadata we construct, not a parser or another media muxer.
-// mp4-atom chooses elst v0 for small values; explicit v1 avoids later layout growth.
-fn native_track(
-    track: &Trak,
-    delay: u64,
-    media_time: u64,
-    duration: u64,
-    output: &mut Vec<u8>,
-) -> Result<(), TimingError> {
-    if media_time > i64::MAX as u64 {
-        return Err(TimingError::Overflow);
-    }
-    let mut body = Vec::new();
-    track
-        .tkhd
-        .encode(&mut body)
-        .map_err(|_| TimingError::Unsupported)?;
-    track
-        .mdia
-        .encode(&mut body)
-        .map_err(|_| TimingError::Unsupported)?;
-    let mut edits = vec![1, 0, 0, 0];
-    edits.extend_from_slice(&(if delay == 0 { 1_u32 } else { 2 }).to_be_bytes());
-    if delay > 0 {
-        edits.extend_from_slice(&delay.to_be_bytes());
-        edits.extend_from_slice(&(-1_i64).to_be_bytes());
-        edits.extend_from_slice(&65536_u32.to_be_bytes());
-    }
-    edits.extend_from_slice(&duration.to_be_bytes());
-    edits.extend_from_slice(&media_time.to_be_bytes());
-    edits.extend_from_slice(&65536_u32.to_be_bytes());
-    let mut edts = Vec::new();
-    native_box(b"elst", &edits, &mut edts)?;
-    native_box(b"edts", &edts, &mut body)?;
-    native_box(b"trak", &body, output)
-}
-
-fn native_box(kind: &[u8; 4], body: &[u8], output: &mut Vec<u8>) -> Result<(), TimingError> {
-    let length = u32::try_from(body.len().checked_add(8).ok_or(TimingError::Overflow)?)
-        .map_err(|_| TimingError::Overflow)?;
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(kind);
-    output.extend_from_slice(body);
-    Ok(())
+// The two native clocks divide the movie clock exactly.
+fn movie_ticks(ticks: u64, rate: u32) -> Result<u64, TimingError> {
+    ticks
+        .checked_mul(u64::from(MOVIE_TIMESCALE / rate))
+        .ok_or(TimingError::Overflow)
 }
 
 fn init(video: Option<&H264Config>, audio: Option<&AacConfig>, duration_ms: Option<u64>) -> Bytes {
-    let ftyp = Ftyp {
-        major_brand: b"iso5".into(),
-        minor_version: 1,
-        compatible_brands: vec![b"iso5".into(), b"iso6".into(), b"mp41".into()],
+    let presentation = match duration_ms {
+        Some(duration_ms) => kit::Presentation::Recording { duration_ms },
+        None => kit::Presentation::Live,
     };
-
-    let mut trak = Vec::with_capacity(2);
-    let mut trex = Vec::with_capacity(2);
-    if let Some(video) = video {
-        trak.push(video_trak(video));
-        trex.push(Trex {
-            track_id: VIDEO_TRACK,
-            default_sample_description_index: 1,
-            ..Default::default()
-        });
-    }
-    if let Some(a) = audio {
-        trak.push(audio_trak(a));
-        trex.push(Trex {
-            track_id: AUDIO_TRACK,
-            default_sample_description_index: 1,
-            ..Default::default()
-        });
-    }
-
-    let moov = Moov {
-        mvhd: Mvhd {
-            timescale: 1000,
-            rate: 1.into(),
-            volume: 1.into(),
-            next_track_id: if audio.is_some() { 3 } else { 2 },
-            duration: duration_ms.unwrap_or(0),
-            ..Default::default()
-        },
-        mvex: Some(Mvex {
-            trex,
-            mehd: duration_ms.map(|d| mp4_atom::Mehd {
-                fragment_duration: d,
-            }),
-        }),
-        trak,
-        ..Default::default()
-    };
-
-    let mut buf = Vec::new();
-    // Encoding into a Vec cannot run out of space; the only failures are
-    // values that do not fit their fields, which our own configs never hold.
-    if ftyp.encode(&mut buf).is_err() || moov.encode(&mut buf).is_err() {
-        return Bytes::new();
-    }
-    Bytes::from(buf)
+    write_init(video, audio, presentation).unwrap_or_default()
 }
 
-fn empty_stbl(stsd: Stsd) -> Stbl {
-    Stbl {
-        stsd,
-        stts: Stts::default(),
-        stsc: Stsc::default(),
-        stsz: Stsz::default(),
-        stco: Some(Stco::default()),
-        ..Default::default()
-    }
-}
-
-fn dinf() -> Dinf {
-    Dinf {
-        dref: Dref {
-            urls: vec![Url {
-                location: String::new(),
-            }],
-        },
-    }
-}
-
-fn video_trak(v: &H264Config) -> Trak {
-    let avc1 = Avc1 {
-        visual: Visual {
-            data_reference_index: 1,
-            width: v.width,
-            height: v.height,
-            ..Default::default()
-        },
-        avcc: Avcc {
-            configuration_version: 1,
-            avc_profile_indication: v.profile(),
-            profile_compatibility: v.compatibility(),
-            avc_level_indication: v.level(),
-            length_size: 4,
-            sequence_parameter_sets: vec![v.sps.clone()],
-            picture_parameter_sets: vec![v.pps.clone()],
-            ext: None,
-        },
-        btrt: None,
-        colr: None,
-        pasp: None,
-        taic: None,
-        fiel: None,
-    };
-    Trak {
-        tkhd: Tkhd {
-            track_id: VIDEO_TRACK,
-            enabled: true,
-            in_movie: true,
-            width: v.width.into(),
-            height: v.height.into(),
-            ..Default::default()
-        },
-        mdia: Mdia {
-            mdhd: Mdhd {
-                timescale: VIDEO_TIMESCALE,
-                language: "und".into(),
-                ..Default::default()
-            },
-            hdlr: Hdlr {
-                handler: b"vide".into(),
-                name: "VideoHandler".into(),
-            },
-            minf: Minf {
-                vmhd: Some(Vmhd::default()),
-                dinf: dinf(),
-                stbl: empty_stbl(Stsd {
-                    codecs: vec![avc1.into()],
-                }),
-                ..Default::default()
-            },
-        },
-        ..Default::default()
-    }
-}
-
-fn audio_trak(a: &AacConfig) -> Trak {
-    let mp4a = Mp4a {
-        audio: Audio {
-            data_reference_index: 1,
-            channel_count: u16::from(a.channels),
-            sample_size: 16,
-            sample_rate: (a.sample_rate.min(u32::from(u16::MAX)) as u16).into(),
-        },
-        esds: Esds {
-            es_desc: esds::EsDescriptor {
-                es_id: AUDIO_TRACK as u16,
-                dec_config: esds::DecoderConfig {
-                    object_type_indication: 0x40,
-                    stream_type: 5,
-                    dec_specific: Some(esds::DecoderSpecific {
-                        profile: a.object_type,
-                        freq_index: a.sample_rate_index,
-                        chan_conf: a.channels,
-                        raw: a.audio_specific_config().to_vec(),
-                    }),
-                    ..Default::default()
-                },
-                sl_config: esds::SLConfig {},
-            },
-        },
-        btrt: None,
-        taic: None,
-    };
-    Trak {
-        tkhd: Tkhd {
-            track_id: AUDIO_TRACK,
-            alternate_group: 1,
-            enabled: true,
-            in_movie: true,
-            volume: 1.into(),
-            ..Default::default()
-        },
-        mdia: Mdia {
-            mdhd: Mdhd {
-                timescale: a.sample_rate,
-                language: "und".into(),
-                ..Default::default()
-            },
-            hdlr: Hdlr {
-                handler: b"soun".into(),
-                name: "SoundHandler".into(),
-            },
-            minf: Minf {
-                smhd: Some(Smhd::default()),
-                dinf: dinf(),
-                stbl: empty_stbl(Stsd {
-                    codecs: vec![mp4a.into()],
-                }),
-                ..Default::default()
-            },
-        },
-        ..Default::default()
-    }
+fn write_init(
+    video: Option<&H264Config>,
+    audio: Option<&AacConfig>,
+    presentation: kit::Presentation,
+) -> Result<Bytes, TimingError> {
+    let video = video.map(|v| kit::Avc {
+        width: v.width,
+        height: v.height,
+        sps: &v.sps,
+        pps: &v.pps,
+    });
+    let audio = audio
+        .map(|a| {
+            let config = kit::Aac::from_indexed(a.object_type, a.sample_rate_index, a.channels)
+                .map_err(|_| TimingError::Unsupported)?;
+            if config.sample_rate() != a.sample_rate {
+                return Err(TimingError::Unsupported);
+            }
+            Ok(config)
+        })
+        .transpose()?;
+    kit::Init::new(video, audio, presentation)
+        .and_then(|init| init.to_vec())
+        .map(Bytes::from)
+        .map_err(|error| match error {
+            kit::Error::Overflow => TimingError::Overflow,
+            kit::Error::Timing => TimingError::Inconsistent,
+            _ => TimingError::Unsupported,
+        })
 }
 
 /// Builds one `moof` + `mdat` holding every run, in order.
-/// Returns empty bytes if the fragment cannot use 32-bit box sizes and signed
-/// 32-bit track data offsets. Payloads are copied once into the final fragment.
+/// Accepts at most one non-empty run per declared track. An empty part
+/// retains its sequence header. Unknown or repeated active tracks and
+/// unrepresentable layouts return empty bytes. Each payload is copied once.
 pub fn encode_part(sequence_number: u32, runs: &[TrackRun<'_>]) -> Bytes {
     encode_part_inner(sequence_number, runs, false, None)
 }
@@ -539,111 +236,87 @@ fn encode_part_inner(
     native_recording: bool,
     final_audio_duration: Option<u32>,
 ) -> Bytes {
-    let runs: Vec<&TrackRun<'_>> = runs.iter().filter(|r| !r.samples.is_empty()).collect();
-
-    let build = |offsets: &[i32]| Moof {
-        mfhd: Mfhd { sequence_number },
-        traf: runs
-            .iter()
-            .zip(offsets)
-            .map(|(run, &offset)| Traf {
-                tfhd: Tfhd {
-                    track_id: run.track_id,
-                    default_base_is_moof: true,
-                    ..Default::default()
-                },
-                tfdt: Some(Tfdt {
-                    base_media_decode_time: run.base_time,
-                }),
-                trun: vec![Trun {
-                    data_offset: Some(offset),
-                    entries: run
-                        .samples
-                        .iter()
-                        .enumerate()
-                        .map(|(index, s)| TrunEntry {
-                            duration: Some(
-                                if run.track_id == AUDIO_TRACK && index + 1 == run.samples.len() {
-                                    final_audio_duration.unwrap_or(s.duration)
-                                } else {
-                                    s.duration
-                                },
-                            ),
-                            size: Some(s.data.len() as u32),
-                            flags: Some(if s.sync { FLAGS_SYNC } else { FLAGS_NON_SYNC }),
-                            cts: Some(s.cts),
-                        })
-                        .collect(),
-                }],
-                sbgp: if native_recording && run.track_id == AUDIO_TRACK {
-                    vec![mp4_atom::Sbgp {
-                        grouping_type: b"roll".into(),
-                        grouping_type_parameter: None,
-                        entries: vec![mp4_atom::SbgpEntry {
-                            sample_count: run.samples.len() as u32,
-                            group_description_index: 1,
-                        }],
-                    }]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            })
-            .collect(),
+    let mode = if native_recording {
+        kit::AudioMode::Roll {
+            final_duration: final_audio_duration,
+        }
+    } else {
+        kit::AudioMode::Standard
     };
-
-    // The data offsets depend on the moof's own size, which does not depend
-    // on their values: encode once to measure, then again with real offsets.
-    let mut probe = Vec::new();
-    if build(&vec![0; runs.len()]).encode(&mut probe).is_err() {
-        return Bytes::new();
-    }
-    let lengths = runs.iter().map(|run| {
-        run.samples.iter().try_fold(0usize, |length, sample| {
-            length.checked_add(sample.data.len())
-        })
-    });
-    let Some((offsets, capacity)) = checked_part_layout(probe.len(), lengths) else {
-        return Bytes::new();
-    };
-    let mut buf = Vec::with_capacity(capacity);
-    if build(&offsets).encode(&mut buf).is_err() {
-        return Bytes::new();
-    }
-    // Write shared sample payloads directly into the final fragment. Keep the
-    // same mp4-atom box framing without a temporary payload Vec, its growth
-    // reallocations, or a second copy of every compressed sample.
-    if buf
-        .encode_atom(b"mdat", |output| {
-            for run in &runs {
-                for sample in run.samples {
-                    output.extend_from_slice(&sample.data);
-                }
-            }
-            Ok(())
-        })
-        .is_err()
-    {
-        return Bytes::new();
-    }
-    Bytes::from(buf)
+    write_part(sequence_number, runs, mode).unwrap_or_default()
 }
 
-// mp4-atom's Atom encoder supports 32-bit sizes, not extended mdat boxes.
-// Validate representability before allocating the final payload-sized buffer.
-fn checked_part_layout(
-    moof_len: usize,
-    lengths: impl Iterator<Item = Option<usize>>,
-) -> Option<(Vec<i32>, usize)> {
-    let header = moof_len.checked_add(8)?;
-    let mut offsets = Vec::with_capacity(lengths.size_hint().0);
-    let mut data_len = 0usize;
-    for length in lengths {
-        offsets.push(i32::try_from(header.checked_add(data_len)?).ok()?);
-        data_len = data_len.checked_add(length?)?;
+fn write_part(sequence: u32, runs: &[TrackRun<'_>], mode: kit::AudioMode) -> Option<Bytes> {
+    let mut active = runs.iter().filter(|run| !run.samples.is_empty());
+    let Some(first) = active.next() else {
+        return kit::Fragment::empty(sequence)
+            .to_vec()
+            .ok()
+            .map(Bytes::from);
+    };
+    let second = active.next();
+    if active.next().is_some() || second.is_some_and(|r| r.track_id == first.track_id) {
+        return None;
     }
-    u32::try_from(data_len.checked_add(8)?).ok()?;
-    Some((offsets, header.checked_add(data_len)?))
+    // A typical 200 ms part contains six video frames and ten AAC units.
+    // Borrow the Bytes in place. Only larger parts need heap space for descriptors.
+    let count = first
+        .samples
+        .len()
+        .checked_add(second.map_or(0, |r| r.samples.len()))?;
+    const BLANK: kit::Sample<'static> = kit::Sample {
+        duration: 0,
+        cts: 0,
+        sync: false,
+        data: &[],
+    };
+    let mut inline = [BLANK; 32];
+    let mut spill = Vec::new();
+    let samples = if count <= inline.len() {
+        &mut inline[..count]
+    } else {
+        spill.try_reserve_exact(count).ok()?;
+        spill.resize(count, BLANK);
+        spill.as_mut_slice()
+    };
+    let (left, right) = samples.split_at_mut(first.samples.len());
+    let a = borrow_run(first, left)?;
+    let mut tracks = [a; 2];
+    let tracks = if let Some(run) = second {
+        tracks[1] = borrow_run(run, right)?;
+        &tracks[..]
+    } else {
+        &tracks[..1]
+    };
+    kit::Fragment::new(sequence, tracks, mode)
+        .ok()?
+        .to_vec()
+        .ok()
+        .map(Bytes::from)
+}
+
+fn borrow_run<'a>(
+    run: &TrackRun<'a>,
+    output: &'a mut [kit::Sample<'a>],
+) -> Option<kit::TrackRun<'a>> {
+    let track = match run.track_id {
+        VIDEO_TRACK => kit::Track::Video,
+        AUDIO_TRACK => kit::Track::Audio,
+        _ => return None,
+    };
+    for (s, slot) in run.samples.iter().zip(output.iter_mut()) {
+        *slot = kit::Sample {
+            duration: s.duration,
+            cts: s.cts,
+            sync: s.sync,
+            data: s.data.as_ref(),
+        };
+    }
+    Some(kit::TrackRun {
+        track,
+        base_time: run.base_time,
+        samples: output,
+    })
 }
 
 /// Shared rational origin for a standalone recording. Each track subtracts
@@ -807,7 +480,7 @@ pub fn rebase_part_for_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mp4_atom::{Decode, Moof as M};
+    use mp4_atom::{Decode, Ftyp, Moof as M, Moov};
 
     fn video() -> H264Config {
         H264Config::new(
@@ -938,9 +611,9 @@ mod fmp4_reference;
 #[cfg(test)]
 mod direct_mdat_tests {
     use super::*;
-    use mp4_atom::{Decode, Mdat};
+    use mp4_atom::{Decode, Mdat, Moof};
 
-    use super::fmp4_reference::before_direct_mdat;
+    use super::fmp4_reference::{before_direct_mdat, before_kit};
 
     fn assert_layout(
         bytes: &Bytes,
@@ -994,30 +667,92 @@ mod direct_mdat_tests {
 
     #[test]
     fn fragment_layout_checks_box_offset_and_machine_integer_boundaries() {
-        let layout =
-            |moof, lengths: &[Option<usize>]| checked_part_layout(moof, lengths.iter().copied());
-        let header = 32;
-        let offset_limit = i32::MAX as usize - header;
-        assert_eq!(
-            layout(24, &[Some(offset_limit), Some(0)]),
-            Some((vec![header as i32, i32::MAX], i32::MAX as usize))
-        );
-        assert!(layout(24, &[Some(offset_limit + 1), Some(0)]).is_none());
-        let mdat_limit = u32::MAX as usize - 8;
-        if usize::BITS > 32 {
-            assert_eq!(
-                layout(24, &[Some(mdat_limit)]),
-                Some((vec![header as i32], header + mdat_limit)),
-                "one run can extend beyond signed offsets if its start fits"
-            );
+        // Share a single MiB across descriptors. Exercise the real writer's
+        // preflight at the exact limits without allocating a multi-GiB result.
+        let mib = 1 << 20;
+        let data = vec![0; mib];
+        let sample = kit::Sample {
+            duration: 3000,
+            cts: 0,
+            sync: true,
+            data: &data,
+        };
+        let mut frames = vec![sample; 4096];
+        let audio = kit::TrackRun {
+            track: kit::Track::Audio,
+            base_time: 0,
+            samples: &[sample],
+        };
+        let fits = |samples: &[kit::Sample<'_>], mixed| {
+            let video = kit::TrackRun {
+                track: kit::Track::Video,
+                base_time: 0,
+                samples,
+            };
+            let runs = [video, audio];
+            kit::Fragment::new(
+                1,
+                &runs[..if mixed { 2 } else { 1 }],
+                kit::AudioMode::Standard,
+            )
+            .is_ok()
+        };
+        let header = 32 + 2 * 64 + 16 * 2049;
+        frames[2047].data = &data[..mib - header - 1];
+        assert!(fits(&frames[..2048], true), "second track at i32::MAX");
+        frames[2047].data = &data[..mib - header];
+        assert!(!fits(&frames[..2048], true));
+        frames[2047] = sample;
+        frames[4095].data = &data[..mib - 9];
+        assert_eq!(fits(&frames, false), usize::BITS > 32, "mdat at u32::MAX");
+        frames[4095].data = &data[..mib - 8];
+        assert!(!fits(&frames, false));
+    }
+
+    #[test]
+    fn mixed_parts_match_at_inline_and_spill_boundaries() {
+        let samples = vec![
+            Sample {
+                duration: 1024,
+                cts: -12,
+                sync: true,
+                data: Bytes::from_static(b"frame")
+            };
+            96
+        ];
+        let video = TrackRun {
+            track_id: VIDEO_TRACK,
+            base_time: 1,
+            samples: &samples[..6],
+        };
+        for count in [25, 26, 27, 96] {
+            let audio = TrackRun {
+                track_id: AUDIO_TRACK,
+                base_time: 7,
+                samples: &samples[..count],
+            };
+            for runs in [[video.clone(), audio.clone()], [audio, video.clone()]] {
+                assert_eq!(
+                    encode_part(2, &runs),
+                    before_direct_mdat(2, &runs, false, None)
+                );
+                assert_eq!(
+                    encode_native_recording_part_with_final_audio_duration(2, &runs, 17),
+                    before_direct_mdat(2, &runs, true, Some(17))
+                );
+            }
         }
-        assert!(layout(24, &[Some(mdat_limit + 1)]).is_none());
-        assert!(layout(usize::MAX, &[]).is_none());
-        assert!(layout(24, &[Some(usize::MAX)]).is_none());
-        let overflowing_run = [usize::MAX, 1]
-            .into_iter()
-            .try_fold(0usize, usize::checked_add);
-        assert!(layout(24, &[overflowing_run]).is_none());
+        assert!(encode_part(1, &[video.clone(), video.clone()]).is_empty());
+        assert!(
+            encode_part(
+                1,
+                &[TrackRun {
+                    track_id: 3,
+                    ..video
+                }]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1127,6 +862,7 @@ mod direct_mdat_tests {
                     assert_eq!(actual, before, "sequence {sequence}, native {native}");
                     assert_layout(&actual, runs, native, None);
                     if !native {
+                        assert_eq!(actual, before_kit(sequence, runs));
                         let mut old_origin = None;
                         let mut new_origin = None;
                         assert_eq!(
@@ -1165,7 +901,7 @@ mod direct_mdat_tests {
 #[cfg(test)]
 mod file_time_tests {
     use super::*;
-    use mp4_atom::Decode;
+    use mp4_atom::{Decode, Moof};
 
     fn fragment(video: u64, audio: u64) -> Bytes {
         let samples = [Sample {

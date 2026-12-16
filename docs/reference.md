@@ -192,7 +192,7 @@ Pinned in the crates' `Cargo.toml`. These are decisions the user may revisit.
 | MPEG-TS demux | `mpeg2ts` 0.6.1 | Fed one 188-byte packet at a time from our buffer (`sapflow_hls::ingest`), because its reader treats some stream errors as fatal and stops at end of input. |
 | H.264 | `h264-reader` 0.9.0 | Annex B splitting and SPS parsing. |
 | AAC | `adts-reader` 0.4.0 | ADTS headers. It reports the raw-block count as the field plus one. |
-| fMP4 writing | `mp4-atom` 0.16.2 | `ftyp`/`moov`/`moof`/`mdat` encoding. |
+| fMP4 writing | ForgeSworn [`fmp4-kit` 0.1.0](../vendor/fmp4-kit/SOURCE.md) | MIT, no external dependencies. Writes `ftyp`, `moov`, `moof` and `mdat`. Tests and benchmarks retain `mp4-atom` 0.16.2 for independent comparison. |
 | RTMP (M2) | our own, `sapflow-rtmp` | Publish only, sans-IO: handshake (original and digest forms), chunk stream, AMF0, the publish commands. Replaced `rml_rtmp` 0.8.0 (last release 2023-04), in which fuzzing found two panics on unauthenticated input. The digest handshake uses `hmac` 0.12.1 and `sha2` 0.10.9. |
 | Fuzzing (M5) | `cargo-fuzz` | |
 
