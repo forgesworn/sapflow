@@ -26,10 +26,24 @@ cargo tree --locked -p sapflow -e normal
 The muxer seals one contiguous allocation per part. Every clone and slice
 keeps its allocation charged until the final holder releases it. Segments
 continue to share those parts. This preserves the live and retention budgets
-and the server's existing HTTP and recording contracts. Input staging uses
-two 64 KiB buffers per active muxer, allocated on demand. Frozen prefixes
-stay immutable until their samples are released. Samples over 16 KiB use
-their own allocation.
+and the server's existing HTTP and recording contracts.
+
+The RTMP server moves complete messages into `FlvIngest::video_owned`.
+A compact vector with four-byte AVC lengths and up to 32 slices or SEI
+units including at least one slice goes straight to the muxer. Its five-byte
+FLV prefix stays in the backing allocation. Sealing the part still copies
+the samples into the charged output. The chunk reader caps its last growth
+at the message length, after admitting the incoming chunk. It does not
+reserve a whole message on the strength of its header.
+
+Parameter sets, filtering, other length widths and malformed input still
+go through the normal AVC converter. Vectors with spare capacity use the
+borrowed path to avoid retaining unused storage. Small borrowed samples
+use two 64 KiB buffers per muxer on demand. Each FLV ingest can hold one
+additional reusable buffer of up to 128 KiB for borrowed keyframes larger
+than 16 KiB. Held prefixes stay immutable until their samples are released.
+Larger keyframes get individual allocations. These are input buffers,
+outside the sealed fragment budget.
 
 Callers with compact, independently budgeted buffers can instead use
 `fmp4::encode_live_part`. It can return a header and the original mixed
@@ -46,10 +60,18 @@ and SHA-256 before comparing elapsed time per part. The harness warms up
 for 28 simulated seconds. Use `--cuts` separately to time keyframe calls.
 These measurements cover in-process ingest, packing and window eviction.
 
+The default uses the borrowed `video` API. Use `--owned` to model dispatch
+after RTMP reassembly. The harness makes a fresh message for each frame.
+That allocation counts towards throughput, and the cut timer starts once
+the message is available. To run this harness against f76e970, change the
+owned call to `self.ingest.video(ms, black_box(&data), NOW)` to reproduce
+the old dispatch. These tests omit socket I/O and chunk assembly.
+
 ```sh
 cargo build --locked --release -p sapflow-hls --example mixed-ingest-bench
 target/release/examples/mixed-ingest-bench variable 1200
 target/release/examples/mixed-ingest-bench fixed 1200
+target/release/examples/mixed-ingest-bench variable 2400 --owned --cuts
 cargo build --locked --release -p sapflow
 python3 -B scripts/check-mixed-rtmp.py target/release/sapflow --rate 44100
 python3 -B scripts/check-mixed-rtmp.py target/release/sapflow --rate 48000
@@ -82,3 +104,34 @@ Across 12 separate pairs of 1,800-second runs with `--cuts`, median per-run
 p99 went from 81.7 to 98.3 µs for variable sizes and 60.7 to 53.6 µs for
 fixed sizes. The throughput improvement does not establish a tail latency
 improvement. The measurements exclude networking, encoding and disk I/O.
+
+## Mixed keyframe follow-up
+
+Run the Mixed ingest comparison workflow with a full ancestor SHA from
+f76e970 onwards, or use two release binaries with the adapter above.
+
+```sh
+python3 -B scripts/compare-mixed-ingest.py path/to/baseline path/to/candidate \
+  --seconds 2400 --pairs 16
+```
+
+The script alternates the run order, checks retained output across both
+dispatch methods and reports the median of each per-run metric. It measures
+throughput and cut latency in separate processes. Timings are observations.
+A different part count, byte count or digest fails the comparison.
+
+On a heavily loaded Apple M1 with Rust 1.94.1 the owned dispatch comparison
+against f76e970 used 16 pairs of 2,400 simulated seconds with `--owned --cuts`.
+Each run sealed 12,000 parts. All retained output matched. The median
+variable-size keyframe call fell from 24.38 to 16.50 µs, and the fixed-size
+call from 21.98 to 17.06 µs. Both won 15 of 16 pairs. The p99 results were
+mixed. Variable sizes went from 441.75 to 435.04 µs (8 wins), and fixed
+sizes from 492.31 to 633.60 µs (5 wins). These figures do not establish
+a general tail latency improvement.
+
+A generated 44.1 kHz RTMP check with 64 viewers reached 62 in a ten-second
+run and failed the existing reach check. With `--bench target/release/sapflow-bench
+--secs 30`, the same checks at 44.1 and 48 kHz reached all 64 viewers with
+zero errors across 46,384 measured requests. All 3,600 AAC and 2,400 video
+packets and the decoded audio matched the sources. Each checked HTTP segment
+matched its five parts and was present in the recording.

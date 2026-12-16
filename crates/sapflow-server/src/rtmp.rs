@@ -377,7 +377,7 @@ impl Conn<'_> {
                     return Ok(false);
                 };
                 p.push(|src, now| match src {
-                    Source::Flv(f) => f.video(timestamp, &data, now),
+                    Source::Flv(f) => f.video_owned(timestamp, data, now),
                     Source::Ts(_) | Source::Es(_) => Ok(Default::default()),
                 })
                 .map_err(|e| End::Protocol(e.to_string()))?;

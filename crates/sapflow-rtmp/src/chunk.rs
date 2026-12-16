@@ -261,6 +261,13 @@ impl ChunkReader {
         s.length = length;
         s.type_id = type_id;
         s.stream_id = stream_id;
+        // Grow only as chunks arrive. Cap the last geometric growth at the
+        // message length so an owned video tag can be retained without slack.
+        // Never reserve the full size based on the first chunk's header.
+        let capacity = s.partial.capacity();
+        if have + want > capacity && total <= capacity.saturating_mul(2) {
+            s.partial.reserve_exact(total - have);
+        }
         s.partial.extend_from_slice(body);
 
         let message = if s.partial.len() >= total {
@@ -446,6 +453,29 @@ mod tests {
     }
 
     #[test]
+    fn a_large_declared_message_only_grows_as_chunks_arrive() {
+        let mut writer = ChunkWriter::default();
+        let mut chunks = Vec::new();
+        writer.set_chunk_size(128);
+        writer.write(&mut chunks, 6, 9, 1, 0, &[1; 65_537]);
+        let mut reader = ChunkReader::new(128);
+        reader.set_chunk_size(128).expect("chunk size");
+        let Read::Chunk {
+            consumed,
+            message: None,
+        } = reader.read(&chunks).expect("first chunk")
+        else {
+            panic!("partial")
+        };
+        assert_eq!(reader.streams[&6].partial.capacity(), 128);
+        assert!(matches!(
+            reader.read(&chunks[consumed..]),
+            Err(ChunkError::OverBudget)
+        ));
+        assert_eq!(reader.streams[&6].partial.capacity(), 128);
+    }
+
+    #[test]
     fn writer_and_reader_agree_across_chunk_sizes() {
         let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         for size in [1, 2, 127, 128, 129, 999, 1000, 4096] {
@@ -459,6 +489,7 @@ mod tests {
                 let msgs = read_all(&mut r, &bytes);
                 assert_eq!(msgs.len(), 1, "size {size} ts {ts}");
                 assert_eq!(msgs[0].payload, payload);
+                assert_eq!(msgs[0].payload.capacity(), payload.len());
                 assert_eq!(
                     (msgs[0].timestamp, msgs[0].type_id, msgs[0].stream_id),
                     (ts, 9, 1)

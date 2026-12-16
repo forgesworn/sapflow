@@ -39,10 +39,13 @@ fuzz_target!(|data: &[u8]| {
         rest = &rest[7 + len..];
         match kind % if declarations { 4 } else { 3 } {
             0 => {
-                if ing
-                    .video(ms, body, std::time::SystemTime::UNIX_EPOCH)
-                    .is_err()
-                {
+                let now = std::time::SystemTime::UNIX_EPOCH;
+                let result = if kind & 0x80 == 0 {
+                    ing.video(ms, body, now)
+                } else {
+                    ing.video_owned(ms, body.to_vec(), now)
+                };
+                if result.is_err() {
                     break;
                 }
             }
