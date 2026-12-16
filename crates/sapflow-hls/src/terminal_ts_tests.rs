@@ -194,7 +194,7 @@ fn samples(ingest: &TsIngest) -> usize {
                 moof.traf
                     .iter()
                     .flat_map(|t| &t.trun)
-                    .map(|r| r.entries.len())
+                    .map(|r| r.samples.len())
                     .sum::<usize>()
             })
             .sum()

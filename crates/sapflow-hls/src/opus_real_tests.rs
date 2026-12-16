@@ -104,7 +104,7 @@ impl Collected {
                 let durations = traf
                     .trun
                     .iter()
-                    .flat_map(|r| &r.entries)
+                    .flat_map(|r| r.samples.iter())
                     .map(|e| e.duration.expect("duration"));
                 match traf.tfhd.track_id {
                     AUDIO_TRACK => audio.extend(durations),

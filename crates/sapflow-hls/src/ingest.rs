@@ -2086,7 +2086,7 @@ mod tests {
             {
                 for run in &track.trun {
                     let mut offset = run.data_offset.expect("sample offset") as usize;
-                    for entry in &run.entries {
+                    for entry in run.samples.iter() {
                         let end = offset + entry.size.expect("sample size") as usize;
                         samples.push(part.data[offset..end].to_vec());
                         offset = end;
@@ -2335,7 +2335,7 @@ mod epoch_window_tests {
                         + video
                             .trun
                             .iter()
-                            .flat_map(|run| &run.entries)
+                            .flat_map(|run| run.samples.iter())
                             .map(|sample| {
                                 u64::from(sample.duration.expect("valid epoch regression fixture"))
                             })
