@@ -107,8 +107,9 @@ improvement. The measurements exclude networking, encoding and disk I/O.
 
 ## Mixed keyframe follow-up
 
-Run the Mixed ingest comparison workflow with a full ancestor SHA from
-f76e970 onwards, or use two release binaries with the adapter above.
+The Mixed ingest comparison workflow uses Linux x86-64 and Arm64 runners.
+Supply a full ancestor SHA from f76e970 onwards, or use two release
+binaries locally with the adapter above.
 
 ```sh
 python3 -B scripts/compare-mixed-ingest.py path/to/baseline path/to/candidate \
@@ -130,8 +131,24 @@ sizes from 492.31 to 633.60 µs (5 wins). These figures do not establish
 a general tail latency improvement.
 
 A generated 44.1 kHz RTMP check with 64 viewers reached 62 in a ten-second
-run and failed the existing reach check. With `--bench target/release/sapflow-bench
---secs 30`, the same checks at 44.1 and 48 kHz reached all 64 viewers with
+run and failed the existing reach check. With the same viewer binary and `--secs 30`,
+the checks at 44.1 and 48 kHz reached all 64 viewers with
 zero errors across 46,384 measured requests. All 3,600 AAC and 2,400 video
 packets and the decoded audio matched the sources. Each checked HTTP segment
 matched its five parts and was present in the recording.
+
+Two Linux x86-64 runs compared f76e970 with the changes in 4d604b6 on
+Ubuntu 24.04 and Rust 1.94.1. Each used 16 alternating pairs per profile
+and mode at 2,400 simulated seconds. The table covers the owned RTMP
+dispatch path. The hosts differed in speed, so compare within each pair
+of builds. Retained output matched across both APIs and all runs.
+
+| Run | Sizes | µs/part | Keyframe p50 µs | Keyframe p99 µs | p99 wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [1](https://github.com/forgesworn/sapflow/actions/runs/49935093090/attempts/1) | Variable | 4.979 → 4.216 | 6.434 → 5.753 | 21.553 → 20.271 | 15/16 |
+| 1 | Fixed | 4.298 → 3.569 | 6.075 → 5.674 | 13.095 → 13.520 | 5/16 |
+| [2](https://github.com/forgesworn/sapflow/actions/runs/49935093090/attempts/2) | Variable | 10.907 → 8.998 | 12.519 → 10.264 | 41.067 → 32.305 | 16/16 |
+| 2 | Fixed | 8.456 → 7.283 | 10.995 → 9.763 | 23.759 → 23.389 | 10/16 |
+
+Every owned throughput pair improved. Fixed-size p99 moved in both
+directions. These results cover generated in-process workloads only.

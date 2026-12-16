@@ -19,7 +19,11 @@ permissions:
 
 jobs:
   compare:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
       BASELINE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
