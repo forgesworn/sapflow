@@ -29,5 +29,5 @@ tracing = "=0.1.44"
 [dev-dependencies]
 async-wsocket = { version = "=0.17.0", default-features = false }
 futures-util = { version = "=0.3.34", features = ["sink"] }
-tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
