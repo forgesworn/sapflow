@@ -12,6 +12,11 @@ live media server. MIT.
 
 ## What it does
 
+- **Fragmented MP4.** Includes the MIT [fmp4-kit](https://github.com/forgesworn/fmp4-kit)
+  writer. The muxer retains charged contiguous parts. For independent
+  scatter/gather output, `fmp4::encode_live_part` can share the original
+  mixed sample buffers. See the [integration notes](https://github.com/forgesworn/sapflow/blob/main/docs/fmp4-kit.md).
+
 - **LL-HLS muxer.** Cuts H.264 and AAC into fragmented MP4 parts and
   segments, and writes media and multivariant playlists with `EXT-X-PART`,
   `EXT-X-PRELOAD-HINT`, `EXT-X-SERVER-CONTROL` and blocking playlist reload

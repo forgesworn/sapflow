@@ -34,6 +34,14 @@ Notes for the release after 0.2.0-rc.1.
 
 ## sapflow-hls
 
+- [fmp4-kit](../fmp4-kit.md) writes live and recorded MP4. The muxer
+  reuses sample storage and retains exact allocation accounting.
+  The new opt-in `fmp4::encode_live_part` shares mixed payloads. The low-level
+  writer refuses unknown and repeated active track IDs.
+- Mixed RTMP keeps one recognised AAC-LC packet up to one frame before
+  the initial keyframe, capped at 8 KiB. Audio arriving before the second
+  picture and the first aligned sample after reconnect are preserved.
+
 - `fmp4::recorded_prefix` reads a recording file as the recorder writes
   it and returns its decodable prefix: the whole `moof` + `mdat` fragments
   and where their media ends, by the writer's own rule. It reads only box

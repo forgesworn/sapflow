@@ -162,7 +162,7 @@ fn a_full_retention_pool_releases_kept_media_and_never_live_media() {
 
 /// With no room in the pool at all, a stream with nothing kept releases
 /// each segment as it leaves the window, as main did: its live budget use
-/// is main's, and only the new record goes.
+/// is unchanged by retention.
 #[test]
 fn an_empty_retention_pool_releases_each_segment_as_it_leaves() {
     let cfg = MuxerConfig {
@@ -182,15 +182,15 @@ fn an_empty_retention_pool_releases_each_segment_as_it_leaves() {
     }
     let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
-        digest, "cdc0e50dc2be513fd7fb6e6cac05033d346074b4b58bce7b2f16fd56aad34f3c",
-        "main's live budget use"
+        digest, "629a7e838079b61b75bfa749d7f18e5726bf1c68d5763b1c05780c6857e5d3b1",
+        "live budget use with exact-sized headers"
     );
     assert!(evicted > 0 && s.m.parts_released_early() > 0);
     // Codec epochs too: an old epoch's init that only kept media would
     // hold cannot move to the empty pool, and goes as on main.
     assert_eq!(
         epochs_live_use(Some(Arc::new(FragmentQuota::new(0)))).0,
-        "7b326c77f0f7683e4f18e6b136936c1faf5a1a3d69aae85ab74a4b64741353de"
+        "11007050237ecb4611eead990a60e204c778a2ba3748da442438bea4074bc437"
     );
 }
 
@@ -223,8 +223,8 @@ fn a_new_epoch_is_admitted_beside_another_stream_s_kept_media() {
     assert_eq!(a.m.current_initialization_id(), 1);
 }
 
-/// The live budget's use after every push, hashed, and its peak: what main
-/// charged, the window and the open segment only.
+/// The live budget's use after every push, hashed, and its peak: what the live pool
+/// charges, the window and the open segment only.
 fn live_use(mut push: impl FnMut() -> bool, quota: &Arc<FragmentQuota>) -> (String, usize) {
     use sha2::{Digest, Sha256};
     let (mut h, mut peak) = (Sha256::new(), 0);
@@ -335,21 +335,24 @@ fn the_live_budget_holds_what_main_held() {
     for (name, (digest, peak)) in &actual {
         println!("{name}: {digest} peak {peak}");
     }
-    // Taken from main (9eb8745), which freed media as it left the window.
+    // The exact-sized init saves 885 bytes throughout both steady runs
+    // compared with b6c5b5f. Preserve the per-push checks across pool sizes.
+    assert_eq!(actual[0].1.1, 4_698_986 - 885);
+    assert_eq!(actual[1].1.1, 14_935_889 - 885);
     let expected = [
         (
             "steady, segment_count 7",
-            "cdc0e50dc2be513fd7fb6e6cac05033d346074b4b58bce7b2f16fd56aad34f3c",
+            "629a7e838079b61b75bfa749d7f18e5726bf1c68d5763b1c05780c6857e5d3b1",
         ),
         (
             "steady, segment_count 24",
-            "882c3b7017d268115cbbdfd8264a6901b723bcd10cd4e7d986336b3773fe9e97",
+            "e21493b47aaa83290d456ba85d5455831927686c29083d73b00a1c0c99eec7f0",
         ),
         // Changed with the interrupt flush: each reconnect now writes the
         // held video frame and AAC frame where it dropped them.
         (
             "epochs, segment_count 8",
-            "7b326c77f0f7683e4f18e6b136936c1faf5a1a3d69aae85ab74a4b64741353de",
+            "11007050237ecb4611eead990a60e204c778a2ba3748da442438bea4074bc437",
         ),
     ];
     let actual: Vec<(&str, &str)> = actual.iter().map(|(n, (d, _))| (*n, d.as_str())).collect();
@@ -357,7 +360,7 @@ fn the_live_budget_holds_what_main_held() {
 }
 
 /// Without a pool, retention is off, as in 0.2.0-rc.1: media leaves with
-/// the window and the budget's use is main's.
+/// the window and the live budget use is independent of the pool.
 #[test]
 fn without_a_pool_media_leaves_with_the_window_as_in_rc_1() {
     let cfg = MuxerConfig {
@@ -401,8 +404,8 @@ fn without_a_pool_media_leaves_with_the_window_as_in_rc_1() {
     );
     let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
-        digest, "cdc0e50dc2be513fd7fb6e6cac05033d346074b4b58bce7b2f16fd56aad34f3c",
-        "main's live budget use"
+        digest, "629a7e838079b61b75bfa749d7f18e5726bf1c68d5763b1c05780c6857e5d3b1",
+        "live budget use with exact-sized headers"
     );
     drop(m);
     assert_eq!(quota.used(), 0);

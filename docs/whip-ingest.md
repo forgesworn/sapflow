@@ -59,8 +59,8 @@ The conditions that came with SRT and RTMP apply, and are gates here:
   example str0m, webrtc-rs, Pion, libwebrtc, libdatachannel or OpenSSL). Run
   them only as black boxes.
 - **Maintained crates where parsing is not the protocol.** Cryptographic
-  primitives, X.509/DER parsing, H.264 bitstream parsing (`h264-reader`) and
-  MP4 boxes (`mp4-atom`) stay third-party.
+  primitives, X.509/DER parsing and H.264 bitstream parsing (`h264-reader`)
+  stay third-party. [fmp4-kit](fmp4-kit.md) writes the MP4 boxes.
 - **A fuzz target for everything we parse**, before it faces the internet.
 - **Differential tests against references**, run as black boxes (see W1 to W4).
 - **An independent review of the DTLS and SRTP code**, by someone other than
@@ -540,7 +540,7 @@ and `flv.rs`, in the server's `stream.rs`, and in `sapflow-client` and
   from each packet's TOC byte (RFC 6716 section 3.1) instead of a fixed 1024
   samples.
 - An Opus sample entry with a `dOps` box in the fMP4 init segment, using
-  `mp4-atom`'s `Opus` and `Dops` (present in the pinned 0.16.2), and `Opus` in
+  `fmp4-kit`'s `Init::with_opus`, and `Opus` in
   the playlist's `CODECS`. RTP carries no Opus header, so the `dOps` fields
   are set by rule:
   - channel count 2 when stereo was negotiated or the first packet's TOC

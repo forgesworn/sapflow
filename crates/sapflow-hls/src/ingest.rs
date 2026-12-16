@@ -808,19 +808,30 @@ impl EsIngest {
         if au.data.is_empty() {
             return Ok(Update::default());
         }
+        self.video_sample(dts, pts, au.idr, Bytes::from(au.data), now)
+    }
+
+    pub(crate) fn video_sample(
+        &mut self,
+        dts: i64,
+        pts: i64,
+        idr: bool,
+        data: Bytes,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
         let mut restarted = false;
         // What a new epoch's interrupt reported: the old epoch's last part
         // and segment, and any media it could not seal.
         let mut reconfigured = Update::default();
         if let Some(origin) = self.origin
-            && au.idr
+            && idr
             && let Some(update) = self.change_parameter_sets(dts - origin, now)?
         {
             reconfigured.merge(update);
             restarted = true;
         }
         if self.origin.is_none() {
-            if !au.idr {
+            if !idr {
                 return Ok(Update::default());
             }
             let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
@@ -865,13 +876,7 @@ impl EsIngest {
             return Ok(Update::default());
         };
         let mut update = muxer
-            .push_video(
-                dts - origin,
-                pts - origin,
-                au.idr,
-                Bytes::from(au.data),
-                now,
-            )
+            .push_video(dts - origin, pts - origin, idr, data, now)
             .map_err(IngestError::from)?;
         update.restarted |= restarted;
         update.merge(reconfigured);
@@ -1022,8 +1027,7 @@ impl EsIngest {
             .checked_sub(origin)
             .ok_or(IngestError::InvalidTimestamp)?;
         if t >= 0 {
-            muxer.check_audio_admission(t, payload.len())?;
-            muxer.push_audio(t, Bytes::copy_from_slice(payload))?;
+            muxer.push_audio_slice(t, payload)?;
         }
         Ok(())
     }
