@@ -68,7 +68,7 @@ impl<'a> Fragment<'a> {
     /// Write only the header and borrow the original media in send order.
     ///
     /// ```
-    /// # use fmp4_kit::{Fragment, AudioMode, Sample, TrackRun, Track};
+    /// # use sapflow_hls::fmp4_kit::{Fragment, AudioMode, Sample, TrackRun, Track};
     /// # let samples = [Sample { data: &[1, 2, 3], sync: true, duration: 1024, cts: 0 }];
     /// # let runs = [TrackRun { track: Track::Audio, base_time: 0, samples: &samples }];
     /// # let fragment = Fragment::new(1, &runs, AudioMode::Standard)?;
@@ -77,7 +77,7 @@ impl<'a> Fragment<'a> {
     /// // The receiver accepted the header and one byte of the first sample.
     /// pending.advance(fragment.header_len() + 1)?;
     /// assert_eq!(pending.chunks().next(), Some(&[2, 3][..]));
-    /// # Ok::<(), fmp4_kit::Error>(())
+    /// # Ok::<(), sapflow_hls::fmp4_kit::Error>(())
     /// ```
     pub fn parts<'b>(&self, header: &'b mut [u8]) -> Result<Parts<'b>, Error>
     where
@@ -100,7 +100,7 @@ impl<'a> Fragment<'a> {
     /// Prefer [`Self::parts`] if the sink handles many small buffers efficiently.
     ///
     /// ```
-    /// # use fmp4_kit::{AudioMode, Fragment, Sample, Track, TrackRun};
+    /// # use sapflow_hls::fmp4_kit::{AudioMode, Fragment, Sample, Track, TrackRun};
     /// let aac = [Sample { data: &[1, 2], duration: 1024, sync: true, cts: 0 }; 10];
     /// let avc = [Sample { data: &[3, 4], duration: 3000, sync: true, cts: 0 }; 6];
     /// let runs = [
@@ -112,7 +112,7 @@ impl<'a> Fragment<'a> {
     /// let pending = part.parts_with_packed_audio(&mut scratch)?;
     /// assert_eq!(pending.chunks().count(), 8); // header, six AVC samples, AAC
     /// assert_eq!(pending.remaining(), part.encoded_len());
-    /// # Ok::<(), fmp4_kit::Error>(())
+    /// # Ok::<(), sapflow_hls::fmp4_kit::Error>(())
     /// ```
     pub fn parts_with_packed_audio<'b>(&self, scratch: &'b mut [u8]) -> Result<Parts<'b>, Error>
     where

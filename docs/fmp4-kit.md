@@ -62,3 +62,23 @@ frames, packet hashes, continuous decode times, decoded PCM and an HTTP
 segment assembled from five served parts. The steady retention fixtures
 charged 885 fewer bytes per initialisation segment with exact sizing.
 These synthetic checks do not establish show-length playback or fleet CPU use.
+
+## Mixed ingest measurements on 16 December 2026
+
+Apple M1, macOS, Rust 1.94.1, standard release profile. The same harness
+ran on b6c5b5f and the writer in d0e8d74. Each of 20 alternating pairs per
+profile simulated 3,600 seconds and sealed 18,000 parts. Part counts,
+window byte counts and hashes agreed in every pair.
+
+| Sample sizes | Previous median µs/part | New median µs/part | Ratio of medians | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Variable | 10.80 | 7.10 | 1.52× | 18/20 |
+| Fixed | 11.16 | 8.05 | 1.39× | 17/20 |
+
+A shorter 16-pair pass at 1,800 seconds gave 1.37× variable and 1.49× fixed.
+On this shared host the slowest individual variable run took 21.72 µs/part
+versus 20.48 µs/part previously. Keyframe latency was also variable.
+Across 12 separate pairs of 1,800-second runs with `--cuts`, median per-run
+p99 went from 81.7 to 98.3 µs for variable sizes and 60.7 to 53.6 µs for
+fixed sizes. The throughput improvement does not establish a tail latency
+improvement. The measurements exclude networking, encoding and disk I/O.

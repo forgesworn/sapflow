@@ -35,6 +35,8 @@ def main():
         # The embedding crate already has std. Resolve sibling modules locally.
         rust = re.sub(r'(?m)^[ \t]*#\[cfg\(feature = "alloc"\)\]\n', "", rust)
         rust = rust.replace("use crate::", "use super::").replace("alloc::vec::Vec", "Vec")
+        # Keep the upstream examples executable in sapflow-hls doctests.
+        rust = rust.replace("fmp4_kit::", "sapflow_hls::fmp4_kit::")
         (DEST / f"{module}.rs").write_text(rust)
     subprocess.run(["rustfmt", "--edition", "2024", DEST / "mod.rs"], check=True)
 
