@@ -1,7 +1,9 @@
 # Local fMP4 writer comparison
 
-[Shared live parts](#shared-live-parts) covers the current local experiment.
-The first measurements below describe the earlier contiguous interface.
+[Mixed header optimisation](#mixed-header-optimisation) covers the latest
+measurements. [Shared live parts](#shared-live-parts) describes the first
+shared-buffer implementation. The first measurements below describe the
+earlier contiguous interface.
 
 Sapflow `9689aaf` integrates the MIT [fmp4-kit snapshot](../vendor/fmp4-kit/SOURCE.md)
 from `7dc28ca`. The baseline is Sapflow `3e751a1`, which already writes media
@@ -419,3 +421,134 @@ The standalone kit passed tests with both allocation modes and Clippy.
 `python3 -B scripts/check-targets.py --installed` passed 34 builds across
 13 targets on the M1, including 12 wire checks per WebAssembly variant.
 Cross-compilation alone provides no performance result for those devices.
+
+## Mixed header optimisation
+
+Sapflow `7f5d41c` uses fmp4-kit `5e9a895`. The comparison here is against
+the previous **shared** writer at `8e87d70` with kit `2febf50`. Both already
+retain the original media. Both use the same 66,116-byte generated part
+with six video frames, ten AAC units and a 416-byte prefix.
+
+The new `mixed_header` takes the producer's frame slices. It checks size and
+offset limits while writing entries, so the muxer no longer constructs an
+array of borrowed sample descriptors. Fixed MP4 fields are emitted together.
+Sapflow collects the header and payload handles directly into a shared slice
+and uses the checked length. Release builds skip a second length summation.
+The existing chunk limit, order, clocks and part API are unchanged. A
+sub-16 KiB mixed part extends the header allocation to hold the media, which
+can require a reallocation. Single-track parts and parts above the sample
+limit still use the general encoder.
+
+### Paired comparison on the M4 Max
+
+Rust 1.94.1, arm64 macOS, 16 December 2026, default release profile.
+To isolate the mixed workload, apply only the changes in
+`crates/sapflow-hls/examples` from `7f5d41c` to the previous checkout.
+Build each with `cargo build --release --locked -p sapflow-hls --example
+fmp4-encode-bench`. Use the same two commands for each executable.
+
+```sh
+"$BENCH" --live --mixed-only --iterations 2048 --rounds 2
+"$BENCH" --live-hot --mixed-only --iterations 8192 --rounds 2
+```
+
+Run each input mode for 24 adjacent pairs, alternating which build goes
+first. Each pair uses one invocation of each build. The table gives medians
+of the 24 invocation means, including all trials. Each invocation checks
+the complete output against the original direct-mdat writer. Cross-check
+the output lengths and final checksums between builds. Fixture preparation
+and byte checks stay outside the timer.
+
+| Mixed part, ns | Previous | New | Time saved | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh, ready to serve | 150.47 | 98.54 | 34.5% | 24/24 |
+| Fresh, including release | 329.05 | 279.77 | 15.0% | 24/24 |
+| Reused, including release | 186.88 | 130.26 | 30.3% | 24/24 |
+
+Fresh includes ownership transfer of independently allocated payloads.
+Ready stops after insertion into the batch of 16 retained bodies. Release
+includes dropping those bodies. The differences between the fresh medians
+are roughly 180 ns in either build, so avoiding more work during header creation
+has diminishing returns. Reused input keeps the same backing allocations
+warm and drops each output immediately apart from the final verification.
+
+The earlier 338.03 ns fresh result used the full four-writer benchmark.
+The matched 329.05 ns result above is the baseline for this change. Initial
+exploratory comparisons on a heavily loaded host showed conflicting fresh
+results. In the focused comparison the fresh ranges including release were
+322.2 to 381.1 ns and 270.8 to 315.0 ns. These are packaging measurements
+on one machine. Network writes, recording and player buffering are separate.
+
+Benchmark SHA-256 digests in previous and new order follow.
+
+```text
+5dab2b1b5d76ad4e2bae40cb86aa507908dba08c45d5e3e4a626837204d64cd0
+960f92425882e3eb0530515f8b0011cd58798e1da93e4ca8856f7089558abc2f
+```
+
+### Full writer comparison and delivery
+
+The full 12-round benchmark rotates four writers and includes a large
+keyframe workload between mixed rounds. Its reference is the earlier
+mp4-atom writer at `3e751a1`. For 1,024 fresh mixed parts per round,
+including release, it measured 3,791.3 ns for mp4-atom and 391.9 ns for
+the new shared writer (9.67×). With 6,000 reused inputs the corresponding
+figures were 1,974.7 and 160.0 ns (12.34×). The fresh shared rounds ranged
+from 281.0 to 648.9 ns under concurrent load. Comparing that median directly
+with a different machine load or the focused measurement would mix methods.
+
+A second full comparison interleaved the two shared builds. Each mode ran
+four pairs of four-round invocations, alternating which executable started
+each pair. Both executables used the same harness with `--mixed-only` omitted.
+The 16 round means per build include the original and contiguous controls
+interspersed with both mixed workloads. These medians include release.
+
+| Mixed part | Previous (ns) | New (ns) | Time saved | Faster rounds | New vs mp4-atom |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh | 362.1 | 292.9 | 19.1% | 16/16 | 8.34× |
+| Reused | 192.0 | 134.5 | 29.9% | 16/16 | 12.10× |
+
+Fresh ready time also fell from 161.4 to 104.4 ns. Forcing contiguous
+output after sharing still cost 1,942 ns per fresh part. The contiguous
+kit produced it directly in 1,866.5 ns. Use the shared path where the
+consumer accepts multiple buffers.
+
+The same loopback test as [the previous delivery check](#checking-delivery-and-sound)
+ran on the M4 with the previous shared server and this revision. Both used
+the own HTTP backend, four worker threads, 48 kHz audio and recording.
+Each trial drove 64 simulated viewers for 12 measured seconds after ramp-up.
+
+| Writer in order | Requests | Reach | Part spread p95 (ms) | Server CPU (% of one core) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous shared | 9,307 | 64/64 | 1.7 | 1.67 |
+| New shared | 9,216 | 64/64 | 1.4 | 1.62 |
+| New shared | 9,216 | 64/64 | 1.5 | 1.34 |
+| Previous shared | 9,216 | 64/64 | 1.7 | 1.13 |
+
+All 36,955 measured requests succeeded. In every trial five part responses
+matched the complete 334,006-byte segment and the recording. All four MP4
+files matched byte for byte. Each retained all 1,033 AAC packets and 660
+video frames in order with continuous track timestamps and matching
+decoded audio. The 44.1 kHz Hyper check also passed with 174 AAC packets,
+120 video frames and a 354,674-byte segment. The short loopback results
+give no basis for a claim about end-to-end viewer latency.
+
+The following SHA-256 digests identify the previous server, new server and
+identical 48 kHz recordings.
+
+```text
+f02018e42e3affb4bf0a53760bf056226c2d1de6dbb1671f41706d1631ec02c3
+d0b702eaa84d64541253a723c10dbe3fc2409b4dee76fe73f03e95ebadc8f742
+cca0441f715b520b28be8291ac287401137642c610f686c2c420a60e59b2044e
+```
+
+The standalone crate passed tests and Clippy with both feature sets.
+The installed-target script completed 34 builds across 13 targets, including
+13 wire checks per native and WebAssembly variant. The two RISC-V targets
+were unavailable. Performance measurements here apply only to the M4 Max.
+
+Sapflow passed formatting, all-target Clippy and 926 workspace tests with
+six ignored. The FLV, muxer timing and TS debug fuzz runners replayed their
+fixed seeds and regressions. The release server passed `scripts/smoke.sh`
+with four own HTTP threads, including RTMP, SRT, encryption, recording,
+reconnect and shutdown.
