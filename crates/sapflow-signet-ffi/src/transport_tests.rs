@@ -156,6 +156,9 @@ fn configured_path_keeps_normal_tls_validation_and_rejects_self_signed_peer() {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/generated-local-key.der").to_vec(),
         ));
+        // ring stays the rustls provider: aws-lc-rs (rustls 0.23.49 deprecates ring for its
+        // lack of post-quantum key exchange) adds a C toolchain, a separate decision.
+        #[allow(deprecated)]
         let config = ServerConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
         ))

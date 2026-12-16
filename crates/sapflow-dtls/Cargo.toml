@@ -19,13 +19,13 @@ workspace = true
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 der = { version = "=0.8.3", features = ["alloc", "oid"] }
 ecdsa = { version = "=0.17.1", default-features = false, features = ["der"] }
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 hmac = { version = "=0.13.0", features = ["zeroize"] }
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "precomputed-tables", "std"] }
 sha2 = { version = "=0.11.1", features = ["zeroize"] }
 subtle = "=2.6.1"
 x509-cert = { version = "=0.3.0", default-features = false }
-zeroize = "=1.9.1"
+zeroize = "=1.9.2"
 
 [dev-dependencies]
 sapflow-rtp = { path = "../sapflow-rtp", features = ["testing"] }
