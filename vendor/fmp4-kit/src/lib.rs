@@ -24,6 +24,8 @@ mod write;
 
 pub use parts::Parts;
 
+#[cfg(feature = "alloc")]
+pub use fragment::mixed_header;
 pub use fragment::{AudioMode, Fragment, Sample, TrackRun};
 pub use init::{Aac, Avc, EDIT_TIMESCALE, Edit, Init, Presentation};
 

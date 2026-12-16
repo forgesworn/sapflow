@@ -153,6 +153,17 @@ impl SegmentData {
         }))
     }
 
+    /// Keep the exact length checked by the fragment writer. Collecting
+    /// directly into the shared slice avoids staging a second handle array.
+    pub(crate) fn from_fragment(len: usize, buffers: impl Iterator<Item = Bytes>) -> Self {
+        let chunks: Arc<[Bytes]> = buffers.collect();
+        debug_assert_eq!(
+            checked_segment_len(chunks.iter().map(Bytes::len)),
+            Some(len)
+        );
+        Self(Backing::Shared { chunks, len })
+    }
+
     /// Total encoded bytes across every chunk, suitable for Content-Length.
     pub fn len(&self) -> usize {
         match &self.0 {

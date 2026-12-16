@@ -147,20 +147,31 @@ fn fresh(path: Path, workload: &Workload, iterations: u32, round: u32, position:
     );
 }
 
-pub(super) fn run(workloads: &[Workload], iterations: u32, rounds: u32, inputs: Inputs) {
+pub(super) fn run(
+    workloads: &[Workload],
+    iterations: u32,
+    rounds: u32,
+    inputs: Inputs,
+    mixed_only: bool,
+) {
     let mut paths = [Path::Original, Path::Contiguous, Path::Shared, Path::Joined];
+    let (workloads, paths) = if mixed_only {
+        (&workloads[..1], &mut paths[2..3])
+    } else {
+        (workloads, &mut paths[..])
+    };
     for workload in workloads {
         for sequence in 0..16 {
             let expected = reference::before_kit(sequence, &workload.runs());
-            for path in paths {
+            for &path in paths.iter() {
                 let body = path.seal(sequence, owned(&workload.video), owned(&workload.audio));
                 assert_eq!(body.to_bytes(), expected);
             }
         }
     }
     println!(
-        r#"{{"kind":"method","reference":"3e751a1 direct mdat","inputs":"{:?}","timing":"Fresh retains batches of 16 before release. Reused releases immediately.","synthetic_payloads":true}}"#,
-        inputs
+        r#"{{"kind":"method","reference":"3e751a1 direct mdat","inputs":"{:?}","mixed_only":{},"timing":"Fresh retains batches of 16 before release. Reused releases immediately.","synthetic_payloads":true}}"#,
+        inputs, mixed_only
     );
     let measure = match inputs {
         Inputs::Fresh => fresh,
@@ -168,7 +179,7 @@ pub(super) fn run(workloads: &[Workload], iterations: u32, rounds: u32, inputs: 
     };
     for round in 1..=rounds {
         for workload in workloads {
-            for (position, path) in paths.into_iter().enumerate() {
+            for (position, path) in paths.iter().copied().enumerate() {
                 measure(path, workload, iterations, round, position + 1);
             }
         }

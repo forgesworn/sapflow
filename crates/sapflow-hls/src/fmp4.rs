@@ -244,11 +244,9 @@ fn encode_part_inner(
     } else {
         kit::AudioMode::Standard
     };
-    with_fragment(sequence_number, runs, mode, |fragment| {
-        fragment.to_vec().ok()
-    })
-    .map(Bytes::from)
-    .unwrap_or_default()
+    write_contiguous(sequence_number, runs, mode)
+        .map(Bytes::from)
+        .unwrap_or_default()
 }
 
 /// Maximum buffers per live part, including the MP4 header. A transport
@@ -268,49 +266,49 @@ pub fn encode_live_part(
     audio: Vec<Sample>,
 ) -> SegmentData {
     const MIN_BYTES: usize = 16 * 1024;
-    let runs = [
-        TrackRun {
-            track_id: VIDEO_TRACK,
-            base_time: video_base,
-            samples: &video,
-        },
-        TrackRun {
-            track_id: AUDIO_TRACK,
-            base_time: audio_base,
-            samples: &audio,
-        },
-    ];
     let count = video.len() + audio.len();
-    let mixed = !video.is_empty() && !audio.is_empty() && count < MAX_LIVE_PART_CHUNKS;
-    let encoded = with_fragment(sequence, &runs, kit::AudioMode::Standard, |fragment| {
-        if mixed && fragment.encoded_len() >= MIN_BYTES {
-            Some((fragment.header_vec().ok()?, true))
-        } else {
-            Some((fragment.to_vec().ok()?, false))
-        }
-    });
-    let Some((bytes, split)) = encoded else {
+    if video.is_empty() || audio.is_empty() || count >= MAX_LIVE_PART_CHUNKS {
+        let runs = [
+            TrackRun {
+                track_id: VIDEO_TRACK,
+                base_time: video_base,
+                samples: &video,
+            },
+            TrackRun {
+                track_id: AUDIO_TRACK,
+                base_time: audio_base,
+                samples: &audio,
+            },
+        ];
+        return encode_part(sequence, &runs).into();
+    }
+    let Ok((mut bytes, len)) = kit::mixed_header(
+        sequence,
+        video_base,
+        &video,
+        audio_base,
+        &audio,
+        sample_view,
+    ) else {
         return Bytes::new().into();
     };
-    if !split {
+    let samples = video.into_iter().chain(audio).map(|s| s.data);
+    if len < MIN_BYTES {
+        if bytes.try_reserve_exact(len - bytes.len()).is_err() {
+            return Bytes::new().into();
+        }
+        for payload in samples {
+            bytes.extend_from_slice(&payload);
+        }
         return Bytes::from(bytes).into();
     }
-    let mut chunks = Vec::with_capacity(count + 1);
-    chunks.push(Bytes::from(bytes));
-    chunks.extend(video.into_iter().map(|s| s.data));
-    chunks.extend(audio.into_iter().map(|s| s.data));
-    SegmentData::from_chunks(chunks).unwrap_or_else(|| Bytes::new().into())
+    SegmentData::from_fragment(len, std::iter::once(Bytes::from(bytes)).chain(samples))
 }
 
-fn with_fragment<T>(
-    sequence: u32,
-    runs: &[TrackRun<'_>],
-    mode: kit::AudioMode,
-    encode: impl FnOnce(&kit::Fragment<'_>) -> Option<T>,
-) -> Option<T> {
+fn write_contiguous(sequence: u32, runs: &[TrackRun<'_>], mode: kit::AudioMode) -> Option<Vec<u8>> {
     let mut active = runs.iter().filter(|run| !run.samples.is_empty());
     let Some(first) = active.next() else {
-        return encode(&kit::Fragment::empty(sequence));
+        return kit::Fragment::empty(sequence).to_vec().ok();
     };
     let second = active.next();
     if active.next().is_some() || second.is_some_and(|r| r.track_id == first.track_id) {
@@ -346,7 +344,19 @@ fn with_fragment<T>(
     } else {
         &tracks[..1]
     };
-    encode(&kit::Fragment::new(sequence, tracks, mode).ok()?)
+    kit::Fragment::new(sequence, tracks, mode)
+        .ok()?
+        .to_vec()
+        .ok()
+}
+
+fn sample_view(s: &Sample) -> kit::Sample<'_> {
+    kit::Sample {
+        duration: s.duration,
+        cts: s.cts,
+        sync: s.sync,
+        data: &s.data,
+    }
 }
 
 fn borrow_run<'a>(
@@ -359,12 +369,7 @@ fn borrow_run<'a>(
         _ => return None,
     };
     for (s, slot) in run.samples.iter().zip(output.iter_mut()) {
-        *slot = kit::Sample {
-            duration: s.duration,
-            cts: s.cts,
-            sync: s.sync,
-            data: s.data.as_ref(),
-        };
+        *slot = sample_view(s);
     }
     Some(kit::TrackRun {
         track,
@@ -854,6 +859,42 @@ mod direct_mdat_tests {
                 );
                 assert!(origin.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn mixed_single_sample_runs_switch_storage_at_the_exact_wire_length() {
+        let header = 160 + 2 * 16;
+        for len in [16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1] {
+            let video = vec![Sample {
+                duration: 3000,
+                sync: false,
+                cts: -90,
+                data: Bytes::from(vec![0x44; len - header - 3]),
+            }];
+            let audio = vec![Sample {
+                duration: 1024,
+                sync: true,
+                cts: 0,
+                data: Bytes::from_static(b"AAC"),
+            }];
+            let runs = [
+                TrackRun {
+                    track_id: VIDEO_TRACK,
+                    base_time: 90000,
+                    samples: &video,
+                },
+                TrackRun {
+                    track_id: AUDIO_TRACK,
+                    base_time: 48000,
+                    samples: &audio,
+                },
+            ];
+            let expected = before_kit(3, &runs);
+            let part = encode_live_part(3, 90000, video, 48000, audio);
+            assert_eq!(part.len(), len);
+            assert_eq!(part.chunks().len(), if len < 16 * 1024 { 1 } else { 3 });
+            assert_eq!(part.to_bytes(), expected);
         }
     }
 

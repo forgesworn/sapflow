@@ -217,10 +217,7 @@ impl<'a> Fragment<'a> {
     }
 
     fn header(&self, out: &mut impl Output) {
-        out.atom(b"moof", self.moof);
-        out.atom(b"mfhd", 16);
-        out.u32(0);
-        out.u32(self.sequence);
+        write_moof(out, self.moof, self.sequence);
         let mut offset = self.header_len() as u32;
         for run in self.runs {
             let count = run.samples.len() as u32;
@@ -228,40 +225,26 @@ impl<'a> Fragment<'a> {
                 continue;
             }
             let roll = run.roll(self.mode);
-            let entries = SAMPLE_SIZE * count;
-            out.atom(b"traf", run.overhead(self.mode) + entries);
-            out.atom(b"tfhd", 16);
-            out.u32(0x0002_0000); // default-base-is-moof
-            out.u32(run.track as u32);
-            out.atom(b"tfdt", 20);
-            out.u32(1 << 24);
-            out.u64(run.base_time);
-            out.atom(b"trun", 20 + entries);
-            // A single sample uses first_sample_flags before its duration.
-            let single = count == 1;
-            out.u32(if single { 0x0100_0b05 } else { 0x0100_0f01 });
-            out.u32(count);
-            out.u32(offset);
+            write_run(
+                out,
+                run.track,
+                run.base_time,
+                run.overhead(self.mode),
+                count,
+                offset,
+            );
             offset = self.second_offset;
             let last = match self.mode {
                 AudioMode::Roll { final_duration } if roll => final_duration,
                 _ => None,
             };
             for (i, s) in run.samples.iter().enumerate() {
-                let flags = if s.sync { 0x0200_0000 } else { 0x0101_0000 };
                 let duration = if i + 1 == run.samples.len() {
                     last.unwrap_or(s.duration)
                 } else {
                     s.duration
                 };
-                let size = s.data.len() as u32;
-                // Emit a whole entry with a single bounds or capacity check.
-                let words = if single {
-                    [flags, duration, size, s.cts as u32]
-                } else {
-                    [duration, size, flags, s.cts as u32]
-                };
-                out.put(words.map(u32::to_be_bytes).as_flattened());
+                write_entry(out, *s, duration, count == 1);
             }
             if roll {
                 out.atom(b"sbgp", ROLL_SIZE);
@@ -274,4 +257,130 @@ impl<'a> Fragment<'a> {
         }
         out.atom(b"mdat", self.mdat);
     }
+}
+
+#[inline]
+fn write_moof(out: &mut impl Output, moof: u32, sequence: u32) {
+    // One output check per fixed prefix, independent of the storage type.
+    let prefix = [
+        moof,
+        u32::from_be_bytes(*b"moof"),
+        16,
+        u32::from_be_bytes(*b"mfhd"),
+        0,
+        sequence,
+    ];
+    out.put(prefix.map(u32::to_be_bytes).as_flattened());
+}
+
+#[inline]
+fn write_run(
+    out: &mut impl Output,
+    track: Track,
+    base_time: u64,
+    overhead: u32,
+    count: u32,
+    offset: u32,
+) {
+    let entries = SAMPLE_SIZE * count;
+    // A single sample uses first_sample_flags before its duration.
+    let single = count == 1;
+    let prefix = [
+        overhead + entries,
+        u32::from_be_bytes(*b"traf"),
+        16,
+        u32::from_be_bytes(*b"tfhd"),
+        0x0002_0000, // default-base-is-moof
+        track as u32,
+        20,
+        u32::from_be_bytes(*b"tfdt"),
+        1 << 24,
+        (base_time >> 32) as u32,
+        base_time as u32,
+        20 + entries,
+        u32::from_be_bytes(*b"trun"),
+        if single { 0x0100_0b05 } else { 0x0100_0f01 },
+        count,
+        offset,
+    ];
+    out.put(prefix.map(u32::to_be_bytes).as_flattened());
+}
+
+#[inline]
+fn write_entry(out: &mut impl Output, s: Sample<'_>, duration: u32, single: bool) {
+    let flags = if s.sync { 0x0200_0000 } else { 0x0101_0000 };
+    let size = s.data.len() as u32;
+    // Emit a whole entry with a single bounds or capacity check.
+    let words = if single {
+        [flags, duration, size, s.cts as u32]
+    } else {
+        [duration, size, flags, s.cts as u32]
+    };
+    out.put(words.map(u32::to_be_bytes).as_flattened());
+}
+
+/// Build a standard video-then-audio header directly from two non-empty
+/// slices of caller-owned frames. The projection is called once per frame,
+/// in wire order. The result is the owned header and the total encoded length
+/// including media. Retain the original payloads in that same order.
+///
+/// Use [`Fragment`] for alternate track order, roll groups or caller storage.
+#[cfg(feature = "alloc")]
+pub fn mixed_header<T>(
+    sequence: u32,
+    video_base: u64,
+    video: &[T],
+    audio_base: u64,
+    audio: &[T],
+    mut sample: impl FnMut(&T) -> Sample<'_>,
+) -> Result<(alloc::vec::Vec<u8>, usize), Error> {
+    if video.is_empty() || audio.is_empty() {
+        return Err(Error::Empty);
+    }
+    let count = video
+        .len()
+        .checked_add(audio.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::Overflow)?;
+    let moof = count
+        .checked_mul(SAMPLE_SIZE)
+        .and_then(|n| n.checked_add(MOOF_BASE + 2 * TRAF_BASE))
+        .ok_or(Error::Overflow)?;
+    let header = moof
+        .checked_add(MDAT_HEADER)
+        .filter(|n| *n <= i32::MAX as u32)
+        .ok_or(Error::Overflow)?;
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(usize::try_from(header).map_err(|_| Error::Overflow)?)
+        .map_err(|_| Error::Allocation)?;
+    write_moof(&mut out, moof, sequence);
+    let mut payload = 0u32;
+    for (track, base, frames) in [
+        (Track::Video, video_base, video),
+        (Track::Audio, audio_base, audio),
+    ] {
+        let offset = header
+            .checked_add(payload)
+            .filter(|n| *n <= i32::MAX as u32)
+            .ok_or(Error::Overflow)?;
+        write_run(
+            &mut out,
+            track,
+            base,
+            TRAF_BASE,
+            frames.len() as u32,
+            offset,
+        );
+        for frame in frames {
+            let s = sample(frame);
+            let len = u32::try_from(s.data.len()).map_err(|_| Error::Overflow)?;
+            payload = payload.checked_add(len).ok_or(Error::Overflow)?;
+            write_entry(&mut out, s, s.duration, frames.len() == 1);
+        }
+    }
+    let mdat = payload.checked_add(MDAT_HEADER).ok_or(Error::Overflow)?;
+    let total = usize::try_from(u64::from(moof) + u64::from(mdat)).map_err(|_| Error::Overflow)?;
+    out.atom(b"mdat", mdat);
+    debug_assert_eq!(out.len(), header as usize);
+    Ok((out, total))
 }
