@@ -265,31 +265,40 @@ pub fn encode_live_part(
     audio_base: u64,
     audio: Vec<Sample>,
 ) -> SegmentData {
+    encode_live_runs(sequence, video_base, video, audio_base, audio)
+}
+
+/// Accept either owned vectors or drains over just the samples being sealed.
+/// Dropping the drains consumes that prefix even on a refused layout.
+pub(crate) fn encode_live_runs(
+    sequence: u32,
+    video_base: u64,
+    video: impl AsRef<[Sample]> + IntoIterator<Item = Sample>,
+    audio_base: u64,
+    audio: impl AsRef<[Sample]> + IntoIterator<Item = Sample>,
+) -> SegmentData {
+    let v = video.as_ref();
+    let a = audio.as_ref();
     const MIN_BYTES: usize = 16 * 1024;
-    let count = video.len() + audio.len();
-    if video.is_empty() || audio.is_empty() || count >= MAX_LIVE_PART_CHUNKS {
+    let count = v.len() + a.len();
+    if v.is_empty() || a.is_empty() || count >= MAX_LIVE_PART_CHUNKS {
         let runs = [
             TrackRun {
                 track_id: VIDEO_TRACK,
                 base_time: video_base,
-                samples: &video,
+                samples: v,
             },
             TrackRun {
                 track_id: AUDIO_TRACK,
                 base_time: audio_base,
-                samples: &audio,
+                samples: a,
             },
         ];
         return encode_part(sequence, &runs).into();
     }
-    let Ok((mut bytes, len)) = kit::mixed_header(
-        sequence,
-        video_base,
-        &video,
-        audio_base,
-        &audio,
-        sample_view,
-    ) else {
+    let Ok((mut bytes, len)) =
+        kit::mixed_header(sequence, video_base, v, audio_base, a, sample_view)
+    else {
         return Bytes::new().into();
     };
     let samples = video.into_iter().chain(audio).map(|s| s.data);

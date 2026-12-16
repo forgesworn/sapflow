@@ -113,7 +113,15 @@ Mixed live parts of at least 16 KiB with up to 22 samples share the original
 frame buffers. Keep input allocations compact. Slices can retain their entire
 backing allocation until the last reader releases them. Smaller, single-track
 and longer sample lists use one contiguous buffer. Completed segments share
-the buffers of their parts. Holding one part never pins the whole segment.
+the buffers of their parts.
+
+For mixed ingest, borrowed AAC and ordinary single-slice AVC packets up to
+16 KiB can share a 64 KiB allocation. A reader holding a small slice may
+therefore keep neighbouring packets alive. A stream keeps up to six spare
+allocations (384 KiB) plus the buffer it is filling. These are separate from
+the live window and its logical byte budget. Eviction only recycles storage
+after its last reader has released it. Ending the run drops the spares.
+
 The [local comparison](../../docs/fmp4-kit.md) covers packaging and delivery.
 
 The pre-release `Muxer::push_audio`, `EsIngest::audio` and `FlvIngest::audio`

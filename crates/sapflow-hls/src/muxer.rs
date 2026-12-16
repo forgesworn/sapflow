@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::codec::{AacConfig, H264Config};
 use crate::fmp4::{self, Sample, VIDEO_TIMESCALE};
@@ -397,6 +397,74 @@ struct AudioRun {
     next_sample: i64,
 }
 
+/// Mixed packets share a backing allocation. Frozen prefixes are immutable,
+/// even when the publisher is already filling the next one.
+#[derive(Debug, Default)]
+struct PayloadBuffers {
+    active: BytesMut,
+    spare: Vec<BytesMut>,
+}
+
+impl PayloadBuffers {
+    const SIZE: usize = 64 * 1024;
+    // Up to 384 KiB idle per live stream. Bound extra work on unusually
+    // large segments too, even if no allocations can be reclaimed.
+    const MAX_SPARE: usize = 6;
+    const MAX_SCAN: usize = 128;
+
+    fn recycle(&mut self, old: Arc<Segment>) {
+        if self.spare.len() == Self::MAX_SPARE {
+            return;
+        }
+        let Ok(mut old) = Arc::try_unwrap(old) else {
+            return;
+        };
+        let Backing::Shared { chunks, .. } = &mut old.data.0 else {
+            return;
+        };
+        let Some(chunks) = Arc::get_mut(chunks) else {
+            return;
+        };
+        // Release the playlist's copies before looking for the last slice
+        // of each allocation. External parts and individual response slices
+        // keep their storage shared, so try_into_mut skips those too.
+        drop(old.parts);
+        for chunk in chunks.iter_mut().take(Self::MAX_SCAN) {
+            let Ok(mut buffer) = std::mem::take(chunk).try_into_mut() else {
+                continue;
+            };
+            buffer.clear();
+            // Rewind an exhausted allocation without copying or growing it.
+            // Foreign slices may have much larger underlying allocations.
+            if buffer.capacity() < Self::SIZE
+                && buffer.try_reclaim(Self::SIZE)
+                && buffer.capacity() == Self::SIZE
+            {
+                self.spare.push(buffer);
+                if self.spare.len() == Self::MAX_SPARE {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn copy(&mut self, payload: &[u8]) -> Bytes {
+        // A full slab leaves at most a quarter unused. Large keyframes
+        // retain only their own payload.
+        if payload.len() > Self::SIZE / 4 {
+            return Bytes::copy_from_slice(payload);
+        }
+        if self.active.capacity() < payload.len() && !self.active.try_reclaim(Self::SIZE) {
+            self.active = self
+                .spare
+                .pop()
+                .unwrap_or_else(|| BytesMut::with_capacity(Self::SIZE));
+        }
+        self.active.extend_from_slice(payload);
+        self.active.split().freeze()
+    }
+}
+
 /// The segmenter for one stream: media samples in, parts and segments out, with
 /// a bounded recent window retained for playlists and HTTP. Audio-only requires
 /// the explicit checked [`Muxer::audio_only`] constructor.
@@ -410,6 +478,7 @@ pub struct Muxer {
     init: Arc<Initialization>,
     epoch_first_part_id: u64,
 
+    buffers: PayloadBuffers,
     pending_video: Option<Pending>,
     pending_audio: Option<Pending>,
 
@@ -489,6 +558,7 @@ impl Muxer {
             audio_end: None,
             init: Arc::new(Initialization { id: 0, data: init }),
             epoch_first_part_id: 0,
+            buffers: PayloadBuffers::default(),
             pending_video: None,
             pending_audio: None,
             entries: VecDeque::new(),
@@ -953,6 +1023,7 @@ impl Muxer {
     }
 
     fn end_run(&mut self, now: SystemTime, mixed_lc: bool) -> Update {
+        self.buffers = PayloadBuffers::default();
         if self.video.is_none() {
             self.audio_run = None;
             let Some(end) = self.audio_end.take() else {
@@ -1322,16 +1393,47 @@ impl Muxer {
         Ok(update)
     }
 
-    /// Checks video-led AAC before a borrowed payload is copied by ingest.
-    /// Pending video and payload backing capacity remain separately scoped.
-    pub(crate) fn check_audio_admission(&self, pts: i64, bytes: usize) -> Result<(), MuxError> {
+    /// Feeds one AAC frame. `pts` is 90 kHz on the same timeline as video.
+    /// Refuses the new frame before mutation when payload or live AAC sample
+    /// bounds are exhausted. This pre-release API now returns the refusal;
+    /// callers must propagate it and mark any accepted recording incomplete.
+    /// Use `push_audio_at` for an entry point that also supports audio-only.
+    pub fn push_audio(&mut self, pts: i64, data: Bytes) -> Result<(), MuxError> {
+        self.push_audio_with(pts, data.len(), |_| data)
+    }
+
+    pub(crate) fn copy_sample(&mut self, payload: &[u8]) -> Bytes {
+        if self.video.is_some() && self.audio.is_some() {
+            self.buffers.copy(payload)
+        } else {
+            Bytes::copy_from_slice(payload)
+        }
+    }
+
+    pub(crate) fn push_audio_slice(&mut self, pts: i64, payload: &[u8]) -> Result<(), MuxError> {
+        self.push_audio_with(pts, payload.len(), |muxer| muxer.copy_sample(payload))
+    }
+
+    // Both paths check the same limits exactly once, before allocating or
+    // consuming a borrowed payload. Audio-only needs the updating push_audio_at.
+    fn push_audio_with(
+        &mut self,
+        pts: i64,
+        bytes: usize,
+        copy: impl FnOnce(&mut Self) -> Bytes,
+    ) -> Result<(), MuxError> {
         let Some(audio) = self.audio else {
             return Ok(());
         };
-        if self.video.is_none() || pts < 0 || pts.saturating_add(self.offset) < 0 {
+        if self.video.is_none() || pts < 0 {
             return Ok(());
         }
-        if audio.sample_rate == 0 {
+        let pts = pts.saturating_add(self.offset);
+        if pts < 0 {
+            return Ok(());
+        }
+        let rate = audio.sample_rate;
+        if rate == 0 {
             return Err(MuxError::InvalidAudio);
         }
         let staged = self
@@ -1360,37 +1462,11 @@ impl Muxer {
         if total > MAX_SEGMENT_BYTES {
             return Err(MuxError::SegmentTooLarge);
         }
-        Ok(())
-    }
-
-    /// Feeds one AAC frame. `pts` is 90 kHz on the same timeline as video.
-    /// Refuses the new frame before mutation when payload or live AAC sample
-    /// bounds are exhausted. This pre-release API now returns the refusal;
-    /// callers must propagate it and mark any accepted recording incomplete.
-    /// Use `push_audio_at` for an entry point that also supports audio-only.
-    pub fn push_audio(&mut self, pts: i64, data: Bytes) -> Result<(), MuxError> {
-        self.check_audio_admission(pts, data.len())?;
-        // This compatibility path needs video to supply cuts and wall time.
-        // Audio-only callers must use the checked, updating `push_audio_at`.
-        if self.video.is_none() {
-            return Ok(());
-        }
-        let Some(audio) = self.audio else {
-            return Ok(());
-        };
-        if pts < 0 {
-            return Ok(());
-        }
-        let rate = audio.sample_rate;
-        let pts = pts.saturating_add(self.offset);
-        if pts < 0 {
-            return Ok(());
-        }
         let mut next = Pending {
             dts: pts.saturating_mul(i64::from(rate)) / i64::from(VIDEO_TIMESCALE),
             cts: 0,
             sync: true,
-            data,
+            data: copy(self),
         };
         let Some(cur) = self.pending_audio.take() else {
             self.pending_audio = Some(next);
@@ -1442,7 +1518,7 @@ impl Muxer {
     /// (later than `end_dts` only after a clamped frame). Audio that starts
     /// at or after the end moves to the next part.
     fn rotate_part(&mut self, end_dts: i64, next_start: i64) {
-        let Some(mut part) = self.part.take() else {
+        let Some(part) = self.part.as_mut() else {
             return;
         };
         let split = part
@@ -1450,15 +1526,14 @@ impl Muxer {
             .iter()
             .position(|&(at, _)| at >= end_dts)
             .unwrap_or(part.audio.len());
-        let later_audio = part.audio.split_off(split);
-        let later_times = part.audio_times.split_off(split);
-        let data = fmp4::encode_live_part(
+        let data = fmp4::encode_live_runs(
             (part.id + 1) as u32,
             part.video_base,
-            part.video,
+            part.video.drain(..),
             part.audio_times.first().map_or(0, |t| t.1),
-            part.audio,
+            part.audio.drain(..split),
         );
+        part.audio_times.drain(..split);
         let finished = Arc::new(Part {
             initialization: self.init.clone(),
             id: part.id,
@@ -1472,10 +1547,19 @@ impl Muxer {
         }
         self.parts.push_back(finished);
         self.next_part_id += 1;
-        let mut next = OpenPart::new(self.next_part_id, next_start);
-        next.audio = later_audio;
-        next.audio_times = later_times;
-        self.part = Some(next);
+        part.id = self.next_part_id;
+        part.start_dts = next_start;
+        part.independent = false;
+        part.video_base = 0;
+        // Keep ordinary part storage warm, but release exceptional bursts
+        // once the carried audio fits back into a normal part.
+        if part.video.capacity() > 64 {
+            part.video = Vec::new();
+        }
+        if part.audio.capacity() > 64 && part.audio.len() <= 64 {
+            part.audio.shrink_to(64);
+            part.audio_times.shrink_to(64);
+        }
     }
 
     /// Closes the open segment at `end_dts` and, unless the stream broke,
@@ -1490,13 +1574,12 @@ impl Muxer {
             return Ok(());
         };
         let duration = ticks_to_duration(end_dts - open.start_dts, VIDEO_TIMESCALE);
-        let data = SegmentData::from_chunks(
-            open.parts
-                .iter()
-                .flat_map(|p| p.data.chunks().iter().cloned())
-                .collect(),
-        )
-        .ok_or(MuxError::SegmentTooLarge)?;
+        let count = open.parts.iter().map(|part| part.data.chunks().len()).sum();
+        let mut chunks = Vec::with_capacity(count);
+        for part in &open.parts {
+            chunks.extend_from_slice(part.data.chunks());
+        }
+        let data = SegmentData::from_chunks(chunks).ok_or(MuxError::SegmentTooLarge)?;
         let seg = Arc::new(Segment {
             initialization: open.initialization,
             id: open.id,
@@ -1520,6 +1603,9 @@ impl Muxer {
                 }
                 if old.discontinuity {
                     self.discontinuity_sequence += 1;
+                }
+                if open_next && self.video.is_some() && self.audio.is_some() {
+                    self.buffers.recycle(old);
                 }
             }
             self.media_sequence += 1;
@@ -1777,6 +1863,11 @@ pub(crate) mod tests {
             m.push_audio(0, Bytes::from_static(&[1])),
             Err(MuxError::SegmentTooLarge)
         ));
+        assert!(matches!(
+            m.push_audio_slice(0, &[1]),
+            Err(MuxError::SegmentTooLarge)
+        ));
+        assert_eq!(m.buffers.active.capacity(), 0);
         assert!(m.pending_audio.is_none());
         assert!(m.part.as_ref().expect("part").audio.is_empty());
         assert!(matches!(
@@ -1830,7 +1921,10 @@ pub(crate) mod tests {
             .expect("real duration and part cuts");
         }
         assert!(m.timing.is_some());
-        assert!(m.part.as_ref().expect("next part").audio.is_empty());
+        let next = m.part.as_ref().expect("next part");
+        assert!(next.audio.is_empty());
+        assert!(next.audio.capacity() <= 64);
+        assert!(next.audio_times.capacity() <= 64);
         m.push_audio(90_000, Bytes::from_static(&[1]))
             .expect("released sample credit");
         assert!(m.part.as_ref().expect("next part").audio.len() <= 1);
@@ -2593,6 +2687,119 @@ pub(crate) mod tests {
         assert_eq!(narrow_part_response.as_ref(), &[1; 4096]);
         drop(narrow_part_response);
         assert_eq!(first_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mixed_eviction_reuses_storage_without_touching_slow_readers() {
+        let mut m = Muxer::new(
+            MuxerConfig {
+                segment_count: 7,
+                ..MuxerConfig::default()
+            },
+            video(),
+            Some(aac()),
+        );
+        let mut next_audio = 0;
+        let mut feed = |m: &mut Muxer, frames: std::ops::RangeInclusive<i64>| {
+            for i in frames {
+                let dts = i * 3000;
+                while next_audio <= dts {
+                    m.push_audio_slice(next_audio, &[(next_audio / 1920) as u8; 320])
+                        .expect("AAC");
+                    next_audio += 1920;
+                }
+                let data = m.copy_sample(&[i as u8; 9000]);
+                m.push_video(dts, dts, i % 30 == 0, data, SystemTime::UNIX_EPOCH)
+                    .expect("video");
+            }
+        };
+        feed(&mut m, 0..=180);
+        let segment = |n| m.segment(LEADING_GAPS + n).expect("retained segment");
+        let whole = segment(0);
+        let response = segment(1).data.clone();
+        let part = segment(2).parts[2].clone();
+        let body = segment(3).parts[2].data.clone();
+        let slice = segment(4).parts[2].data.chunks()[1].slice(5..100);
+        let expected = (
+            whole.data.to_vec(),
+            response.to_vec(),
+            part.data.to_vec(),
+            body.to_vec(),
+            slice.to_vec(),
+        );
+        let released: Vec<_> = segment(5)
+            .data
+            .chunks()
+            .iter()
+            .map(|b| b.as_ptr())
+            .collect();
+        // Thirteen completed segments have now evicted the first six.
+        feed(&mut m, 181..=390);
+        assert!(m.segment(LEADING_GAPS + 5).is_none());
+        assert!(
+            m.buffers
+                .spare
+                .iter()
+                .any(|b| released.contains(&b.as_ptr()))
+        );
+        feed(&mut m, 391..=900);
+        assert_eq!(whole.data.to_vec(), expected.0);
+        assert_eq!(response.to_vec(), expected.1);
+        assert_eq!(part.data.to_vec(), expected.2);
+        assert_eq!(body.to_vec(), expected.3);
+        assert_eq!(slice, expected.4);
+        m.interrupt(SystemTime::UNIX_EPOCH);
+        assert!(m.buffers.spare.is_empty());
+        assert_eq!(m.buffers.active.capacity(), 0);
+    }
+
+    #[test]
+    fn spare_storage_is_bounded_and_reused_only_at_the_expected_capacity() {
+        let m = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
+        let segment = |chunks| {
+            Arc::new(Segment {
+                initialization: m.init.clone(),
+                id: 7,
+                duration: Duration::from_secs(1),
+                start: SystemTime::UNIX_EPOCH,
+                discontinuity: false,
+                parts: Vec::new(),
+                data: SegmentData::from_chunks(chunks).expect("bounded"),
+            })
+        };
+        let mut pool = PayloadBuffers::default();
+        let oversized =
+            Bytes::from(vec![0; 2 * PayloadBuffers::SIZE]).slice(PayloadBuffers::SIZE + 1..);
+        pool.recycle(segment(vec![
+            Bytes::from_static(b"fixed"),
+            oversized,
+            Bytes::from(vec![1; 64]),
+        ]));
+        assert!(pool.spare.is_empty());
+        let large = pool.copy(&vec![1; PayloadBuffers::SIZE / 4 + 1]);
+        assert_eq!(pool.active.capacity(), 0);
+        assert!(large.is_unique());
+
+        let mut chunks = Vec::new();
+        for _ in 0..(PayloadBuffers::MAX_SPARE + 2) * 4 {
+            chunks.push(pool.copy(&[1; PayloadBuffers::SIZE / 4]));
+        }
+        pool.recycle(segment(chunks));
+        assert_eq!(pool.spare.len(), PayloadBuffers::MAX_SPARE);
+        assert!(
+            pool.spare
+                .iter()
+                .all(|s| s.is_empty() && s.capacity() == PayloadBuffers::SIZE)
+        );
+        let next = pool.spare.last().expect("spare").as_ptr();
+        // Force a switch even if the active buffer became unique on eviction.
+        let _full = pool.copy(&[2; PayloadBuffers::SIZE / 4]);
+        for _ in 0..3 {
+            drop(pool.copy(&[3; PayloadBuffers::SIZE / 4]));
+        }
+        let packet = pool.copy(b"new");
+        assert_eq!(packet.as_ptr(), next);
+        assert_eq!(packet, &b"new"[..]);
     }
 
     #[test]

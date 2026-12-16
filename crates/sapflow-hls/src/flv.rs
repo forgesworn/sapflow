@@ -156,10 +156,19 @@ impl FlvIngest {
                 // Composition time: signed 24-bit milliseconds.
                 let raw = (u32::from(*c0) << 16) | (u32::from(*c1) << 8) | u32::from(*c2);
                 let cts = i64::from(((raw << 8) as i32) >> 8) * 90;
-                let au = codec::access_unit_avcc(body, self.nal_length_size);
-                self.reordered_video |= cts != 0 && !au.data.is_empty();
-                let idr = au.idr;
-                let update = self.es.video(t, t + cts, au, now)?;
+                let (idr, update) =
+                    if let Some(idr) = codec::single_avcc_slice(body, self.nal_length_size) {
+                        self.reordered_video |= cts != 0;
+                        let data = self
+                            .es
+                            .muxer_mut()
+                            .map_or_else(|| Bytes::copy_from_slice(body), |m| m.copy_sample(body));
+                        (idr, self.es.video_sample(t, t + cts, idr, data, now)?)
+                    } else {
+                        let au = codec::access_unit_avcc(body, self.nal_length_size);
+                        self.reordered_video |= cts != 0 && !au.data.is_empty();
+                        (au.idr, self.es.video(t, t + cts, au, now)?)
+                    };
                 if idr && let Some(muxer) = self.es.muxer_mut() {
                     // Audio can arrive between the IDR and its successor.
                     muxer.prepare_startup_audio(now);

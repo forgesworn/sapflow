@@ -142,6 +142,24 @@ pub fn access_unit(annexb: &[u8]) -> AccessUnit {
     au
 }
 
+/// A complete four-byte-prefixed slice already has the required wire form.
+/// Leave parameter sets, filtering, multiple NAL units and short or invalid
+/// lengths to the normal converter.
+pub(crate) fn single_avcc_slice(data: &[u8], length_size: usize) -> Option<bool> {
+    if length_size != 4 || !(5..=MAX_NAL + 4).contains(&data.len()) {
+        return None;
+    }
+    let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
+    if len != data.len() - 4 {
+        return None;
+    }
+    match data[4] & 0x1f {
+        1 => Some(false),
+        5 => Some(true),
+        _ => None,
+    }
+}
+
 /// Converts a length-prefixed access unit (FLV/MP4 style, `length_size`
 /// bytes per length) to the 4-byte form, with parameter sets pulled out.
 /// Stops at the first length that runs past the end.
@@ -402,6 +420,26 @@ mod tests {
         assert_eq!(AacConfig::from_audio_specific_config(&[0x11]), None);
         assert_eq!(AacConfig::from_audio_specific_config(&[0xf8, 0x00]), None);
         assert_eq!(AacConfig::from_audio_specific_config(&[0x17, 0x90]), None); // index 15
+    }
+
+    #[test]
+    fn direct_avcc_path_accepts_only_complete_unmodified_slices() {
+        for header in 0..=255 {
+            let data = [0, 0, 0, 2, header, 7];
+            let direct = single_avcc_slice(&data, 4);
+            assert_eq!(direct.is_some(), matches!(header & 0x1f, 1 | 5));
+            if let Some(idr) = direct {
+                let converted = access_unit_avcc(&data, 4);
+                assert_eq!(converted.idr, idr);
+                assert_eq!(converted.data, data);
+            }
+            assert!(single_avcc_slice(&data, 2).is_none());
+            assert!(single_avcc_slice(&data[..5], 4).is_none());
+            assert!(single_avcc_slice(&[data, data].concat(), 4).is_none());
+        }
+        let mut oversized = vec![0x65; MAX_NAL + 5];
+        oversized[..4].copy_from_slice(&(MAX_NAL as u32 + 1).to_be_bytes());
+        assert!(single_avcc_slice(&oversized, 4).is_none());
     }
 
     #[test]
