@@ -33,14 +33,22 @@ pub struct H264Config {
 
 impl H264Config {
     /// Builds a config from raw SPS and PPS NAL units (with their headers,
-    /// without start codes). Fails if the SPS does not parse.
+    /// without start codes). Require the NAL types and lengths used by avcC
+    /// before accepting a new codec epoch. The SPS must also parse.
     pub fn new(sps: &[u8], pps: &[u8]) -> Option<Self> {
-        if sps.len() < 4 || pps.is_empty() {
+        if !(4..=usize::from(u16::MAX)).contains(&sps.len())
+            || !(1..=usize::from(u16::MAX)).contains(&pps.len())
+            || sps[0] & 0x9f != 7
+            || pps[0] & 0x9f != 8
+        {
             return None;
         }
         let nal = RefNal::new(sps, &[], true);
         let parsed = SeqParameterSet::from_bits(nal.rbsp_bits()).ok()?;
         let (w, h) = parsed.pixel_dimensions().ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
         Some(Self {
             sps: sps.to_vec(),
             pps: pps.to_vec(),
@@ -165,6 +173,24 @@ pub fn access_unit(annexb: &[u8]) -> AccessUnit {
     reader.push(annexb);
     reader.reset();
     au
+}
+
+/// A complete four-byte-prefixed slice already has the required wire form.
+/// Leave parameter sets, filtering, multiple NAL units and short or invalid
+/// lengths to the normal converter.
+pub(crate) fn single_avcc_slice(data: &[u8], length_size: usize) -> Option<bool> {
+    if length_size != 4 || !(5..=MAX_NAL + 4).contains(&data.len()) {
+        return None;
+    }
+    let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
+    if len != data.len() - 4 {
+        return None;
+    }
+    match data[4] & 0x1f {
+        1 => Some(false),
+        5 => Some(true),
+        _ => None,
+    }
 }
 
 /// Converts a length-prefixed access unit (FLV/MP4 style, `length_size`
@@ -699,6 +725,26 @@ mod tests {
         assert_eq!(AacConfig::from_audio_specific_config(&[0x11]), None);
         assert_eq!(AacConfig::from_audio_specific_config(&[0xf8, 0x00]), None);
         assert_eq!(AacConfig::from_audio_specific_config(&[0x17, 0x90]), None); // index 15
+    }
+
+    #[test]
+    fn direct_avcc_path_accepts_only_complete_unmodified_slices() {
+        for header in 0..=255 {
+            let data = [0, 0, 0, 2, header, 7];
+            let direct = single_avcc_slice(&data, 4);
+            assert_eq!(direct.is_some(), matches!(header & 0x1f, 1 | 5));
+            if let Some(idr) = direct {
+                let converted = access_unit_avcc(&data, 4);
+                assert_eq!(converted.idr, idr);
+                assert_eq!(converted.data, data);
+            }
+            assert!(single_avcc_slice(&data, 2).is_none());
+            assert!(single_avcc_slice(&data[..5], 4).is_none());
+            assert!(single_avcc_slice(&[data, data].concat(), 4).is_none());
+        }
+        let mut oversized = vec![0x65; MAX_NAL + 5];
+        oversized[..4].copy_from_slice(&(MAX_NAL as u32 + 1).to_be_bytes());
+        assert!(single_avcc_slice(&oversized, 4).is_none());
     }
 
     #[test]

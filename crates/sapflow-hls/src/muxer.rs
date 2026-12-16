@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use sapflow_core::fragment::FragmentQuota;
 
 use crate::codec::{AacConfig, AudioConfig, H264Config, OpusConfig, opus_packet};
@@ -242,7 +242,25 @@ pub struct SegmentData {
     len: usize,
 }
 
+impl From<Bytes> for SegmentData {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            len: bytes.len(),
+            chunks: Arc::new([bytes]),
+        }
+    }
+}
+
 impl SegmentData {
+    pub(crate) fn from_fragment(len: usize, chunks: impl Iterator<Item = Bytes>) -> Self {
+        let chunks: Arc<[Bytes]> = chunks.collect();
+        debug_assert_eq!(
+            checked_segment_len(chunks.iter().map(Bytes::len)),
+            Some(len)
+        );
+        Self { chunks, len }
+    }
+
     /// Retains existing chunks, including empty chunks, in order. Returns
     /// `None` if their combined byte length cannot be represented by `usize`.
     /// Only chunk metadata is moved; no encoded payload is copied or joined.
@@ -541,11 +559,38 @@ struct AudioRun {
     next_input: Option<i64>,
 }
 
+/// Input scratch only. Frozen prefixes pin their allocation until the
+/// corresponding part closes. Never reclaim while a pending frame uses it.
+#[derive(Debug, Default)]
+struct PayloadBuffers {
+    active: BytesMut,
+    previous: BytesMut,
+}
+
+impl PayloadBuffers {
+    const SIZE: usize = 64 * 1024;
+
+    fn copy(&mut self, payload: &[u8]) -> Bytes {
+        if payload.len() > Self::SIZE / 4 || payload.is_empty() {
+            return Bytes::copy_from_slice(payload);
+        }
+        if self.active.capacity() < payload.len() && !self.active.try_reclaim(Self::SIZE) {
+            std::mem::swap(&mut self.active, &mut self.previous);
+            if !self.active.try_reclaim(Self::SIZE) {
+                self.active = BytesMut::with_capacity(Self::SIZE);
+            }
+        }
+        self.active.extend_from_slice(payload);
+        self.active.split().freeze()
+    }
+}
+
 /// The segmenter for one stream: media samples in, parts and segments out, with
 /// a bounded recent window retained for playlists and HTTP. Audio-only requires
 /// the explicit checked [`Muxer::audio_only`] constructor.
 #[derive(Debug)]
 pub struct Muxer {
+    buffers: PayloadBuffers,
     cfg: MuxerConfig,
     video: Option<H264Config>,
     audio: Option<AudioConfig>,
@@ -811,6 +856,7 @@ impl Muxer {
             audio_run: None,
             audio_end: None,
             init: Arc::new(Initialization { id: 0, data: init }),
+            buffers: PayloadBuffers::default(),
             fragment_quota: None,
             fragment_refused: false,
             epoch_first_part_id: 0,
@@ -865,6 +911,7 @@ impl Muxer {
     pub fn internal_state(&self) -> String {
         // No `..`: a new field must be added here, or this stops compiling.
         let Self {
+            buffers: _, // spare input capacity carries no media state
             cfg,
             video,
             audio,
@@ -1430,7 +1477,7 @@ impl Muxer {
         (bytes, frames, span)
     }
 
-    /// TS startup has a real pending IDR and immutable A/V configuration,
+    /// TS or RTMP startup has a real pending IDR and immutable A/V configuration,
     /// but must stage its first AAC batch before replay can close parts.
     /// This opens metadata only: the second video AU still supplies duration,
     /// and normal callers continue to open the run in push_video as before.
@@ -1441,6 +1488,23 @@ impl Muxer {
         {
             self.open_video_part(dts, now);
         }
+    }
+
+    /// Only the first run can start before the first keyframe. The open
+    /// part and segment already start at zero. Shift the pending IDR and
+    /// subsequent input together so the source A/V offset is preserved.
+    pub(crate) fn prepend_rtmp_audio(&mut self, gap: i64, data: Bytes) -> Result<(), MuxError> {
+        if self.next_part_id == 0
+            && self.offset == 0
+            && self.part.is_some()
+            && self.pending_video.as_ref().is_some_and(|v| v.dts == 0)
+            && self.pending_audio.is_none()
+        {
+            self.push_audio(0, data)?;
+            self.offset = gap;
+            self.pending_video.as_mut().expect("initial IDR").dts = gap;
+        }
+        Ok(())
     }
 
     /// Read-only projection before any video state mutation. Existing real
@@ -1718,6 +1782,7 @@ impl Muxer {
     /// is known, then rebases the next run after a discontinuity. For a cut
     /// on a clock that carries on, see [`Muxer::reconfigure_with_audio_at`].
     pub fn interrupt(&mut self, now: SystemTime) -> Update {
+        self.buffers = PayloadBuffers::default();
         self.interrupt_run(None, now)
     }
 
@@ -2253,7 +2318,15 @@ impl Muxer {
         self.hold_gap = false;
         let shift = to.saturating_sub(from);
         self.offset = self.offset.saturating_add(shift);
-        self.audio_floor = to;
+        // The first aligned packet is timestamped in whole audio samples.
+        // Compare it with the same round trip through the audio clock.
+        self.audio_floor = match self.audio.map(|a| a.sample_rate()) {
+            Some(rate) if rate > 0 => {
+                let samples = to.saturating_mul(i64::from(rate)) / i64::from(VIDEO_TIMESCALE);
+                self.audio_ticks(samples).unwrap_or(to)
+            }
+            _ => to,
+        };
         if let Some(late) = self.late_audio.as_mut() {
             // Late audio is stamped on the input clock.
             late.floor = late.floor.saturating_add(shift);
@@ -2828,8 +2901,21 @@ impl Muxer {
     /// callers must propagate it and mark any accepted recording incomplete.
     /// Use `push_audio_at` for an entry point that also supports audio-only.
     pub fn push_audio(&mut self, pts: i64, data: Bytes) -> Result<(), MuxError> {
-        self.check_fragment_admission()?;
         self.check_audio_admission(pts, data.len())?;
+        self.push_admitted_audio(pts, data)
+    }
+
+    pub(crate) fn copy_sample(&mut self, payload: &[u8]) -> Bytes {
+        self.buffers.copy(payload)
+    }
+
+    pub(crate) fn push_audio_slice(&mut self, pts: i64, payload: &[u8]) -> Result<(), MuxError> {
+        self.check_audio_admission(pts, payload.len())?;
+        let data = self.copy_sample(payload);
+        self.push_admitted_audio(pts, data)
+    }
+
+    fn push_admitted_audio(&mut self, pts: i64, data: Bytes) -> Result<(), MuxError> {
         // This compatibility path needs video to supply cuts and wall time.
         // Audio-only callers must use the checked, updating `push_audio_at`.
         if self.video.is_none() {
@@ -2946,8 +3032,6 @@ impl Muxer {
             .iter()
             .position(|&(at, _)| at >= end_dts)
             .unwrap_or(part.audio.len());
-        let later_audio = part.audio.split_off(split);
-        let later_times = part.audio_times.split_off(split);
         // What is kept past the window is charged to the retention pool,
         // not the live budget, so it cannot refuse this part.
         let (data, charge) = fmp4::encode_part_charged(
@@ -2961,7 +3045,7 @@ impl Muxer {
                 TrackRun {
                     track_id: AUDIO_TRACK,
                     base_time: part.audio_times.first().map_or(0, |t| t.1),
-                    samples: &part.audio,
+                    samples: &part.audio[..split],
                 },
             ],
             self.fragment_quota.as_ref(),
@@ -2991,10 +3075,19 @@ impl Muxer {
             charge,
         });
         self.next_part_id += 1;
-        let mut next = OpenPart::new(self.next_part_id, next_start);
-        next.audio = later_audio;
-        next.audio_times = later_times;
-        self.part = Some(next);
+        // Keep the usual small sample tables and any audio for the next
+        // part. Release excess capacity after unusually long runs.
+        part.id = self.next_part_id;
+        part.start_dts = next_start;
+        part.video_base = 0;
+        part.independent = false;
+        part.video.clear();
+        part.audio.drain(..split);
+        part.audio_times.drain(..split);
+        part.video.shrink_to(64);
+        part.audio.shrink_to(64);
+        part.audio_times.shrink_to(64);
+        self.part = Some(part);
         self.retain_parts();
         Ok(())
     }
@@ -3724,6 +3817,27 @@ mod fragment_quota_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn mixed_input_reuses_only_released_backing() {
+        let mut pool = PayloadBuffers::default();
+        let bytes = [1; PayloadBuffers::SIZE / 4];
+        let first = pool.copy(&bytes);
+        let ptr = first.as_ptr();
+        for _ in 0..3 {
+            drop(pool.copy(&bytes));
+        }
+        let second = pool.copy(&bytes);
+        assert_ne!(second.as_ptr(), ptr);
+        drop(first);
+        for _ in 0..3 {
+            drop(pool.copy(&bytes));
+        }
+        assert_eq!(pool.copy(&[2]).as_ptr(), ptr);
+        assert_eq!(&second[..], &bytes);
+        let huge = pool.copy(&[3; PayloadBuffers::SIZE / 4 + 1]);
+        assert!(huge.is_unique());
+    }
+
     use super::*;
 
     #[test]

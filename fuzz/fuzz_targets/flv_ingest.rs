@@ -76,6 +76,15 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    if let Some(muxer) = ing.muxer_mut() {
+        muxer.interrupt(std::time::SystemTime::UNIX_EPOCH);
+        if muxer.has_content() {
+            let rendered = playlist::media(muxer, "p");
+            if let Err(error) = rules.check_with_byte_cap(&rendered, muxer.window_byte_capped()) {
+                panic!("{error}\n{rendered}");
+            }
+        }
+    }
     if let Some((quota, maximum)) = quota {
         assert!(quota.used() <= maximum);
         drop(ing);

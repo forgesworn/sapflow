@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Embed the reviewed fmp4-kit source so sapflow-hls can ship on crates.io."""
+
+from pathlib import Path
+import argparse
+import re
+import subprocess
+
+REV = "c49a8edb57e71c4b51c01cda921adfba00fb9ac3"
+DEST = Path(__file__).resolve().parents[1] / "crates/sapflow-hls/src/fmp4_kit"
+
+
+def source(repo, path):
+    return subprocess.check_output(
+        ["git", "-C", repo, "show", f"{REV}:{path}"], text=True
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path, help="local forgesworn/fmp4-kit repository")
+    repo = parser.parse_args().checkout
+    DEST.mkdir(exist_ok=True)
+    (DEST / "LICENSE").write_text(source(repo, "LICENSE"))
+    for module in ("lib", "fragment", "init", "parts", "write"):
+        rust = source(repo, f"src/{module}.rs")
+        if module == "lib":
+            module = "mod"
+            rust = (
+                "//! The ForgeSworn fmp4-kit writer with allocation enabled.\n"
+                f"//! Source <https://github.com/forgesworn/fmp4-kit/tree/{REV}>\n"
+                "//! Regenerate with scripts/sync-fmp4-kit.py.\n"
+                + rust[rust.index("#![forbid(unsafe_code)]"):]
+            ).replace("extern crate alloc;\n", "")
+        # The embedding crate already has std. Resolve sibling modules locally.
+        rust = re.sub(r'(?m)^[ \t]*#\[cfg\(feature = "alloc"\)\]\n', "", rust)
+        rust = rust.replace("use crate::", "use super::").replace("alloc::vec::Vec", "Vec")
+        (DEST / f"{module}.rs").write_text(rust)
+    subprocess.run(["rustfmt", "--edition", "2024", DEST / "mod.rs"], check=True)
+
+
+if __name__ == "__main__":
+    main()
