@@ -598,7 +598,7 @@ pub(crate) mod loss_tests {
         for part in parts {
             expected.extend_from_slice(
                 &sapflow_hls::fmp4::rebase_part_for_file(
-                    &part.data,
+                    &part.data.to_bytes(),
                     tracks.audio().map(|a| a.sample_rate),
                     &mut origin,
                 )
@@ -1269,7 +1269,11 @@ mod grace_timer_lifetime_tests {
         let weak = Arc::downgrade(&stream);
         let generation = publication.generation;
         let (_, parts) = stream.parts_after(None).expect("generated sealed parts");
-        let bytes = parts.first().expect("at least one real part").data.clone();
+        let bytes = parts
+            .first()
+            .expect("at least one real part")
+            .data
+            .to_bytes();
         let expected = (
             bytes.len(),
             bytes.iter().fold(0u64, |sum, byte| {

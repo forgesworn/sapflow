@@ -184,6 +184,20 @@ impl<'a> Fragment<'a> {
         Ok(out.finish())
     }
 
+    /// Own the complete moof and mdat header with one exact reservation.
+    /// Append the original sample buffers in [`Self::payloads`] order. This
+    /// lets a queue retain the fragment after the borrowed run descriptors
+    /// expire, without copying any media into the header allocation.
+    #[cfg(feature = "alloc")]
+    pub fn header_vec(&self) -> Result<alloc::vec::Vec<u8>, Error> {
+        let mut out = alloc::vec::Vec::new();
+        out.try_reserve_exact(self.header_len())
+            .map_err(|_| Error::Allocation)?;
+        self.header(&mut out);
+        debug_assert_eq!(out.len(), self.header_len());
+        Ok(out)
+    }
+
     /// Produce one owned fragment with a single exact reservation.
     #[cfg(feature = "alloc")]
     pub fn to_vec(&self) -> Result<alloc::vec::Vec<u8>, Error> {

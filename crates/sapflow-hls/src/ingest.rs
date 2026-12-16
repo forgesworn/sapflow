@@ -1538,13 +1538,14 @@ mod tests {
             let crate::PartLookup::Found(part) = muxer.part(id) else {
                 continue;
             };
-            let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("fragment");
+            let wire = part.data.to_bytes();
+            let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("fragment");
             for track in moof.traf.iter().filter(|track| track.tfhd.track_id == 1) {
                 for run in &track.trun {
                     let mut offset = run.data_offset.expect("sample offset") as usize;
                     for entry in &run.entries {
                         let end = offset + entry.size.expect("sample size") as usize;
-                        samples.push(part.data[offset..end].to_vec());
+                        samples.push(wire[offset..end].to_vec());
                         offset = end;
                     }
                 }
@@ -1735,7 +1736,8 @@ mod epoch_window_tests {
             for id in last_part.map_or(0, |id| id + 1)..muxer.next_part_id() {
                 if let crate::PartLookup::Found(part) = muxer.part(id) {
                     use mp4_atom::Decode;
-                    let mut input = part.data.as_ref();
+                    let wire = part.data.to_bytes();
+                    let mut input = wire.as_ref();
                     let moof =
                         mp4_atom::Moof::decode(&mut input).expect("valid epoch regression fixture");
                     let video = moof

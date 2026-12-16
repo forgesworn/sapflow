@@ -7,6 +7,7 @@ use bytes::Bytes;
 use fmp4_kit as kit;
 
 use crate::codec::{AacConfig, H264Config};
+use crate::muxer::SegmentData;
 use crate::recording_programme::ProgrammeRecordingPresentation;
 use crate::recording_timing::{MOVIE_TIMESCALE, RecordingPresentation, TimingError};
 
@@ -243,16 +244,73 @@ fn encode_part_inner(
     } else {
         kit::AudioMode::Standard
     };
-    write_part(sequence_number, runs, mode).unwrap_or_default()
+    with_fragment(sequence_number, runs, mode, |fragment| {
+        fragment.to_vec().ok()
+    })
+    .map(Bytes::from)
+    .unwrap_or_default()
 }
 
-fn write_part(sequence: u32, runs: &[TrackRun<'_>], mode: kit::AudioMode) -> Option<Bytes> {
+/// Maximum buffers per live part, including the MP4 header. A transport
+/// can reserve this many scatter/gather slots plus its own framing.
+pub const MAX_LIVE_PART_CHUNKS: usize = 23;
+
+/// Seal a live part, taking ownership of both tracks in decode order.
+/// Large mixed parts keep their original buffers until the last viewer or
+/// recording releases them. Supply compact payloads, since a small slice can
+/// otherwise retain a much larger allocation. Tiny or highly fragmented parts
+/// use one contiguous allocation. Invalid layouts yield an empty body.
+pub fn encode_live_part(
+    sequence: u32,
+    video_base: u64,
+    video: Vec<Sample>,
+    audio_base: u64,
+    audio: Vec<Sample>,
+) -> SegmentData {
+    const MIN_BYTES: usize = 16 * 1024;
+    let runs = [
+        TrackRun {
+            track_id: VIDEO_TRACK,
+            base_time: video_base,
+            samples: &video,
+        },
+        TrackRun {
+            track_id: AUDIO_TRACK,
+            base_time: audio_base,
+            samples: &audio,
+        },
+    ];
+    let count = video.len() + audio.len();
+    let mixed = !video.is_empty() && !audio.is_empty() && count < MAX_LIVE_PART_CHUNKS;
+    let encoded = with_fragment(sequence, &runs, kit::AudioMode::Standard, |fragment| {
+        if mixed && fragment.encoded_len() >= MIN_BYTES {
+            Some((fragment.header_vec().ok()?, true))
+        } else {
+            Some((fragment.to_vec().ok()?, false))
+        }
+    });
+    let Some((bytes, split)) = encoded else {
+        return Bytes::new().into();
+    };
+    if !split {
+        return Bytes::from(bytes).into();
+    }
+    let mut chunks = Vec::with_capacity(count + 1);
+    chunks.push(Bytes::from(bytes));
+    chunks.extend(video.into_iter().map(|s| s.data));
+    chunks.extend(audio.into_iter().map(|s| s.data));
+    SegmentData::from_chunks(chunks).unwrap_or_else(|| Bytes::new().into())
+}
+
+fn with_fragment<T>(
+    sequence: u32,
+    runs: &[TrackRun<'_>],
+    mode: kit::AudioMode,
+    encode: impl FnOnce(&kit::Fragment<'_>) -> Option<T>,
+) -> Option<T> {
     let mut active = runs.iter().filter(|run| !run.samples.is_empty());
     let Some(first) = active.next() else {
-        return kit::Fragment::empty(sequence)
-            .to_vec()
-            .ok()
-            .map(Bytes::from);
+        return encode(&kit::Fragment::empty(sequence));
     };
     let second = active.next();
     if active.next().is_some() || second.is_some_and(|r| r.track_id == first.track_id) {
@@ -288,11 +346,7 @@ fn write_part(sequence: u32, runs: &[TrackRun<'_>], mode: kit::AudioMode) -> Opt
     } else {
         &tracks[..1]
     };
-    kit::Fragment::new(sequence, tracks, mode)
-        .ok()?
-        .to_vec()
-        .ok()
-        .map(Bytes::from)
+    encode(&kit::Fragment::new(sequence, tracks, mode).ok()?)
 }
 
 fn borrow_run<'a>(
@@ -340,7 +394,30 @@ pub fn rebase_part_for_file(
     audio_rate: Option<u32>,
     origin: &mut Option<FileTimeBase>,
 ) -> Result<Bytes, InvalidFileFragment> {
-    if data.len() > MAX_FILE_FRAGMENT_BYTES {
+    rebase_file(data, data.len(), || data.to_vec(), audio_rate, origin)
+}
+
+/// Rebase a fragment from [`encode_live_part`]. The first chunk must
+/// contain the complete moof and the mdat header. Check these before copying.
+/// Join the live chunks once on the recording worker and patch that same
+/// buffer. Viewer buffers and their original timestamps remain untouched.
+pub fn rebase_live_part_for_file(
+    data: &SegmentData,
+    audio_rate: Option<u32>,
+    origin: &mut Option<FileTimeBase>,
+) -> Result<Bytes, InvalidFileFragment> {
+    let first = data.chunks().first().ok_or(InvalidFileFragment)?;
+    rebase_file(first, data.len(), || data.to_vec(), audio_rate, origin)
+}
+
+fn rebase_file(
+    data: &[u8],
+    len: usize,
+    copy: impl FnOnce() -> Vec<u8>,
+    audio_rate: Option<u32>,
+    origin: &mut Option<FileTimeBase>,
+) -> Result<Bytes, InvalidFileFragment> {
+    if len > MAX_FILE_FRAGMENT_BYTES {
         return Err(InvalidFileFragment);
     }
     fn u32_at(data: &[u8], at: usize) -> Result<u32, InvalidFileFragment> {
@@ -363,8 +440,8 @@ pub fn rebase_part_for_file(
     if kind != b"moof" || moof_end > 1024 * 1024 {
         return Err(InvalidFileFragment);
     }
-    let (end, kind) = box_at(data, moof_end, data.len())?;
-    if kind != b"mdat" || end != data.len() {
+    let (end, kind) = box_at(data, moof_end, len)?;
+    if kind != b"mdat" || end != len {
         return Err(InvalidFileFragment);
     }
     let mut fields = Vec::with_capacity(2);
@@ -457,7 +534,7 @@ pub fn rebase_part_for_file(
             }
         }
     };
-    let mut output = data.to_vec();
+    let mut output = copy();
     for (offset, wide, ticks, rate) in fields {
         let shift =
             u64::try_from(u128::from(base.ticks) * u128::from(rate) / u128::from(base.timescale))
@@ -707,6 +784,77 @@ mod direct_mdat_tests {
         assert_eq!(fits(&frames, false), usize::BITS > 32, "mdat at u32::MAX");
         frames[4095].data = &data[..mib - 8];
         assert!(!fits(&frames, false));
+    }
+
+    #[test]
+    fn mixed_live_parts_retain_the_original_payloads_and_record_identically() {
+        for (count, large, shared) in [
+            (16, false, false),
+            (16, true, true),
+            (22, true, true),
+            (23, true, false),
+            (33, true, false),
+        ] {
+            let make = |i: usize| Sample {
+                duration: if i < 6 { 3000 } else { 1024 },
+                cts: if i == 1 { -3000 } else { 0 },
+                sync: i == 0 || i >= 6,
+                data: Bytes::from(vec![i as u8; if large && i == 0 { 32_000 } else { i * 3 }]),
+            };
+            let video: Vec<_> = (0..6).map(make).collect();
+            let audio: Vec<_> = (6..count).map(make).collect();
+            let vt = u64::from(u32::MAX) + 90_000;
+            let runs = [
+                TrackRun {
+                    track_id: VIDEO_TRACK,
+                    base_time: vt,
+                    samples: &video,
+                },
+                TrackRun {
+                    track_id: AUDIO_TRACK,
+                    base_time: 480_000,
+                    samples: &audio,
+                },
+            ];
+            let expected = before_kit(7, &runs);
+            let pointers: Vec<_> = video
+                .iter()
+                .chain(&audio)
+                .map(|s| s.data.as_ptr())
+                .collect();
+            let live = encode_live_part(7, vt, video, 480_000, audio);
+            assert_eq!(live.chunks().len(), if shared { count + 1 } else { 1 });
+            if shared {
+                assert_eq!(live.chunks()[0].len(), 160 + 16 * count);
+                assert!(
+                    live.chunks()[1..]
+                        .iter()
+                        .map(|bytes| bytes.as_ptr())
+                        .eq(pointers)
+                );
+                assert_eq!(live.chunks().as_ptr(), live.clone().chunks().as_ptr());
+            }
+            assert_eq!(live.len(), expected.len());
+            let mut file_origin = None;
+            let mut live_origin = None;
+            let file =
+                rebase_part_for_file(&expected, Some(48_000), &mut file_origin).expect("file");
+            let recorded =
+                rebase_live_part_for_file(&live, Some(48_000), &mut live_origin).expect("live");
+            assert_eq!(live_origin, file_origin);
+            assert_eq!(file, recorded);
+            assert_eq!(live.to_bytes(), expected, "live timestamps must not change");
+            if shared {
+                let truncated =
+                    SegmentData::from_chunks(live.chunks()[..count].to_vec()).expect("bounded");
+                let mut origin = None;
+                assert_eq!(
+                    rebase_live_part_for_file(&truncated, Some(48_000), &mut origin),
+                    Err(InvalidFileFragment)
+                );
+                assert!(origin.is_none());
+            }
+        }
     }
 
     #[test]

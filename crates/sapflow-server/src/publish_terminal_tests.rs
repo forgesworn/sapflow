@@ -449,7 +449,7 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
     for part in parts {
         expected.extend(
             sapflow_hls::fmp4::rebase_part_for_file(
-                &part.data,
+                &part.data.to_bytes(),
                 tracks.audio().map(|a| a.sample_rate),
                 &mut origin,
             )

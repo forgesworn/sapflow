@@ -9,6 +9,7 @@ ffprobe and Python 3.9+ on Unix. All measurements include recording.
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -111,12 +112,41 @@ def server_sample(pid):
     return time.monotonic(), cpu, int(rss)
 
 
-def trial(server, source, rec, bench, secs):
+def check_served_media(address):
+    """Check one completed segment via separate part and whole-segment GETs."""
+    def get(name):
+        with contextlib.closing(http.client.HTTPConnection(address, timeout=3)) as conn:
+            conn.request("GET", "/live/event-mixed/" + name)
+            response = conn.getresponse()
+            body = response.read(8 * 1024 * 1024 + 1)
+            if response.status != 200 or not body or len(body) > 8 * 1024 * 1024:
+                raise ValueError(f"bad response for {name}")
+            if name.endswith(".mp4") and response.getheader("Content-Length") != str(len(body)):
+                raise ValueError(f"bad media length for {name}")
+            return body
+
+    parts = []
+    for line in get("stream.m3u8").decode().splitlines():
+        if line.startswith("#EXT-X-PART:"):
+            parts.append(line.split('URI="', 1)[1].split('"', 1)[0])
+        elif line.endswith(".mp4") and parts and not line.startswith("#"):
+            segment = get(line)
+            bodies = [get(part) for part in parts]
+            if segment != b"".join(bodies) or max(map(len, bodies)) < 16384:
+                raise ValueError("part and segment bytes differ or fixture is too small")
+            print("HTTP verified", len(parts), "parts,", len(segment), "bytes", flush=True)
+            return segment
+    raise ValueError("no complete segment with parts")
+
+
+def trial(server, source, rec, bench, secs, backend):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SAPFLOW_")}
-    env.update(addresses(), SAPFLOW_OPEN_PUBLISH="1", SAPFLOW_HTTP_IMPL="own",
-               SAPFLOW_HTTP_THREADS="4", SAPFLOW_RECONNECT_GRACE="1",
+    env.update(addresses(), SAPFLOW_OPEN_PUBLISH="1", SAPFLOW_HTTP_IMPL=backend,
+               SAPFLOW_RECONNECT_GRACE="1",
                SAPFLOW_RECORDINGS=str(rec), RUST_LOG="warn")
-    print("server", server.name, "load", os.getloadavg()[0], flush=True)
+    if backend == "own":
+        env["SAPFLOW_HTTP_THREADS"] = "4"
+    print("server", server.name, backend, "load", os.getloadavg()[0], flush=True)
     with process(server, env=env) as service:
         time.sleep(1)
         if service.poll() is not None:
@@ -132,12 +162,18 @@ def trial(server, source, rec, bench, secs):
                 t1, cpu1, rss = server_sample(service.pid)
                 print(f"server incl ramp {(cpu1 - cpu0) * 100 / (t1 - t0):.2f}% CPU, "
                       f"final RSS {rss / 1024:.1f} MiB", flush=True)
+            else:
+                time.sleep(3)
+            segment = check_served_media(env["SAPFLOW_HTTP_ADDR"])
             if publisher.wait(timeout=20):
                 raise RuntimeError("publisher failed")
         time.sleep(2.5)
         if service.poll() is not None:
             raise RuntimeError("server exited early")
     recording, = rec.rglob("*.mp4")
+    # The generated audio starts at zero, so file rebasing leaves tfdt intact.
+    if segment not in recording.read_bytes():
+        raise ValueError("served segment absent from recording")
     return recording
 
 
@@ -145,6 +181,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("servers", nargs="+", type=Path)
     parser.add_argument("--bench", type=Path)
+    parser.add_argument("--http", choices=["own", "hyper"], default="own")
     parser.add_argument("--secs", type=int, choices=range(10, 61), default=30, metavar="10..60")
     parser.add_argument("--rate", choices=[44100, 48000], type=int, default=48000)
     parser.add_argument("--repeat", type=int, choices=range(1, 4), default=1)
@@ -166,7 +203,7 @@ def main():
         print("source", digest(source), "pcm", audio_hash, flush=True)
         first = None
         for index, server in enumerate(order * args.repeat):
-            recording = trial(server, source, source.parent / str(index), bench, args.secs)
+            recording = trial(server, source, source.parent / str(index), bench, args.secs, args.http)
             result = verify(recording, reference, audio_hash)
             fingerprint = digest(recording)
             print("verified", result, fingerprint, flush=True)

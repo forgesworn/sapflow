@@ -59,7 +59,8 @@ fn packets(ing: &FlvIngest, track: u32) -> Vec<(u64, u32, u8)> {
         let crate::PartLookup::Found(part) = m.part(id) else {
             panic!("missing part")
         };
-        let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("actual fragment");
+        let wire = part.data.to_bytes();
+        let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("actual fragment");
         for traf in moof.traf.iter().filter(|t| t.tfhd.track_id == track) {
             let mut at = traf
                 .tfdt
@@ -71,7 +72,7 @@ fn packets(ing: &FlvIngest, track: u32) -> Vec<(u64, u32, u8)> {
                 for entry in &run.entries {
                     offset += entry.size.expect("sample size") as usize;
                     let duration = entry.duration.expect("sample duration");
-                    packets.push((at, duration, part.data[offset - 1]));
+                    packets.push((at, duration, wire[offset - 1]));
                     at += u64::from(duration);
                 }
             }

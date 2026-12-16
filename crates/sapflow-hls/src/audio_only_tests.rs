@@ -32,7 +32,7 @@ fn push(muxer: &mut Muxer, start: i64, count: i64, rate: u32) {
     }
 }
 fn audio_run(part: &Part) -> (u64, Vec<u32>) {
-    let moof = mp4_atom::Moof::decode(&mut Cursor::new(&part.data[..])).expect("MP4 moof");
+    let moof = mp4_atom::Moof::decode(&mut Cursor::new(part.data.to_bytes())).expect("MP4 moof");
     assert_eq!(moof.traf.len(), 1);
     let track = &moof.traf[0];
     assert_eq!(track.tfhd.track_id, AUDIO_TRACK);

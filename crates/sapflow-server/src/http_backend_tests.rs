@@ -307,7 +307,7 @@ async fn both_http_backends_preserve_aac_terminal_and_retained_codec_epoch_bytes
             panic!("EOF must seal the pending AAC part")
         };
         assert!(part.independent);
-        part.data.clone()
+        part.data.to_bytes()
     };
     for request in parked {
         let response = request.response(false);
@@ -343,7 +343,7 @@ async fn both_http_backends_preserve_aac_terminal_and_retained_codec_epoch_bytes
         (
             state.prefix.clone(),
             muxer.init().clone(),
-            (part.id, part.data.clone()),
+            (part.id, part.data.to_bytes()),
             (segment.id, {
                 assert!(
                     segment.data.chunks().len() > 1,
@@ -378,7 +378,11 @@ async fn both_http_backends_preserve_aac_terminal_and_retained_codec_epoch_bytes
             .flat_map(|segment| &segment.parts)
             .find(|part| part.initialization.id == init_id)
             .expect("AAC epoch part");
-        (init_id, muxer.init().clone(), (part.id, part.data.clone()))
+        (
+            init_id,
+            muxer.init().clone(),
+            (part.id, part.data.to_bytes()),
+        )
     };
     backends.full_range(
         &format!(

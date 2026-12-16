@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sapflow_core::recording::{is_recording_name, recording_file, scoped_recording_file};
 use sapflow_core::{RecordingTracks, StreamEvent, StreamPath};
 use sapflow_hls::fmp4::{
-    FileTimeBase, MAX_FILE_FRAGMENT_BYTES, init_segment_for_tracks, rebase_part_for_file,
+    FileTimeBase, MAX_FILE_FRAGMENT_BYTES, init_segment_for_tracks, rebase_live_part_for_file,
 };
 use sapflow_hls::muxer::Part;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -571,9 +571,10 @@ async fn write_part(
     audio_rate: Option<u32>,
     origin: &mut Option<FileTimeBase>,
 ) -> std::io::Result<Duration> {
-    let output = rebase_part_for_file(&retained.part.data, audio_rate, origin).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid recording part")
-    })?;
+    let output =
+        rebase_live_part_for_file(&retained.part.data, audio_rate, origin).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid recording part")
+        })?;
     let part = WritingPart { output, retained };
     file.write_all(&part.output).await?;
     let span = part.retained.part.span;
@@ -1210,7 +1211,7 @@ mod tests {
     }
 
     fn owned_part(part: &Part, epoch: u64) -> (Arc<Part>, Weak<[u8]>) {
-        let payload: Arc<[u8]> = Arc::from(part.data.as_ref());
+        let payload: Arc<[u8]> = Arc::from(part.data.to_bytes().as_ref());
         let owner = Arc::downgrade(&payload);
         (
             Arc::new(Part {
@@ -1222,7 +1223,7 @@ mod tests {
                 duration: part.duration,
                 span: part.span,
                 independent: part.independent,
-                data: bytes::Bytes::from_owner(payload),
+                data: bytes::Bytes::from_owner(payload).into(),
             }),
             owner,
         )
@@ -1238,8 +1239,8 @@ mod tests {
         let mut origin = None;
         for part in parts {
             bytes.extend_from_slice(
-                &rebase_part_for_file(
-                    &part.data,
+                &sapflow_hls::fmp4::rebase_part_for_file(
+                    &part.data.to_bytes(),
                     tracks.audio().map(|audio| audio.sample_rate),
                     &mut origin,
                 )
@@ -1598,7 +1599,8 @@ mod tests {
                         bytes::Bytes::from(vec![0; size + 1])
                     } else {
                         bytes::Bytes::from_static(b"invalid fragment")
-                    },
+                    }
+                    .into(),
                 });
                 recorder.feed(tracks.clone(), vec![bad]);
                 drop(recorder);
@@ -2313,8 +2315,8 @@ mod tests {
             let mut origin = None;
             for part in prefix {
                 expected.extend_from_slice(
-                    &rebase_part_for_file(
-                        &part.data,
+                    &sapflow_hls::fmp4::rebase_part_for_file(
+                        &part.data.to_bytes(),
                         tracks.audio().map(|audio| audio.sample_rate),
                         &mut origin,
                     )
@@ -2370,7 +2372,7 @@ mod tests {
                     duration: first.duration,
                     span: first.span,
                     independent: first.independent,
-                    data: bytes::Bytes::from(vec![0; size + 1]),
+                    data: bytes::Bytes::from(vec![0; size + 1]).into(),
                 });
                 recorder.feed(tracks, vec![oversized.clone()]);
                 assert!(recorder.tx.is_none());
@@ -2450,7 +2452,7 @@ mod tests {
                     duration: part.duration,
                     span: part.span,
                     independent: part.independent,
-                    data: bytes::Bytes::from_static(b"invalid-moof"),
+                    data: bytes::Bytes::from_static(b"invalid-moof").into(),
                 })
             } else {
                 part
@@ -2634,7 +2636,7 @@ mod tests {
                     duration: first.duration,
                     span: first.span,
                     independent: first.independent,
-                    data: bytes::Bytes::from(vec![0; size + 1]),
+                    data: bytes::Bytes::from(vec![0; size + 1]).into(),
                 });
                 if fatal_first {
                     recorder.feed(tracks.clone(), vec![oversized.clone()]);

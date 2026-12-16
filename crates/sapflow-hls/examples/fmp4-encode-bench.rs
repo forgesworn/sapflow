@@ -14,6 +14,9 @@ use std::{error::Error, hint::black_box, time::Instant};
 #[path = "support/fmp4_reference.rs"]
 mod reference;
 
+#[path = "support/live_bench.rs"]
+mod live_bench;
+
 #[derive(Clone, Copy)]
 enum Writer {
     Reference,
@@ -137,13 +140,18 @@ fn measure(writer: Writer, workload: &Workload, iterations: u32, round: u32, pos
 fn main() -> Result<(), Box<dyn Error>> {
     let mut iterations = 2000u32;
     let mut rounds = 6u32;
+    let mut live = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--live" => live = Some(live_bench::Inputs::Fresh),
+            "--live-hot" => live = Some(live_bench::Inputs::Reused),
             "--iterations" => iterations = args.next().ok_or("missing iterations")?.parse()?,
             "--rounds" => rounds = args.next().ok_or("missing rounds")?.parse()?,
             "--help" => {
-                println!("fmp4-encode-bench [--iterations 2000] [--rounds 6]");
+                println!(
+                    "fmp4-encode-bench [--live | --live-hot] [--iterations 2000] [--rounds 6]"
+                );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument: {arg}").into()),
@@ -158,6 +166,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Workload::audio_only("audio-only-small-payload-sizes", 10, 320),
         Workload::audio_only("single-small-audio-payload-size", 1, 32),
     ];
+    if let Some(inputs) = live {
+        live_bench::run(&workloads[..2], iterations, rounds, inputs);
+        return Ok(());
+    }
     // All generated sample allocation and warm-up happen outside timed batches.
     for workload in &workloads {
         let runs = workload.runs();

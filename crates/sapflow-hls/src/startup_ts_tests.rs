@@ -79,13 +79,14 @@ fn video_samples(ts: &TsIngest) -> Vec<Vec<u8>> {
         let crate::PartLookup::Found(part) = muxer.part(id) else {
             continue;
         };
-        let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("actual fragment");
+        let wire = part.data.to_bytes();
+        let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("actual fragment");
         for track in moof.traf.iter().filter(|track| track.tfhd.track_id == 1) {
             for run in &track.trun {
                 let mut offset = run.data_offset.expect("offset") as usize;
                 for entry in &run.entries {
                     let end = offset + entry.size.expect("size") as usize;
-                    output.push(part.data[offset..end].to_vec());
+                    output.push(wire[offset..end].to_vec());
                     offset = end;
                 }
             }
@@ -625,7 +626,8 @@ fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
         let crate::PartLookup::Found(part) = muxer.part(id) else {
             panic!("all generated startup parts retained");
         };
-        let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("actual fragment");
+        let wire = part.data.to_bytes();
+        let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("actual fragment");
         let video = moof
             .traf
             .iter()
@@ -664,7 +666,7 @@ fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
                         "audio must belong to its actual video part, part={id} audio={ticks} video={start}..{end}"
                     );
                 }
-                samples.push((at, part.data[offset..offset + bytes].to_vec()));
+                samples.push((at, wire[offset..offset + bytes].to_vec()));
                 offset += bytes;
                 at += u64::from(entry.duration.expect("actual sample duration"));
             }
@@ -760,7 +762,8 @@ fn v6_audio_timeline(ts: &TsIngest) -> Vec<(u64, Vec<u8>)> {
         let crate::PartLookup::Found(part) = muxer.part(id) else {
             panic!("all generated parts retained");
         };
-        let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("actual fragment");
+        let wire = part.data.to_bytes();
+        let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("actual fragment");
         let video = moof
             .traf
             .iter()
@@ -795,7 +798,7 @@ fn v6_audio_timeline(ts: &TsIngest) -> Vec<(u64, Vec<u8>)> {
                     ticks >= start && ticks < end,
                     "late AAC is in the wrong actual video part: part={id} audio={ticks} video={start}..{end}"
                 );
-                samples.push((at, part.data[offset..offset + bytes].to_vec()));
+                samples.push((at, wire[offset..offset + bytes].to_vec()));
                 offset += bytes;
                 at += u64::from(entry.duration.expect("actual AAC duration"));
             }

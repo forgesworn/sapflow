@@ -155,7 +155,8 @@ struct Output {
 }
 
 /// Bound stack usage independently of the number of parts in a segment.
-const WRITE_SLICES: usize = 8;
+/// Fit one complete live part plus the HTTP header in one offer.
+const WRITE_SLICES: usize = sapflow_hls::fmp4::MAX_LIVE_PART_CHUNKS + 1;
 
 impl Output {
     fn is_empty(&self) -> bool {

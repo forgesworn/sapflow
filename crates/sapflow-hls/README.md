@@ -103,13 +103,18 @@ if let Some(muxer) = ingest.muxer() {
 The sapflow server (`crates/sapflow-server` in the repository) shows the
 whole path from socket to HTTP.
 
-Completed segments share their existing part buffers. `Segment.data` is now
-`muxer::SegmentData`, rather than a joined `Bytes`: use `len()` for the full
-Content-Length and stream `chunks()` in order. Cloning shares immutable chunk
-metadata and copies no media. Empty chunks are permitted. `Part.data` remains
-an independent `Bytes` buffer, so holding one part does not pin the other
-parts of its segment. This is an explicit change to the pre-release Rust API;
-the segment's wire bytes and chunk order remain the same.
+Both `Part.data` and `Segment.data` use `muxer::SegmentData`. Stream
+`data.chunks()` in order, skipping empty buffers, and use `data.len()` for
+Content-Length. A part can span multiple chunks. Existing users of the
+pre-release `Part.data: Bytes` interface can call `data.to_bytes()` for a
+contiguous result or construct a single-buffer body with `bytes.into()`.
+
+Mixed live parts of at least 16 KiB with up to 22 samples share the original
+frame buffers. Keep input allocations compact. Slices can retain their entire
+backing allocation until the last reader releases them. Smaller, single-track
+and longer sample lists use one contiguous buffer. Completed segments share
+the buffers of their parts. Holding one part never pins the whole segment.
+The [local comparison](../../docs/fmp4-kit.md) covers packaging and delivery.
 
 The pre-release `Muxer::push_audio`, `EsIngest::audio` and `FlvIngest::audio`
 entry points now return `Result<(), _>` instead of `()`. Handle and propagate

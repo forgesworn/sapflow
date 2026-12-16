@@ -189,7 +189,7 @@ fn samples(ingest: &TsIngest) -> usize {
             })
             .flat_map(|s| &s.parts)
             .map(|part| {
-                let moof = mp4_atom::Moof::decode(&mut std::io::Cursor::new(&part.data[..]))
+                let moof = mp4_atom::Moof::decode(&mut std::io::Cursor::new(part.data.to_bytes()))
                     .expect("actual MP4 moof");
                 moof.traf
                     .iter()

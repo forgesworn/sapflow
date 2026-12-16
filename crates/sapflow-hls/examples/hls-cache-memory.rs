@@ -126,7 +126,7 @@ fn build(config: &Config) -> Vec<CachedStream> {
                                 duration: Duration::from_millis(200),
                                 span: Duration::from_millis(200),
                                 independent: part == 0,
-                                data: Bytes::from(data),
+                                data: Bytes::from(data).into(),
                             });
                             part_index.push(part.clone());
                             part
@@ -135,7 +135,7 @@ fn build(config: &Config) -> Vec<CachedStream> {
                     let body = match config.variant {
                         Variant::Shared => Backing::Shared(
                             SegmentData::from_chunks(
-                                parts.iter().map(|p| p.data.clone()).collect(),
+                                parts.iter().map(|p| p.data.to_bytes()).collect(),
                             )
                             .expect("checked finite model"),
                         ),
@@ -143,7 +143,7 @@ fn build(config: &Config) -> Vec<CachedStream> {
                             let mut joined =
                                 BytesMut::with_capacity(config.parts * config.part_bytes);
                             for part in &parts {
-                                joined.extend_from_slice(&part.data);
+                                joined.extend_from_slice(&part.data.chunks()[0]);
                             }
                             Backing::Joined(joined.freeze())
                         }
@@ -171,11 +171,14 @@ fn verify(cache: &[CachedStream], config: &Config) -> (usize, u64) {
                     &stream.part_index[segment_id * config.parts + part_id]
                 ));
                 if let Backing::Shared(data) = &segment.body {
-                    assert_eq!(data.chunks()[part_id].as_ptr(), part.data.as_ptr());
+                    assert_eq!(
+                        data.chunks()[part_id].as_ptr(),
+                        part.data.chunks()[0].as_ptr()
+                    );
                     assert_eq!(data.len(), config.parts * config.part_bytes);
                 }
                 let seed = part_seed(stream_id, segment_id, part_id);
-                for (index, word) in part.data.chunks(8).enumerate() {
+                for (index, word) in part.data.chunks()[0].chunks(8).enumerate() {
                     // Counter-derived expectation is independent of the fill
                     // loop's evolving PRNG state; no payload-sized scratch.
                     let counter = WORD_STEP.wrapping_mul(index as u64 + 1);

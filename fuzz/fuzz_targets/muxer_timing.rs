@@ -164,6 +164,37 @@ fn native_recording(data: &[u8]) {
                     base_time: integer(1),
                     samples: &samples,
                 }];
+                // Exercise both sides of the live chunk limit and compare the
+                // exact mixed wire bytes and recording clocks with the flat path.
+                let pictures = [fmp4::Sample {
+                    duration: 3000,
+                    cts: integer(9) as i32,
+                    sync: true,
+                    data: Bytes::from_static(&[0x41; 16 * 1024]),
+                }];
+                let audio = vec![samples[0].clone(); 1 + integer(17) as usize % 24];
+                let mixed = [
+                    fmp4::TrackRun {
+                        track_id: fmp4::VIDEO_TRACK,
+                        base_time: integer(25),
+                        samples: &pictures,
+                    },
+                    fmp4::TrackRun {
+                        samples: &audio,
+                        ..runs[0]
+                    },
+                ];
+                let contiguous = fmp4::encode_part(1, &mixed);
+                let live =
+                    fmp4::encode_live_part(1, integer(25), pictures.into(), integer(1), audio);
+                assert_eq!(live.to_bytes(), contiguous);
+                let mut clock = None;
+                let mut flat_clock = None;
+                assert_eq!(
+                    fmp4::rebase_live_part_for_file(&live, Some(48000), &mut clock),
+                    fmp4::rebase_part_for_file(&contiguous, Some(48000), &mut flat_clock),
+                );
+                assert_eq!(clock, flat_clock);
                 let legacy = fmp4::encode_part(1, &runs);
                 let native = fmp4::encode_native_recording_part(1, &runs);
                 assert!(!legacy.is_empty() && !native.is_empty());

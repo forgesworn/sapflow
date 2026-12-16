@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 
 use crate::codec::{AacConfig, H264Config};
-use crate::fmp4::{self, AUDIO_TRACK, Sample, TrackRun, VIDEO_TIMESCALE, VIDEO_TRACK};
+use crate::fmp4::{self, Sample, VIDEO_TIMESCALE};
 use crate::time::{duration_to_ticks, ticks_to_duration};
 use crate::{PartTiming, TargetDuration, TrackSet};
 
@@ -118,45 +118,78 @@ pub struct Part {
     /// Whether the part can be decoded independently (`INDEPENDENT=YES`): a
     /// video keyframe or complete audio-only AAC frames.
     pub independent: bool,
-    /// The part's `moof` + `mdat` fragment.
-    pub data: Bytes,
+    /// The complete `moof` + `mdat` fragment in wire order.
+    pub data: SegmentData,
 }
 
-/// Immutable segment bytes in fragment order, sharing each part's allocation.
-/// Cloning this value shares the chunk-handle array and copies no payloads.
-/// Consumers stream the chunks in order, using [`Self::len`] for the full body.
+/// Immutable bytes of a part or segment. Clones share all media allocations.
+/// Stream [`Self::chunks`] in order, using [`Self::len`] for Content-Length.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentData {
-    chunks: Arc<[Bytes]>,
-    len: usize,
+pub struct SegmentData(Backing);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Backing {
+    Single(Bytes),
+    Shared { chunks: Arc<[Bytes]>, len: usize },
+}
+
+impl From<Bytes> for SegmentData {
+    fn from(bytes: Bytes) -> Self {
+        Self(Backing::Single(bytes))
+    }
 }
 
 impl SegmentData {
     /// Retains existing chunks, including empty chunks, in order. Returns
     /// `None` if their combined byte length cannot be represented by `usize`.
-    /// Only chunk metadata is moved; no encoded payload is copied or joined.
-    pub fn from_chunks(chunks: Vec<Bytes>) -> Option<Self> {
+    pub fn from_chunks(mut chunks: Vec<Bytes>) -> Option<Self> {
+        if chunks.len() == 1 {
+            return chunks.pop().map(Self::from);
+        }
         let len = checked_segment_len(chunks.iter().map(Bytes::len))?;
-        Some(Self {
+        Some(Self(Backing::Shared {
             chunks: chunks.into(),
             len,
-        })
+        }))
     }
 
     /// Total encoded bytes across every chunk, suitable for Content-Length.
     pub fn len(&self) -> usize {
-        self.len
+        match &self.0 {
+            Backing::Single(bytes) => bytes.len(),
+            Backing::Shared { len, .. } => *len,
+        }
     }
 
     /// Whether the complete body has no encoded bytes.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
-    /// Immutable fragment handles in wire order. Empty chunks are permitted;
-    /// streaming consumers must skip them without emitting extra body bytes.
+    /// Immutable buffers in wire order. A part may span several chunks.
+    /// Streaming consumers must skip empty chunks.
     pub fn chunks(&self) -> &[Bytes] {
-        &self.chunks
+        match &self.0 {
+            Backing::Single(bytes) => std::slice::from_ref(bytes),
+            Backing::Shared { chunks, .. } => chunks,
+        }
+    }
+
+    /// Copy the complete body once into a writable buffer.
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.len());
+        for chunk in self.chunks() {
+            output.extend_from_slice(chunk);
+        }
+        output
+    }
+
+    /// Get contiguous bytes, joining a multi-buffer body on demand.
+    pub fn to_bytes(&self) -> Bytes {
+        match &self.0 {
+            Backing::Single(bytes) => bytes.clone(),
+            Backing::Shared { .. } => self.to_vec().into(),
+        }
     }
 }
 
@@ -1408,20 +1441,12 @@ impl Muxer {
             .unwrap_or(part.audio.len());
         let later_audio = part.audio.split_off(split);
         let later_times = part.audio_times.split_off(split);
-        let data = fmp4::encode_part(
+        let data = fmp4::encode_live_part(
             (part.id + 1) as u32,
-            &[
-                TrackRun {
-                    track_id: VIDEO_TRACK,
-                    base_time: part.video_base,
-                    samples: &part.video,
-                },
-                TrackRun {
-                    track_id: AUDIO_TRACK,
-                    base_time: part.audio_times.first().map_or(0, |t| t.1),
-                    samples: &part.audio,
-                },
-            ],
+            part.video_base,
+            part.video,
+            part.audio_times.first().map_or(0, |t| t.1),
+            part.audio,
         );
         let finished = Arc::new(Part {
             initialization: self.init.clone(),
@@ -1454,8 +1479,13 @@ impl Muxer {
             return Ok(());
         };
         let duration = ticks_to_duration(end_dts - open.start_dts, VIDEO_TIMESCALE);
-        let data = SegmentData::from_chunks(open.parts.iter().map(|p| p.data.clone()).collect())
-            .ok_or(MuxError::SegmentTooLarge)?;
+        let data = SegmentData::from_chunks(
+            open.parts
+                .iter()
+                .flat_map(|p| p.data.chunks().iter().cloned())
+                .collect(),
+        )
+        .ok_or(MuxError::SegmentTooLarge)?;
         let seg = Arc::new(Segment {
             initialization: open.initialization,
             id: open.id,
@@ -1716,6 +1746,7 @@ impl Muxer {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::fmp4::{AUDIO_TRACK, VIDEO_TRACK};
 
     #[test]
     fn checked_aac_accounting_overflow_refuses_without_retaining_input() {
@@ -2137,7 +2168,7 @@ pub(crate) mod tests {
     /// Decode time and summed sample durations of one track in a part.
     fn track_run(part: &Part, track: u32) -> Option<(u64, u64, Vec<u64>)> {
         use mp4_atom::Decode;
-        let mut cur = std::io::Cursor::new(&part.data[..]);
+        let mut cur = std::io::Cursor::new(part.data.to_bytes());
         let moof = mp4_atom::Moof::decode(&mut cur).expect("moof");
         let traf = moof.traf.iter().find(|t| t.tfhd.track_id == track)?;
         let base = traf.tfdt.as_ref().expect("tfdt").base_media_decode_time;
@@ -2554,6 +2585,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mixed_segments_retain_the_part_headers_and_samples_in_wire_order() {
+        let mut muxer = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
+        let mut next_audio = 0;
+        for i in 0..61 {
+            let dts = i * 3000;
+            while next_audio <= dts {
+                muxer
+                    .push_audio(next_audio, Bytes::from(vec![0x5a; 320]))
+                    .expect("AAC");
+                next_audio += 1920;
+            }
+            muxer
+                .push_video(
+                    dts,
+                    dts,
+                    i % 30 == 0,
+                    Bytes::from(vec![i as u8; 8500]),
+                    SystemTime::UNIX_EPOCH,
+                )
+                .expect("video");
+        }
+        let segment = muxer.segment(LEADING_GAPS).expect("closed mixed segment");
+        assert!(segment.parts.iter().any(|p| p.data.chunks().len() > 1));
+        let mut chunks = segment.data.chunks().iter();
+        for part in &segment.parts {
+            for chunk in part.data.chunks() {
+                let actual = chunks.next().expect("segment chunk");
+                assert_eq!(actual.as_ptr(), chunk.as_ptr());
+                assert_eq!(actual, chunk);
+            }
+        }
+        assert!(chunks.next().is_none());
+        assert_eq!(
+            segment.data.len(),
+            segment.parts.iter().map(|p| p.data.len()).sum::<usize>()
+        );
+    }
+
+    #[test]
     fn segment_rotation_shares_original_part_backings_and_indexes() {
         let mut m = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
         feed(&mut m, 0..49, 30);
@@ -2562,21 +2632,24 @@ pub(crate) mod tests {
             !before.is_empty(),
             "second segment has published open parts"
         );
-        let pointers: Vec<_> = before.iter().map(|part| part.data.as_ptr()).collect();
+        let pointers: Vec<_> = before
+            .iter()
+            .map(|part| part.data.chunks()[0].as_ptr())
+            .collect();
         feed(&mut m, 49..61, 30);
         let segment = m.segment(LEADING_GAPS + 1).expect("second segment");
         assert_eq!(segment.data.chunks().len(), segment.parts.len());
         for (index, part) in segment.parts.iter().enumerate() {
             let chunk = &segment.data.chunks()[index];
-            assert_eq!(chunk.as_ptr(), part.data.as_ptr());
-            assert_eq!(chunk, &part.data);
+            assert_eq!(chunk.as_ptr(), part.data.chunks()[0].as_ptr());
+            assert_eq!(chunk, &part.data.chunks()[0]);
             let PartLookup::Found(indexed) = m.part(part.id) else {
                 panic!("the same part remains in the lookup index");
             };
             assert!(Arc::ptr_eq(part, &indexed));
             if let Some(old) = before.get(index) {
                 assert!(Arc::ptr_eq(part, old), "published Part Arc is unchanged");
-                assert_eq!(part.data.as_ptr(), pointers[index]);
+                assert_eq!(part.data.chunks()[0].as_ptr(), pointers[index]);
             }
         }
         assert_eq!(
@@ -2597,7 +2670,7 @@ pub(crate) mod tests {
         let body = segment.data.clone();
         let held_part = segment.parts[0].clone();
         let part_id = held_part.id;
-        let original_pointer = held_part.data.as_ptr();
+        let original_pointer = held_part.data.chunks()[0].as_ptr();
         let weak_part = Arc::downgrade(&held_part);
         let expected: Vec<_> = body
             .chunks()
@@ -2615,7 +2688,7 @@ pub(crate) mod tests {
         assert!(matches!(m.part(part_id), PartLookup::Missing));
         assert!(m.initialization(0).is_none());
         assert_eq!(held_part.initialization.id, 0);
-        assert_eq!(held_part.data.as_ptr(), original_pointer);
+        assert_eq!(held_part.data.chunks()[0].as_ptr(), original_pointer);
         assert_eq!(body.chunks()[0].as_ptr(), original_pointer);
         assert!(weak_part.upgrade().is_some());
         drop(held_part);
@@ -2706,7 +2779,7 @@ pub(crate) mod tests {
         feed(&mut m, 0..31, 30);
         let seg = m.segment(LEADING_GAPS).expect("segment");
         use mp4_atom::Decode;
-        let mut cur = std::io::Cursor::new(&seg.parts[0].data[..]);
+        let mut cur = std::io::Cursor::new(seg.parts[0].data.to_bytes());
         let moof = mp4_atom::Moof::decode(&mut cur).expect("moof");
         let v = moof.traf[0].tfdt.as_ref().map(|t| t.base_media_decode_time);
         assert_eq!(v, Some(0));

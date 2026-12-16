@@ -576,7 +576,7 @@ pub(crate) mod epoch_tests {
                         .await
                         .expect("valid epoch regression fixture")
                         .to_bytes(),
-                    part.data
+                    part.data.to_bytes()
                 );
             }
         }
