@@ -552,3 +552,160 @@ six ignored. The FLV, muxer timing and TS debug fuzz runners replayed their
 fixed seeds and regressions. The release server passed `scripts/smoke.sh`
 with four own HTTP threads, including RTMP, SRT, encryption, recording,
 reconnect and shutdown.
+
+## Recycling mixed live buffers
+
+Sapflow owns the incoming bytes and the playlist window. The standalone
+fmp4-kit at `5e9a895` and its vendored source are unchanged. This work adds
+no dependency, platform-specific code or unsafe Rust.
+
+The muxer drains only the samples that belong to the closing part, retaining
+the vectors and any later AAC samples. It releases oversized vector storage
+once the outstanding samples fit into 64 slots. Segment closure reserves
+the chunk list in one pass over the parts. Borrowed AAC goes through one
+admission check before allocation. A complete single AVC slice with a
+four-byte length already has the required form. Other access units still
+use the converter, including parameter sets, delimiters and multiple NALs.
+
+The mixed path packs borrowed packets up to 16 KiB into 64 KiB buffers.
+Each packet is frozen before publication. Eviction releases the playlist's
+part references and examines up to 128 chunks. An outstanding segment or
+segment body skips reclamation. An outstanding part or byte slice prevents
+reuse of the corresponding allocation. The pool accepts only uniquely
+owned buffers that rewind to exactly 64 KiB without growth. A stream
+can keep six spares (384 KiB) and one active buffer. Reader-held storage
+and unused space in live buffers are additional. Retaining one small
+sample can pin neighbouring packets. Ending a run clears the pool.
+
+### FLV ingest through playlist eviction
+
+On 16 December 2026 the M4 Max ran arm64 macOS 27.2 and Rust 1.94.1.
+Compare `f889ebf` with `cc17c91` using the same
+`crates/sapflow-hls/examples/mixed-ingest-bench.rs` in both builds.
+
+```sh
+cargo build --release --locked -p sapflow-hls --example mixed-ingest-bench
+for profile in variable fixed; do
+  target/release/examples/mixed-ingest-bench "$profile" 3600
+  /usr/bin/time -l target/release/examples/mixed-ingest-bench "$profile" 3600 --cuts
+done
+```
+
+The harness supplies synthetic FLV tags at 30 fps, one keyframe per second,
+and 48 kHz AAC with 1,024 samples per packet. Variable sizes span roughly
+3 to 15 kB for ordinary pictures, 48 to 95 kB for keyframes and 200 to
+439 bytes for AAC. Fixed sizes are 9,000, 48,000 and 320 bytes. After
+28 simulated seconds of warm-up each timed invocation advances a further
+hour without pacing, closing 18,000 parts. Input preparation, verification
+and the final destruction of the 24-segment window are outside the timer.
+The timer includes ingest, sample allocation, sealing, assembly and expiry.
+Both builds must agree on the part count, final window length and SHA-256
+over part IDs and bytes. Each segment must also match its constituent parts.
+
+Use 24 adjacent pairs per profile, alternating the first executable.
+The numbers below are the medians of the per-invocation elapsed times
+divided by the part count. The previous and new builds agreed on every
+output check. The final variable and fixed windows contained 8,387,955
+and 7,827,600 bytes respectively.
+
+| Input sizes | Previous ns/part | New ns/part | Time saved | New faster |
+| --- | ---: | ---: | ---: | ---: |
+| Variable | 2,927.53 | 1,993.33 | 31.9% | 24/24 |
+| Fixed | 2,583.03 | 1,904.36 | 26.3% | 24/24 |
+
+Variable invocation means ranged from 2,830 to 3,763 ns before and 1,962
+to 2,112 ns after. The fixed ranges were 2,548 to 2,694 ns and 1,890 to
+2,040 ns. In an earlier ten-pair experiment, adding the spare pool to
+shared buffers saved about 2% on its own. Most of the gain came from
+avoiding small allocations in the first place.
+
+Measure `--cuts` separately for 12 alternating pairs per profile.
+This times the video call on each keyframe, including the segment cut
+and eviction. Each percentile is the median of 12 run percentiles over
+3,600 calls each. RSS is the median peak of the entire benchmark process
+including synthetic inputs and verification.
+
+| Profile and build | p50 µs | p95 µs | p99 µs | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Variable previous | 3.833 | 4.291 | 4.709 | 14.48 |
+| Variable new | 2.292 | 2.667 | 2.834 | 13.27 |
+| Fixed previous | 3.292 | 3.791 | 4.125 | 13.58 |
+| Fixed new | 1.959 | 2.083 | 2.459 | 12.92 |
+
+The earlier [writer-only method](#paired-comparison-on-the-m4-max) gave
+317.78 to 309.08 ns for fresh buffers and 150.76 to 145.27 ns for reused
+ones, including release. The new writer won 16 and 19 of 24 pairs
+respectively. Fresh invocation means varied from 273 to 910 ns before and
+262 to 720 ns after. Those small differences do not establish a material
+change in the standalone writer. This optimisation targets Sapflow's
+allocation and playlist lifecycle.
+
+SHA-256 of the previous and new ingest benchmark executables follows.
+
+```text
+8bb2ee0deac77bf5dfdedd4a77debad6b3b48ccc3617d80f67feaa7cdabd766d
+eceb8d63088188bd00f39276174ccac61d884fb31106f904e58aadb34c1fb6ca
+```
+
+### Mixed recording and 64-viewer delivery across eviction
+
+Build the servers and viewer separately as above. Use FFmpeg 8.1.2 and
+`scripts/check-mixed-rtmp.py` with the 44.1 kHz Hyper command above.
+For each candidate, compare against the server at `f889ebf`.
+
+```sh
+python3 -Bu scripts/check-mixed-rtmp.py "$PREVIOUS" target/release/sapflow --bench target/release/sapflow-bench --secs 30
+python3 -Bu scripts/check-mixed-rtmp.py target/release/sapflow "$PREVIOUS" --bench target/release/sapflow-bench --secs 30
+```
+
+The paired trials used Sapflow's own HTTP backend with four threads.
+Each ran 64 simulated viewers for 30 measured seconds and recorded the same
+40-second 720p30, 48 kHz stream across the default 24-segment window.
+Each command runs four trials in ABBA order. The table gives medians of
+four trials per build in each comparison, with server CPU as a percentage
+of one core. Part spread measures the time between the first and last
+viewer receiving a part.
+
+| Comparison | Build | Part spread p95 ms | Segment p99 ms | CPU % | Final RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | Previous | 4.45 | 2.85 | 3.07 | 17.0 |
+| First | Recycling | 4.70 | 3.25 | 3.78 | 17.0 |
+| Second | Previous | 4.70 | 3.20 | 3.64 | 16.9 |
+| Second | Recycling and batching | 4.60 | 2.95 | 3.50 | 17.0 |
+
+Recycling alone used more server CPU and showed higher p99 segment time
+in both orders. The previous HTTP batch held 24 buffers, enough for the
+header and one part. `0097943` offers up to 116 buffers, enough for
+the HTTP header and five full parts. This uses 1,856 bytes of stack for
+the slice array on arm64. A short write, a blocked socket or a longer
+segment still resumes at the exact byte offset.
+
+The combined build improved the trial medians slightly against its own
+control, though the ranges overlap. Segment p99 ranged from 2.9 to 3.5 ms
+before and 2.4 to 3.8 ms after. The two comparisons ran at different times
+under changing load. None of these measurements establish a reduction in
+glass-to-glass latency.
+
+All 184,320 measured requests in the final comparison succeeded, as did
+the 184,320 in the first. Every trial reached all 64 viewers on 150 parts.
+Five served parts matched the 343,557-byte segment and its recording.
+All 16 files matched byte for byte, with all 1,876 AAC packets and 1,200
+video frames in order, continuous track timestamps and identical decoded
+audio to the source. The separate 44.1 kHz Hyper check passed with
+174 AAC packets, 120 video frames and a 354,674-byte segment.
+
+SHA-256 values identify the previous server, recycling alone, the final
+server and the 48 kHz recordings, in that order.
+
+```text
+d0b702eaa84d64541253a723c10dbe3fc2409b4dee76fe73f03e95ebadc8f742
+a860a4ab4640eaf4df4e8c2d489f86dc9ca2683c88933ef46a3ecb5957d1d6d6
+f002291354e7e411884609287c8111c422f98b451a97cff7b5fb09fb20ac7efb
+ce5fb3e5c8def255ceb68aca07460b8fe2ab01fd81ebd44df00462d47dccbd37
+```
+
+The final revision passed formatting, all-target Clippy and 930 workspace
+tests with six ignored. The FLV, muxer timing and TS fuzz runners replayed
+the fixed seeds and regressions. The release smoke test passed with four
+own HTTP threads, including RTMP, SRT, recording, reconnect and shutdown.
+Performance figures apply to this M4 Max under local load.
