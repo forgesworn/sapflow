@@ -104,9 +104,7 @@ impl Source {
     fn finish(&mut self, now: SystemTime) -> Result<Update, IngestError> {
         match self {
             Self::Ts(ts) => ts.finish(now),
-            Self::Flv(flv) => Ok(flv
-                .muxer_mut()
-                .map_or_else(Update::default, |m| m.interrupt(now))),
+            Self::Flv(flv) => Ok(flv.finish(now)),
         }
     }
 }

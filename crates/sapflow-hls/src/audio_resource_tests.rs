@@ -331,3 +331,19 @@ fn elementary_audio_timestamp_subtraction_returns_error_on_overflow() {
     );
     assert!(ingest.muxer().expect("muxer").pending_audio.is_none());
 }
+
+#[test]
+fn terminal_rtmp_picture_must_fit_with_the_reserved_audio() {
+    let mut muxer = Muxer::new(MuxerConfig::default(), tests::video(), Some(tests::aac()));
+    tests::feed(&mut muxer, 0..32, 30);
+    muxer
+        .push_audio(94_080, Bytes::from_static(b"aac"))
+        .expect("pending AAC");
+    let seg = muxer.next_segment.as_mut().expect("open segment");
+    seg.bytes = MAX_SEGMENT_BYTES - seg.audio_bytes - 3;
+    let update = muxer.finish_mixed_rtmp(NOW);
+    assert!(update.media_loss && update.segment);
+    assert!(muxer.pending_audio.is_none() && muxer.pending_video.is_none());
+    assert_eq!(muxer.rebase_to, Some(93_000));
+    assert_eq!(muxer.finish_mixed_rtmp(NOW), Update::default());
+}

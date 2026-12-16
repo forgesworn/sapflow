@@ -32,8 +32,8 @@ use crate::{PartTiming, TargetDuration, TrackSet};
 
 /// fMP4 decode times must not be negative. gohlslib shifts everything by
 /// 10 s (`fmp4StartDTS`) because its timeline can start before the first
-/// keyframe; ours starts at the first keyframe's DTS and drops anything
-/// earlier, so no shift is needed and recordings start at zero.
+/// keyframe. Ours starts at zero with the first keyframe or its immediately
+/// preceding RTMP AAC packet.
 const START_OFFSET: Duration = Duration::ZERO;
 
 /// iOS needs the playlist to open with this many gap segments.
@@ -389,7 +389,7 @@ pub struct Muxer {
     offset: i64,
     /// After a break: the output time the next keyframe is moved to.
     rebase_to: Option<i64>,
-    /// After a break: audio before this output time is dropped.
+    /// After a break: first admissible output time in audio samples.
     audio_floor: i64,
     /// The next segment to open follows a break.
     discontinuity_next: bool,
@@ -667,10 +667,8 @@ impl Muxer {
         (bytes, frames, span)
     }
 
-    /// TS startup has a real pending IDR and immutable A/V configuration,
-    /// but must stage its first AAC batch before replay can close parts.
-    /// This opens metadata only: the second video AU still supplies duration,
-    /// and normal callers continue to open the run in push_video as before.
+    /// An accepted IDR can be followed by several AAC packets before the
+    /// next video AU supplies its duration. Open metadata only for staging.
     pub(crate) fn prepare_startup_audio(&mut self, now: SystemTime) {
         if self.video.is_some()
             && self.audio.is_some()
@@ -678,6 +676,23 @@ impl Muxer {
         {
             self.open_video_part(dts, now);
         }
+    }
+
+    /// Only the first run can start before the first keyframe. The open
+    /// part and segment already start at zero. Shift the pending IDR and
+    /// subsequent input together so the source A/V offset is preserved.
+    pub(crate) fn prepend_rtmp_audio(&mut self, gap: i64, data: Bytes) -> Result<(), MuxError> {
+        if self.next_part_id == 0
+            && self.offset == 0
+            && self.part.is_some()
+            && self.pending_video.as_ref().is_some_and(|v| v.dts == 0)
+            && self.pending_audio.is_none()
+        {
+            self.push_audio(0, data)?;
+            self.offset = gap;
+            self.pending_video.as_mut().expect("initial IDR").dts = gap;
+        }
+        Ok(())
     }
 
     /// Read-only projection before any video state mutation. Existing real
@@ -884,6 +899,16 @@ impl Muxer {
     /// Audio-only seals every accepted complete AAC frame, whose duration is
     /// known, then rebases the next run after a discontinuity.
     pub fn interrupt(&mut self, now: SystemTime) -> Update {
+        self.end_run(now, false)
+    }
+
+    /// An RTMP tag contains a complete access unit. The FLV adapter checks
+    /// the raw AAC configuration before opting into this end policy.
+    pub(crate) fn finish_mixed_rtmp(&mut self, now: SystemTime) -> Update {
+        self.end_run(now, true)
+    }
+
+    fn end_run(&mut self, now: SystemTime, mixed_lc: bool) -> Update {
         if self.video.is_none() {
             self.audio_run = None;
             let Some(end) = self.audio_end.take() else {
@@ -901,6 +926,7 @@ impl Muxer {
                 ..Update::default()
             };
         }
+        let audio = self.pending_audio.take();
         let Some(cur) = self.pending_video.take() else {
             return Update::default();
         };
@@ -910,17 +936,93 @@ impl Muxer {
             self.part = None;
             return Update::default();
         }
-        let (closed, media_loss) = match self.close_run(cur.dts, now) {
-            Ok(closed) => (closed, false),
+        let mut end = cur.dts;
+        let mut refused = false;
+        if mixed_lc
+            && let Some(audio) = audio
+            && let Some(rate) = self.audio.map(|a| a.sample_rate)
+        {
+            match self.seal_mixed_tail(cur, audio, rate) {
+                Ok(at) => end = at,
+                Err(_) => refused = true,
+            }
+        }
+        let (closed, media_loss) = match self.close_run(end, now) {
+            Ok(closed) => (closed, refused),
             Err(_) => (false, true),
         };
-        self.rebase_to = Some(cur.dts);
+        self.rebase_to = Some(end);
         Update {
             part: closed,
             segment: closed,
             media_loss,
             ..Update::default()
         }
+    }
+
+    /// Hold the last unreordered picture only to a nearby AAC endpoint.
+    /// Limit the hold to three AAC frames or 100 ms, whichever is shorter.
+    /// A stale clock, video-only tail or late outlier cannot stretch the run.
+    fn seal_mixed_tail(
+        &mut self,
+        video: Pending,
+        audio: Pending,
+        rate: u32,
+    ) -> Result<i64, MuxError> {
+        let (Some(part), Some(seg), Some(target), Some(timing)) =
+            (&self.part, &self.next_segment, self.target, self.timing)
+        else {
+            return Ok(video.dts);
+        };
+        if audio.data.is_empty() || audio.dts < self.audio_floor || rate == 0 {
+            return Ok(video.dts);
+        }
+        let ticks = i128::from(VIDEO_TIMESCALE);
+        let hz = i128::from(rate);
+        let start = i128::from(audio.dts) * ticks / hz;
+        // Round up once, so the resumed audio clock cannot overlap this frame.
+        let end = ((i128::from(audio.dts) + i128::from(AAC_FRAME)) * ticks + hz - 1) / hz;
+        let hold = end - i128::from(video.dts);
+        if hold <= 0 {
+            // Audio stopped first. A complete packet still in the final open
+            // part needs no extension of the video timeline.
+            if start >= i128::from(part.start_dts) && !part.video.is_empty() {
+                self.stage_audio(audio, AAC_FRAME as u32, rate);
+            }
+            return Ok(video.dts);
+        }
+        if video.cts != 0
+            || hold > 9_000
+            || hold * hz > 3 * i128::from(AAC_FRAME) * ticks + hz
+            || start >= i128::from(part.start_dts) + i128::from(timing.target)
+            || end > i128::from(seg.start_dts) + i128::from(target.limit_ticks())
+        {
+            return Ok(video.dts);
+        }
+        // Pending AAC already has reserved credit. The held picture has
+        // not yet been charged against the open segment.
+        if seg
+            .bytes
+            .checked_add(seg.audio_bytes)
+            .and_then(|n| n.checked_add(audio.data.len()))
+            .and_then(|n| n.checked_add(video.data.len()))
+            .is_none_or(|n| n > MAX_SEGMENT_BYTES)
+        {
+            return Err(MuxError::SegmentTooLarge);
+        }
+        let end = i64::try_from(end).map_err(|_| MuxError::Timestamp)?;
+        self.stage_audio(audio, AAC_FRAME as u32, rate);
+        self.place_video(
+            Frame {
+                dts: video.dts,
+                next_dts: end,
+                cts: video.cts,
+                sync: video.sync,
+                data: video.data,
+            },
+            true,
+        );
+        Ok(end)
     }
 
     /// Closes the open part and segment at `end`, drops the held frame,
@@ -955,7 +1057,11 @@ impl Muxer {
     /// Moves output time so that input now at output `from` lands at `to`.
     fn rebase(&mut self, from: i64, to: i64) {
         self.offset += to - from;
-        self.audio_floor = to;
+        // Compare like clocks. Converting the first resumed sample back to
+        // 90 kHz can round below `to`, especially at 44.1 kHz.
+        self.audio_floor = self.audio.map_or(0, |a| {
+            to.saturating_mul(i64::from(a.sample_rate)) / i64::from(VIDEO_TIMESCALE)
+        });
         // Its timestamp was taken with the old offset.
         self.pending_audio = None;
     }
@@ -1184,12 +1290,10 @@ impl Muxer {
         if audio.sample_rate == 0 {
             return Err(MuxError::InvalidAudio);
         }
-        let staged = self.pending_audio.as_ref().filter(|pending| {
-            self.part.is_some()
-                && i128::from(pending.dts) * i128::from(VIDEO_TIMESCALE)
-                    / i128::from(audio.sample_rate)
-                    >= i128::from(self.audio_floor)
-        });
+        let staged = self
+            .pending_audio
+            .as_ref()
+            .filter(|pending| self.part.is_some() && pending.dts >= self.audio_floor);
         let samples = self
             .part
             .as_ref()
@@ -1258,16 +1362,20 @@ impl Muxer {
         }
         let duration = duration as u32;
         self.pending_audio = Some(next);
+        self.stage_audio(cur, duration, rate);
+        Ok(())
+    }
 
+    fn stage_audio(&mut self, cur: Pending, duration: u32, rate: u32) {
         // Audio waits for video to open the first part.
         let Some(part) = self.part.as_mut() else {
-            return Ok(());
+            return;
         };
         let at =
             i64::try_from(i128::from(cur.dts) * i128::from(VIDEO_TIMESCALE) / i128::from(rate))
                 .expect("nonnegative AAC input converted within the 90 kHz input range");
-        if at < self.audio_floor {
-            return Ok(());
+        if cur.dts < self.audio_floor {
+            return;
         }
         let segment = self
             .next_segment
@@ -1284,7 +1392,6 @@ impl Muxer {
             sync: true,
             data: cur.data,
         });
-        Ok(())
     }
 
     /// Closes the open part at `end_dts` and opens the next at `next_start`

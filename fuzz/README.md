@@ -171,6 +171,12 @@ the large payload/reservation thresholds and malformed-header accounting;
 the small seeds and this finite run do not establish a process-RSS bound,
 sustained performance, CI or native-device acceptance.
 
+The FLV target finishes each accepted tag sequence. The 2,096-byte
+`flv_ingest/mixed-rtmp-boundaries` seed uses the muxer test parameter sets,
+an FFmpeg-style AAC-LC configuration and synthetic packet markers for 60
+pictures and 95 AAC units. Its first picture starts 21 ms after the first
+audio packet. It contains no captured media.
+
 Historical FLV and video-timing regression formats remain unchanged. The `TRKS`
 prefix selects four FLV record kinds: video, audio, legacy audio hint and a
 nonempty explicit track set. The `AAC1` timing prefix selects 48 kHz mono or

@@ -136,9 +136,9 @@ stopped. How sapflow keeps the rule (`sapflow_hls::TargetDuration`,
   break too. The stream, with its playlist, chunk names and recording, is
   held for `SAPFLOW_RECONNECT_GRACE` (default 90 s, v4v's own window). A
   publisher on the same path within it, over either protocol, takes the
-  stream over: the muxer ends the run at the last frame
-  (`Muxer::interrupt`), and the new connection's first keyframe, from
-  whatever clock it brings, carries output time straight on after an
+  stream over. The ingest adapter seals accepted media as described below.
+  The new connection's first keyframe, from whatever clock it brings,
+  carries output time straight on after an
   `EXT-X-DISCONTINUITY`. Its parameter sets and AAC config must match the
   stream's: the init segment is fixed. If they do not (a new resolution),
   the stream starts afresh in place under new chunk names, and a new
@@ -151,6 +151,33 @@ stopped. How sapflow keeps the rule (`sapflow_hls::TargetDuration`,
   as mediamtx's `overridePublisher` (its default) does, and the old one is
   closed on its next packet without sending `unpublish`. Scoped publish
   sessions keep one owner and refuse a second (`409`).
+
+### Mixed RTMP boundaries
+
+`FlvIngest` starts staging AAC as soon as the first IDR is accepted. Before a
+fresh presentation starts, it retains only the latest eligible raw AAC packet,
+capped at 8 KiB. It can precede the IDR by at most one AAC frame rounded up to
+whole RTMP milliseconds. The segment begins at that packet and both clocks
+advance by the same offset, preserving the original A/V relationship. On
+reconnect the previous output end remains authoritative. The resumed audio
+floor is compared in sample ticks so a round trip through 90 kHz cannot
+discard a packet exactly at the new origin.
+
+The server calls `FlvIngest::finish` on disconnect, including takeover.
+After the first complete segment, a 1024-sample AAC-LC packet can supply
+the end of a mixed run. This accepts the canonical mono or stereo header
+or the same header with the explicit absent-SBR extension used by FFmpeg.
+Only video with zero composition offsets qualifies. If audio stopped first,
+its last complete packet can still fit in the open video part. Otherwise
+Sapflow holds the last picture to the audio end, rounded up to 90 kHz, for
+at most three AAC frames and at most 100 ms. This sets a presentation
+duration. The original encoder duration remains unknown. The final packet must start inside
+the part target and the end must fit the segment limit. Ordinary video
+clamping still applies. A picture that fails the combined payload limit
+leaves the sealed prefix marked incomplete. A distant clock or unsupported
+configuration keeps the conservative cut at the pending picture's start.
+Direct `Muxer::interrupt` and TS termination keep their previous duration
+policy. Both HLS and recording consume the sealed parts.
 
 What players should do at a break (Safari on macOS seen to carry on
 through two Larix Wi-Fi drops of 3.1 and 4.4 s on 2026-10-21, judged by

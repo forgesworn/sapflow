@@ -37,13 +37,24 @@ no guessed video duration: a real successor supplies it. Ordinary TS EOF
 conservatively excludes uncertain final PES/sample data; a decodable recording
 alone does not prove that every source sample was retained.
 
+For mixed RTMP, call `FlvIngest::finish(now)` on disconnect and process its
+update before taking the muxer. An initial keyframe opens staging immediately
+so that AAC arriving before the next picture survives. Up to one preceding
+AAC-LC packet (8 KiB, at most one frame early rounded up to milliseconds)
+can start a fresh presentation. Reconnects still drop pre-keyframe audio.
+
+After the first segment, known 1024-sample AAC-LC and video without composition
+offsets can end together. The last picture may be held to the AAC endpoint
+for up to three AAC frames or 100 ms, whichever is shorter. Existing part,
+segment and payload limits still apply. Propagate `Update::media_loss` to the
+recorder. Direct `Muxer::interrupt` keeps its conservative video cut.
+
 Video-led AAC retention has two explicit admission limits: 64 MiB for charged
 open-segment video plus retained AAC (including its pending frame), and 16,384
 live AAC samples across the pending frame and current unsealed part. The latter
 bounds entries even for one-byte payloads and repeated timestamps. Pending video,
 Bytes backing allocations, encoded HLS windows, TS/PES buffers and allocator
-overhead are separate; these are not whole-process RSS limits. No new wall-clock,
-media-time or EOF duration policy is introduced.
+overhead are separate. These limits cover logical media only.
 
 Video has a separate 16,384 live-entry limit across its pending frame,
 duration-known learning queue and current open part. Empty samples and
@@ -52,9 +63,8 @@ is unchanged. Admission returns `MuxError::SegmentTooLarge` before mutation
 when another retained entry would exceed the limit. Existing ignored
 input and real timestamp/target-break recovery remain available. Real
 part rotation, interruption and reconfiguration release entry credit
-through their existing owners; there is no new clock, audio-timed cut or
-terminal duration. Encoded windows, backing capacity, allocation transients
-and whole-process memory remain outside this entry-count claim.
+through their existing owners. Encoded windows, backing capacity, allocation
+transients and whole-process memory remain outside this entry-count claim.
 
 For RTMP itself, see [`sapflow-rtmp`](https://crates.io/crates/sapflow-rtmp);
 its events feed `FlvIngest` directly. For SRT, see

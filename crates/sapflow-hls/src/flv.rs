@@ -5,6 +5,8 @@
 
 use std::time::SystemTime;
 
+use bytes::Bytes;
+
 use crate::TrackSet;
 use crate::codec::{self, AacConfig};
 use crate::ingest::{EsIngest, IngestError};
@@ -12,6 +14,9 @@ use crate::muxer::{Muxer, MuxerConfig, Update};
 
 const CODEC_AVC: u8 = 7;
 const SOUND_AAC: u8 = 10;
+/// At most one optional AAC access unit while waiting for the first IDR.
+/// Never retain an entire RTMP message or a queue of pre-video audio.
+const MAX_LEAD_BYTES: usize = 8192;
 
 /// One RTMP publisher's media.
 pub struct FlvIngest {
@@ -23,6 +28,9 @@ pub struct FlvIngest {
     /// Whether all accepted raw ASC headers can safely describe 1024-sample
     /// AAC-only frames. A late declaration cannot erase unsupported flags.
     audio_only_asc_compatible: Option<bool>,
+    mixed_lc: bool,
+    reordered_video: bool,
+    lead: Option<(i64, Bytes)>,
 }
 
 impl FlvIngest {
@@ -43,6 +51,9 @@ impl FlvIngest {
             last_ms: None,
             base: 0,
             audio_only_asc_compatible: None,
+            mixed_lc: false,
+            reordered_video: false,
+            lead: None,
         }
     }
 
@@ -72,7 +83,22 @@ impl FlvIngest {
     /// Removes and returns the muxer, for [`FlvIngest::resume`] on a later
     /// connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {
+        self.lead = None;
         self.es.take_muxer()
+    }
+
+    /// Seal this connection's accepted media before handing the muxer to a
+    /// new publisher. Only known 1024-sample AAC-LC can time a mixed tail.
+    pub fn finish(&mut self, now: SystemTime) -> Update {
+        self.lead = None;
+        let Some(muxer) = self.es.muxer_mut() else {
+            return Update::default();
+        };
+        if self.mixed_lc && !self.reordered_video && muxer.video().is_some() {
+            muxer.finish_mixed_rtmp(now)
+        } else {
+            muxer.interrupt(now)
+        }
     }
 
     /// From RTMP's `onMetaData`: whether to hold the first keyframe until
@@ -131,7 +157,24 @@ impl FlvIngest {
                 let raw = (u32::from(*c0) << 16) | (u32::from(*c1) << 8) | u32::from(*c2);
                 let cts = i64::from(((raw << 8) as i32) >> 8) * 90;
                 let au = codec::access_unit_avcc(body, self.nal_length_size);
-                self.es.video(t, t + cts, au, now)
+                self.reordered_video |= cts != 0 && !au.data.is_empty();
+                let idr = au.idr;
+                let update = self.es.video(t, t + cts, au, now)?;
+                if idr && let Some(muxer) = self.es.muxer_mut() {
+                    // Audio can arrive between the IDR and its successor.
+                    muxer.prepare_startup_audio(now);
+                    if let Some((at, packet)) = self.lead.take()
+                        && let Some(config) = muxer.audio()
+                    {
+                        let gap = t - at;
+                        // One AAC frame rounded up to RTMP milliseconds.
+                        let limit = (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate);
+                        if (0..=i64::from(limit) * 90).contains(&gap) {
+                            muxer.prepend_rtmp_audio(gap, packet)?;
+                        }
+                    }
+                }
+                Ok(update)
             }
             _ => Ok(Update::default()),
         }
@@ -161,7 +204,7 @@ impl FlvIngest {
                         return Err(IngestError::InvalidAudio);
                     }
                     let update = self.es.audio_at(0, config, &[], now)?;
-                    self.audio_only_asc_compatible = Some(compatible);
+                    self.note_header(config, body, compatible);
                     self.es.set_expect_audio(true);
                     Ok(update)
                 } else {
@@ -174,6 +217,7 @@ impl FlvIngest {
                     .checked_mul(90)
                     .ok_or(IngestError::InvalidTimestamp)?;
                 if let Some(config) = self.audio_config() {
+                    self.remember_lead(t, body);
                     self.es.audio_at(t, config, body, now)
                 } else {
                     Ok(Update::default())
@@ -197,8 +241,7 @@ impl FlvIngest {
         match packet_type {
             0 => {
                 if let Some(c) = AacConfig::from_audio_specific_config(body) {
-                    self.audio_only_asc_compatible =
-                        Some(self.audio_only_header_compatible(c, body));
+                    self.note_header(c, body, self.audio_only_header_compatible(c, body));
                     self.es.audio_config(c);
                     self.es.set_expect_audio(true);
                 }
@@ -206,12 +249,41 @@ impl FlvIngest {
             1 => {
                 let t = self.timeline(ms) * 90;
                 if let Some(c) = self.audio_config() {
+                    self.remember_lead(t, body);
                     self.es.audio(t, c, body)?;
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn remember_lead(&mut self, at: i64, body: &[u8]) {
+        if self.mixed_lc
+            && self.es.muxer().is_none()
+            && self.es.declared_tracks() != Some(TrackSet::AudioOnly)
+        {
+            self.lead = (1..=MAX_LEAD_BYTES)
+                .contains(&body.len())
+                .then(|| (at, Bytes::copy_from_slice(body)));
+        }
+    }
+
+    fn note_header(&mut self, config: AacConfig, body: &[u8], canonical: bool) {
+        // FFmpeg also writes an explicit sync extension declaring SBR absent.
+        // Unknown flags, changing headers and 960-sample frames must never
+        // enable an inferred 1024-sample end. Keep audio-only admission strict.
+        let recognised = config.object_type == 2
+            && (1..=2).contains(&config.channels)
+            && config.sample_rate <= u32::from(u16::MAX)
+            && body.starts_with(&config.audio_specific_config())
+            && matches!(&body[2..], [] | [0x56, 0xe5, 0])
+            && self.es.known_audio().is_none_or(|old| old == config);
+        self.mixed_lc = recognised && (self.audio_only_asc_compatible.is_none() || self.mixed_lc);
+        if !self.mixed_lc {
+            self.lead = None;
+        }
+        self.audio_only_asc_compatible = Some(canonical);
     }
 
     fn audio_only_header_compatible(&self, config: AacConfig, bytes: &[u8]) -> bool {
@@ -548,3 +620,7 @@ mod tests {
         assert_eq!(ing.timeline(3), (1i64 << 32) + 3);
     }
 }
+
+#[cfg(test)]
+#[path = "flv_boundary_tests.rs"]
+mod boundary_tests;

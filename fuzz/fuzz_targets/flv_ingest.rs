@@ -49,4 +49,5 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    ing.finish(std::time::SystemTime::UNIX_EPOCH);
 });
