@@ -155,8 +155,9 @@ struct Output {
 }
 
 /// Bound stack usage independently of the number of parts in a segment.
-/// Fit one complete live part plus the HTTP header in one offer.
-const WRITE_SLICES: usize = sapflow_hls::fmp4::MAX_LIVE_PART_CHUNKS + 1;
+/// Offer the HTTP header and a typical one-second segment (five parts)
+/// together. Longer segments and short writes continue from the same cursor.
+const WRITE_SLICES: usize = 5 * sapflow_hls::fmp4::MAX_LIVE_PART_CHUNKS + 1;
 
 impl Output {
     fn is_empty(&self) -> bool {
@@ -838,6 +839,24 @@ mod tests {
     use std::net::TcpStream as StdStream;
 
     #[test]
+    fn a_header_and_five_full_live_parts_fit_in_one_vectored_offer() {
+        let count = 5 * sapflow_hls::fmp4::MAX_LIVE_PART_CHUNKS;
+        let chunks = (0..count).map(|i| Bytes::from(vec![i as u8])).collect();
+        let segment = sapflow_hls::muxer::SegmentData::from_chunks(chunks).expect("bounded");
+        let mut output = Output {
+            head: Bytes::from_static(b"head"),
+            written: 0,
+            body: segment.into(),
+        };
+        let mut bytes = Vec::new();
+        let written = output.write_to(&mut bytes).expect("full write");
+        assert_eq!(written, 4 + count);
+        assert!(output.is_empty());
+        assert_eq!(&bytes[..4], b"head");
+        assert!(bytes[4..].iter().copied().eq((0..count).map(|i| i as u8)));
+    }
+
+    #[test]
     fn scatter_output_keeps_partial_offsets_across_would_block_and_interrupts() {
         enum Action {
             Write(usize),
@@ -879,7 +898,7 @@ mod tests {
             }
         }
 
-        let chunks: Vec<_> = (0..24)
+        let chunks: Vec<_> = (0..WRITE_SLICES)
             .flat_map(|index| {
                 [
                     Bytes::new(),
