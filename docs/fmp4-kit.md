@@ -142,3 +142,134 @@ not establish sample-accurate audio at either boundary.
 
 Production HTTP, native device playback, real gig audio and cross-machine
 latency remain unverified. No publication or deployment was performed.
+
+## Mixed RTMP boundary correction and M4 comparison
+
+The preceding M1 results predate the correction in `35f50cf`. See
+[the updated policy](reference.md#mixed-rtmp-boundaries) for the shared HLS
+and recording change. The 48 kHz four-second reproduction with the original
+kit server retained 185 of 189 AAC packets. The first keyframe previously
+waited for its successor before it could stage audio. At disconnect, the
+pending picture and AAC at or after its start were discarded.
+
+The [generated recording check](../scripts/check-mixed-rtmp.py) replays one
+FLV with real-time stream copy and verifies both tracks with FFmpeg
+`-xerror`. It compares each stream's ordered packet SHA-256 values, checks
+every adjacent DTS against the preceding duration and compares the SHA-256
+of the decoded signed 16-bit PCM to the source FLV. In comparison mode it
+also requires identical whole MP4 files and checks measured and excluded
+request errors. It uses disposable loopback listeners and temporary media.
+
+```sh
+python3 -B scripts/check-mixed-rtmp.py "$KIT"
+python3 -B scripts/check-mixed-rtmp.py "$KIT" --rate 44100
+ulimit -Sn 16384
+python3 -B scripts/check-mixed-rtmp.py "$PREVIOUS" "$KIT" --bench "$VIEWER" --secs 30 --repeat 2
+```
+
+Both M1 (FFmpeg 8.0.1) and M4 Max (FFmpeg 8.1.2) passed the four-second
+check with 189/189 AAC packets at 48 kHz and 174/174 at 44.1 kHz. Each
+retained all 120 pictures. Audio began at zero and video at 21 and 23 ms
+respectively. The PCM comparison uses the same decoder for the input and
+the recording. These checks cannot identify encoder priming or padding,
+establish microphone quality or demonstrate gapless playback across a
+real outage.
+
+A fresh M4 fixture using the original 22-second recipe (`--secs 12`
+with the viewer and kit server) kept all 1,033 AAC packets and all 660
+pictures. The 64 viewers completed 9,216 measured requests without errors.
+The first video DTS was 1,890 ticks at 90 kHz, preserving the 21 ms lead.
+The whole recording SHA-256 was
+`152ee11d5ede121e77ff6c12029a011b39f2d4ea46f2a0bb369e67a2ac927f4e`.
+This reproduces the earlier workload with regenerated input.
+
+### Controlled loopback, 16 December 2026
+
+Both M4 Max release builds include the same RTMP fix. The old writer uses
+Sapflow `3e751a1` with the changes to `flv.rs`, `muxer.rs` and server
+`stream.rs`. The candidate also includes the writer, codec checks, library
+and dependency changes from `9689aaf`. Both use arm64 macOS 27.2.1, Rust
+1.94.1 and the separate release build commands above. SHA-256 values for
+the old server, kit server, viewer, generated FLV, recorded MP4 and decoded
+PCM follow in that order.
+
+```text
+e68e74e05d765366a8f9f25518c060a5b8052bc13708a16b333b41af5f61ebf9
+f097cc7afbe97463feb517d03f973631dac0c7ce456b5940a7106ba0859d7031
+bf0d1ca284a765f0056324f96f0ec98f18fd383c70749ae3416fc3c447c50b4b
+c09bdc4b9c326ffd64267b2a29209605d34ccd06b0af08b3aa09d9b559d55760
+ce5fb3e5c8def255ceb68aca07460b8fe2ab01fd81ebd44df00462d47dccbd37
+5a956619ee2f05a9d5dc0bd8eb86c1cfd9356daaa0cbffd470fc3655bd63de6d
+```
+
+One generated 40-second 720p30 H.264 and 48 kHz AAC source supplied eight
+fresh server processes. Each used Sapflow's HTTP backend with four threads,
+recording and a one-second reconnect grace. All 64 simulated HTTP/1.1
+viewers fetched media.
+Measurement started after four seconds of publishing and two seconds of ramp.
+The three one-second CPU samples before the series were 88.82%, 88.24% and
+89.90% idle. One-minute load at each start ranged from 2.70 to 4.70. The
+machine was shared. CPU below is server user plus system time as a percentage
+of one core over the viewer command including ramp. RSS is a single reading
+at the end of that command.
+
+| Pair | Writer | Part spread p50 / p95 (ms) | Playlist p95 (ms) | Segment p95 (ms) | CPU | RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Previous | 3.2 / 6.7 | 3.5 | 3.0 | 3.79% | 16.0 |
+| 1 | Kit | 2.6 / 5.7 | 3.1 | 2.8 | 3.23% | 15.6 |
+| 2 | Kit | 2.8 / 6.5 | 3.3 | 3.0 | 3.17% | 16.0 |
+| 2 | Previous | 3.1 / 5.6 | 3.4 | 2.9 | 3.35% | 15.6 |
+| 3 | Previous | 2.9 / 6.0 | 3.1 | 3.1 | 3.48% | 16.0 |
+| 3 | Kit | 3.2 / 6.3 | 3.3 | 3.0 | 3.60% | 16.8 |
+| 4 | Kit | 3.0 / 6.3 | 3.7 | 3.3 | 3.54% | 16.2 |
+| 4 | Previous | 3.0 / 7.2 | 3.4 | 3.1 | 3.51% | 16.0 |
+
+All eight trials reported 150 parts, mean reach 64/64, 23,040 measured
+requests each and zero errors including ramp. Each MP4 kept all 1,876 AAC
+packets and 1,200 H.264 pictures. The median of the four reported p95
+spreads was 6.35 ms for the previous writer and 6.30 ms for the kit, with
+two wins each. The difference is smaller than the viewer's 0.1 ms reporting
+step. Median server CPU was 3.50% and 3.39% of one core. Neither measure
+shows a consistent winner. Part spread measures the time between first
+and last receipt by simulated clients. Capture-to-speaker latency remains
+unmeasured.
+
+### Separate viewer host under load
+
+A second ABBA series kept the same M4 servers, publisher, source hash,
+recording check and timings. The M1 ran `sapflow-bench --url "$MASTER"
+--viewers 64 --full 8 --secs 30 --ramp 2` through a fresh SSH loopback
+forward per trial. Eight viewers fetched media and all 64 followed the
+playlist. A second SSH channel signalled completion to the harness.
+The M1 viewer binary SHA-256 was
+`c43fd8ad4114104f34c4aafe6b0f43b0f42964ce24b4cd32b9be712100a57569`.
+
+| Writer | M1 one-minute load | Requests | Parts observed | Mean reach | Part spread p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 348.57 | 11,630 | 135 | 8/8 | 132.9 |
+| Kit | 288.70 | 12,713 | 151 | 8/8 | 122.6 |
+| Kit | 238.10 | 11,468 | 138 | 7/8 | 321.6 |
+| Previous | 214.53 | 11,663 | 141 | 7/8 | 343.7 |
+
+All 47,474 measured requests completed without reported errors. All four
+MP4s matched the loopback recording and decoded PCM hashes. The viewer host
+was under extreme load, the tunnel shared a single transport, and the number
+of parts seen varied. This is a stress observation. It cannot qualify viewer
+latency over a production network.
+
+### Verification of the correction
+
+* The workspace passed 923 tests with six ignored on the M1. The HLS
+  library also passed all 250 tests separately. Seven new tests cover
+  packet timing and order, the 44.1 kHz reconnect boundary, conservative
+  fallbacks and payload refusal. Formatting and workspace Clippy with
+  `--all-targets -- -D warnings` passed.
+* The M4 release kit server passed `scripts/smoke.sh` using Sapflow's
+  HTTP backend with four threads. This included SRT and RTMP, encrypted SRT, segment and part
+  decode, callbacks, recording, takeover, reconnect and shutdown.
+* Debug `flv_ingest`, `muxer_timing` and `ts_ingest` replayed 4, 10 and 5
+  fixed inputs respectively on the M4, including the new synthetic mixed
+  seed. No sanitizer coverage or mutation campaign is claimed.
+* The comparison harness subsequently disconnected child standard input
+  to prevent FFmpeg consuming shell input. The 22-second check used this
+  revision. The release server and viewer binaries stayed unchanged.
