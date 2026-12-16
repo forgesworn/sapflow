@@ -20,10 +20,10 @@ workspace = true
 signet-nip46-client = { path = "../../vendor/signet-nip46-client", features = ["bounded-client"] }
 nostr = "=0.45.5"
 nostr-sdk = { version = "=0.45.4", default-features = false }
-tokio = { version = "=1.54.1", features = ["rt", "net", "time", "sync"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
-zeroize = "=1.9.1"
+tokio = { version = "=1.54.2", features = ["rt", "net", "time", "sync"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+zeroize = "=1.9.2"
 tracing = "=0.1.44"
 
 [dev-dependencies]

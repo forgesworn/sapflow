@@ -18,8 +18,8 @@ workspace = true
 [dependencies]
 sapflow-core = { path = "../sapflow-core", version = "=0.2.0-rc.1" }
 # The digest handshake.
-hmac = "0.12.1"
-sha2 = "0.10.9"
+hmac = "0.13.0"
+sha2 = "0.11.1"
 
 [dev-dependencies]
 # tests/flv_ingest.rs: RTMP media into LL-HLS.

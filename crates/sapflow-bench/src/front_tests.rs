@@ -53,6 +53,9 @@ fn pki(alpn: &[&[u8]]) -> Pki {
         .expect("leaf params")
         .signed_by(&leaf_key, &ca)
         .expect("leaf certificate");
+    // ring stays the rustls provider: aws-lc-rs (rustls 0.23.49 deprecates ring for its
+    // lack of post-quantum key exchange) adds a C toolchain, a separate decision.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

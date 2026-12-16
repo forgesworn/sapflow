@@ -45,6 +45,9 @@ pub fn roots_from_pem(pem: &[u8]) -> Result<RootCertStore, String> {
 /// The viewers' TLS settings: trust `ca_pem` and nothing else.
 pub fn client_config(ca_pem: &[u8]) -> Result<ClientConfig, String> {
     let roots = roots_from_pem(ca_pem)?;
+    // ring stays the rustls provider: aws-lc-rs (rustls 0.23.49 deprecates ring for its
+    // lack of post-quantum key exchange) adds a C toolchain, a separate decision.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

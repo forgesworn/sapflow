@@ -17,7 +17,7 @@
 //! The scheme is public obfuscation, not security; the constants are the
 //! ones every implementation carries (here from rml_rtmp, MIT).
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// Length of C1, C2, S1 and S2.
