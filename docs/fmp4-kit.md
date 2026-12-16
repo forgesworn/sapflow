@@ -1,5 +1,8 @@
 # Local fMP4 writer comparison
 
+[Shared live parts](#shared-live-parts) covers the current local experiment.
+The first measurements below describe the earlier contiguous interface.
+
 Sapflow `9689aaf` integrates the MIT [fmp4-kit snapshot](../vendor/fmp4-kit/SOURCE.md)
 from `7dc28ca`. The baseline is Sapflow `3e751a1`, which already writes media
 directly into the final fragment. Both use the same muxer, playlist policy,
@@ -273,3 +276,146 @@ latency over a production network.
 * The comparison harness subsequently disconnected child standard input
   to prevent FFmpeg consuming shell input. The 22-second check used this
   revision. The release server and viewer binaries stayed unchanged.
+
+## Shared live parts
+
+Sapflow `49286b6` uses fmp4-kit `2febf50`. The kit still uses safe Rust
+with zero external dependencies. Its new `Fragment::header_vec()` reserves
+just the MP4 prefix. Sapflow gives the resulting buffer and the original
+video and AAC buffers to the playlist. The muxer transfers ownership, so
+the run descriptors can expire immediately. Nothing in this change alters
+audio encoding, clocks, part duration or the order of the samples.
+
+A typical 66,116-byte mixed part has a 416-byte header and 65,700 media
+bytes. The 16 media buffers stay in place. The limit is 22 samples, leaving
+room for both headers in 24 vectored write slots. Below 16 KiB, for single
+tracks and above the sample limit, the kit still writes one contiguous
+buffer. These thresholds bound the number of buffers and avoid applying the
+new layout to tiny fragments. They are tuning choices.
+
+`Part.data` now uses the same `SegmentData` type as a complete segment.
+Stream its chunks in order. Call `to_bytes()` explicitly for a contiguous
+copy of a split part. A full segment clones buffer handles when it closes.
+Neither HTTP backend joins the payloads. The recording worker checks the
+first chunk against the full length, assembles the recording buffer once and
+patches its timestamps there. The byte budgets charge logical lengths.
+A retained sample slice can pin extra allocation capacity. Producers should
+pass compact buffers.
+
+### Measuring the live part
+
+Apple M4 Max, arm64 macOS, Rust 1.94.1, default release target, 16 December
+2026. Run the two modes separately on an otherwise quiet machine.
+
+```sh
+cargo build --release --locked -p sapflow-hls --example fmp4-encode-bench
+target/release/examples/fmp4-encode-bench --live --iterations 1024 --rounds 12
+target/release/examples/fmp4-encode-bench --live-hot --iterations 6000 --rounds 12
+```
+
+All four writers consume owned sample vectors. The baseline is the frozen
+`3e751a1` direct-mdat writer using mp4-atom. The contiguous kit calls
+`encode_part`. Shared uses the muxer's `encode_live_part`. Joined uses
+that same function followed immediately by `to_bytes()`. Warm-up checks
+compare complete fragments for 16 sequences. Each round checks the total
+length and final fragment against the baseline. The starting writer rotates
+each round. Timings exclude generating samples and verifying bytes.
+
+* Fresh feeds independently allocated samples and retains 16 complete parts
+  per batch. Ready includes sample adaptation, encoding and insertion into
+  the batch. Release includes ready time plus dropping all retained bodies.
+* Hot uses the same payload allocations repeatedly, preparing fresh owning
+  handles before timing. Outputs are dropped immediately except for the final
+  byte check. This is closest to the previous contiguous benchmark.
+
+Times are medians of 12 round means in nanoseconds per part. Ratios compare
+the original with shared. The frame sizes model compressed content. The
+benchmark excludes codec work, segment closure, recording and socket writes.
+
+| Input and measurement | Original | Contiguous kit | Shared | Joined | Speed-up |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed, fresh, ready | 2,287.0 | 1,773.4 | 153.6 | 1,888.1 | 14.89× |
+| Mixed, fresh, including release | 2,328.4 | 1,813.3 | 338.0 | 1,928.9 | 6.89× |
+| Mixed, hot, including release | 1,498.0 | 978.3 | 187.6 | 1,128.5 | 7.99× |
+| Large keyframe, fresh, ready | 11,775.2 | 11,252.0 | 155.9 | 11,327.2 | 75.52× |
+| Large keyframe, fresh, including release | 11,821.3 | 11,296.6 | 384.8 | 11,371.6 | 30.72× |
+| Large keyframe, hot, including release | 9,383.5 | 8,825.5 | 189.7 | 9,008.3 | 49.46× |
+
+Both mixed input modes cleared 5× including release in all 12 paired
+rounds. For fresh inputs this saves about 1.99 microseconds per 200 ms part.
+Joining again reduces that gain to 1.21×. A caller that needs contiguous
+bytes should continue using `encode_part`. The 691,744-byte case has a
+512 KiB keyframe. Its larger gain comes from avoiding the larger copy.
+One part is made per stream and shared across viewers, so this saving
+does not multiply by the viewer count.
+
+The benchmark executable SHA-256 was
+`dde6cba369e74daef5a00e946ef1ca10e060aeac4dfe96fa42a00868a964c61c`.
+An earlier M4 build measured 6.71× fresh and 8.07× hot on a quieter run.
+Heavy concurrent work produced much larger timing ranges on the M1 and
+during initial M4 runs. No M1 speed target is inferred from them.
+
+### Checking delivery and sound
+
+Use the original server at `3e751a1` with the same mixed RTMP boundary fixes.
+Apply only the changes to `muxer.rs`, `flv.rs` and `stream.rs` from `35f50cf`
+to the baseline. Build the release servers and viewer separately. On the
+candidate checkout run the following with a file descriptor limit of at
+least 512.
+
+```sh
+python3 -Bu scripts/check-mixed-rtmp.py target/release/sapflow --rate 44100 --http hyper
+python3 -Bu scripts/check-mixed-rtmp.py "$ORIGINAL" target/release/sapflow --bench target/release/sapflow-bench --secs 12
+```
+
+The M4 ran both publishers and viewers on loopback. Each 48 kHz trial
+uses a 22-second generated source, four HTTP worker threads, recording
+enabled and 64 simulated viewers. The 12-second measurement follows a
+two-second ramp. The harness then fetches individual parts and compares
+them with the complete segment, including Content-Length. The same segment
+must be present in the recording since these fixtures start at zero.
+
+| Writer in run order | Requests | Part spread p95 (ms) | Segment p95 (ms) | Server CPU (% of one core) |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 9,216 | 4.8 | 2.1 | 1.85 |
+| Shared | 9,216 | 2.8 | 1.8 | 1.55 |
+| Shared | 9,064 | 6.6 | 5.0 | 1.85 |
+| Original | 9,216 | 16.4 | 12.0 | 1.83 |
+
+All 36,712 measured requests succeeded with mean reach 64/64. The third
+window saw 59 parts and the others saw 60. Every recording retained all
+1,033 AAC packets and 660 video frames with matching ordered payload hashes,
+continuous track timestamps, successful decode and identical decoded PCM.
+Each served set of five parts matched the 334,006-byte segment and recording.
+The separate four-second 44.1 kHz Hyper test passed the same checks for
+174 AAC packets, 120 frames and a 354,674-byte segment.
+
+Viewer results vary under concurrent load. The earlier ABBA trial on the
+same hardware completed 36,864 requests without errors. Its p95 part spreads
+were 1.7, 2.0, 1.5 and 1.7 ms. Server CPU in that order was 1.32%, 1.55%,
+1.41% and 1.20%. Sending more buffers per viewer has a cost. These short
+trials establish no consistent viewer latency or whole-server CPU benefit.
+Capture-to-speaker latency was outside the measurement.
+
+SHA-256 digests for the final loopback comparison follow in order of the
+original server, shared server, viewer and identical 48 kHz recordings.
+
+```text
+e68e74e05d765366a8f9f25518c060a5b8052bc13708a16b333b41af5f61ebf9
+f02018e42e3affb4bf0a53760bf056226c2d1de6dbb1671f41706d1631ec02c3
+bf0d1ca284a765f0056324f96f0ec98f18fd383c70749ae3416fc3c447c50b4b
+152ee11d5ede121e77ff6c12029a011b39f2d4ea46f2a0bb369e67a2ac927f4e
+```
+
+Workspace formatting and all-target Clippy with warnings denied passed.
+The workspace passed 925 tests with six ignored. The debug fuzz runners
+replayed the FLV, muxer timing and TS seeds and stored regressions. The
+muxer replay compares mixed chunk output and rebased timestamps with the
+contiguous path. This was fixed-input replay without sanitizers. The
+release server passed `scripts/smoke.sh` with four own HTTP threads,
+including SRT, encrypted SRT, RTMP, reconnect, recording and shutdown.
+
+The standalone kit passed tests with both allocation modes and Clippy.
+`python3 -B scripts/check-targets.py --installed` passed 34 builds across
+13 targets on the M1, including 12 wire checks per WebAssembly variant.
+Cross-compilation alone provides no performance result for those devices.
