@@ -6,9 +6,9 @@
 
 use bytes::Bytes;
 use mp4_atom::{
-    Audio, Avc1, Avcc, BufMut, Dinf, Dops, Dref, Encode, Esds, Ftyp, Hdlr, Mdhd, Mdia, Mfhd, Minf,
-    Moov, Mp4a, Mvex, Mvhd, Opus, Smhd, Stbl, Stco, Stsc, Stsd, Stsz, Stts, Tfdt, Tfhd, Tkhd, Trak,
-    Trex, Url, Visual, Vmhd, esds,
+    Audio, Avc1, Avcc, BufMut, Dinf, Dops, Dref, DrefEntry, Encode, Esds, Ftyp, Hdlr, Mdhd, Mdia,
+    Mfhd, Minf, Moov, Mp4a, Mvex, Mvhd, Opus, Smhd, Stbl, Stco, Stsc, Stsd, Stsz, Stts, Tfdt, Tfhd,
+    Tkhd, Trak, Trex, Url, Visual, Vmhd, esds,
 };
 
 use crate::codec::{AacConfig, AudioConfig, H264Config, OPUS_SAMPLE_RATE, OpusConfig};
@@ -438,9 +438,9 @@ fn empty_stbl(stsd: Stsd) -> Stbl {
 fn dinf() -> Dinf {
     Dinf {
         dref: Dref {
-            urls: vec![Url {
+            entries: vec![DrefEntry::Url(Url {
                 location: String::new(),
-            }],
+            })],
         },
     }
 }
@@ -464,10 +464,11 @@ fn video_trak(v: &H264Config) -> Trak {
             ext: None,
         },
         btrt: None,
-        colr: None,
+        colr: Vec::new(),
         pasp: None,
         taic: None,
         fiel: None,
+        spatial: None,
     };
     Trak {
         tkhd: Tkhd {
@@ -512,6 +513,10 @@ fn audio_trak(a: &AacConfig) -> Trak {
         esds: Esds {
             es_desc: esds::EsDescriptor {
                 es_id: AUDIO_TRACK as u16,
+                depends_on_es_id: None,
+                url: None,
+                ocr_es_id: None,
+                stream_priority: 0,
                 dec_config: esds::DecoderConfig {
                     object_type_indication: 0x40,
                     stream_type: 5,
@@ -584,6 +589,7 @@ fn opus_trak(o: &OpusConfig) -> Trak {
             pre_skip: 0,
             input_sample_rate: OPUS_SAMPLE_RATE,
             output_gain: 0,
+            channel_mapping: None,
         },
         btrt: None,
     };
@@ -1455,8 +1461,8 @@ mod direct_mdat_tests {
             );
             assert_eq!(traf.trun.len(), 1);
             assert_eq!(traf.trun[0].data_offset, Some(offset as i32));
-            assert_eq!(traf.trun[0].entries.len(), run.samples.len());
-            for (index, (entry, sample)) in traf.trun[0].entries.iter().zip(run.samples).enumerate()
+            assert_eq!(traf.trun[0].samples.len(), run.samples.len());
+            for (index, (entry, sample)) in traf.trun[0].samples.iter().zip(run.samples).enumerate()
             {
                 let duration = if run.track_id == AUDIO_TRACK && index + 1 == run.samples.len() {
                     final_audio_duration.unwrap_or(sample.duration)
@@ -1464,7 +1470,7 @@ mod direct_mdat_tests {
                     sample.duration
                 };
                 assert_eq!(entry.duration, Some(duration));
-                assert_eq!(entry.cts, Some(sample.cts));
+                assert_eq!(entry.cts, Some(i64::from(sample.cts)));
                 assert_eq!(entry.size, Some(sample.data.len() as u32));
                 assert_eq!(&bytes[offset..offset + sample.data.len()], sample.data);
                 expected_payload.extend_from_slice(&sample.data);

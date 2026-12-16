@@ -32,7 +32,7 @@ pub(crate) fn before_direct_mdat(
                 }),
                 trun: vec![Trun {
                     data_offset: Some(offset),
-                    entries: run
+                    samples: run
                         .samples
                         .iter()
                         .enumerate()
@@ -46,9 +46,10 @@ pub(crate) fn before_direct_mdat(
                             ),
                             size: Some(s.data.len() as u32),
                             flags: Some(if s.sync { FLAGS_SYNC } else { FLAGS_NON_SYNC }),
-                            cts: Some(s.cts),
+                            cts: Some(i64::from(s.cts)),
                         })
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                 }],
                 sbgp: if native_recording && run.track_id == AUDIO_TRACK {
                     vec![mp4_atom::Sbgp {

@@ -40,7 +40,7 @@ fn audio_run(part: &Part) -> (u64, Vec<u32>) {
     (
         track.tfdt.as_ref().expect("tfdt").base_media_decode_time,
         track.trun[0]
-            .entries
+            .samples
             .iter()
             .map(|sample| sample.duration.expect("duration"))
             .collect(),

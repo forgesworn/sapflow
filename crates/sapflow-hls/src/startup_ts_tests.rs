@@ -83,7 +83,7 @@ fn video_samples(ts: &TsIngest) -> Vec<Vec<u8>> {
         for track in moof.traf.iter().filter(|track| track.tfhd.track_id == 1) {
             for run in &track.trun {
                 let mut offset = run.data_offset.expect("offset") as usize;
-                for entry in &run.entries {
+                for entry in run.samples.iter() {
                     let end = offset + entry.size.expect("size") as usize;
                     output.push(part.data[offset..end].to_vec());
                     offset = end;
@@ -642,7 +642,7 @@ fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
             + video
                 .trun
                 .iter()
-                .flat_map(|r| &r.entries)
+                .flat_map(|r| r.samples.iter())
                 .map(|e| u64::from(e.duration.expect("video duration")))
                 .sum::<u64>();
         let track = moof
@@ -657,7 +657,7 @@ fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
             .base_media_decode_time;
         for run in &track.trun {
             let mut offset = run.data_offset.expect("actual payload offset") as usize;
-            for entry in &run.entries {
+            for entry in run.samples.iter() {
                 let bytes = entry.size.expect("actual payload length") as usize;
                 if track_id == 2 {
                     let ticks = at * 90_000 / 48_000;
@@ -777,7 +777,7 @@ fn v6_audio_timeline(ts: &TsIngest) -> Vec<(u64, Vec<u8>)> {
             + video
                 .trun
                 .iter()
-                .flat_map(|r| &r.entries)
+                .flat_map(|r| r.samples.iter())
                 .map(|e| u64::from(e.duration.expect("video duration")))
                 .sum::<u64>();
         let Some(track) = moof.traf.iter().find(|t| t.tfhd.track_id == 2) else {
@@ -790,7 +790,7 @@ fn v6_audio_timeline(ts: &TsIngest) -> Vec<(u64, Vec<u8>)> {
             .base_media_decode_time;
         for run in &track.trun {
             let mut offset = run.data_offset.expect("actual AAC offset") as usize;
-            for entry in &run.entries {
+            for entry in run.samples.iter() {
                 let bytes = entry.size.expect("actual AAC length") as usize;
                 let ticks = at * 90_000 / 48_000;
                 assert!(

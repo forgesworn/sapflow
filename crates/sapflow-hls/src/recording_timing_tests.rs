@@ -404,7 +404,7 @@ fn fragment_mapping_retains_original_media_timing_and_bytes() {
     let a = Moof::decode(&mut legacy.as_ref()).expect("legacy moof");
     let b = Moof::decode(&mut checked.as_ref()).expect("native moof");
     assert_eq!(a.traf[0].tfdt, b.traf[0].tfdt);
-    assert_eq!(a.traf[0].trun[0].entries, b.traf[0].trun[0].entries);
+    assert_eq!(a.traf[0].trun[0].samples, b.traf[0].trun[0].samples);
     assert_eq!(&legacy[legacy.len() - 3..], &checked[checked.len() - 3..]);
     assert!(a.traf[0].sbgp.is_empty());
     assert_eq!(b.traf[0].sbgp[0].entries[0].sample_count, 1);
@@ -468,16 +468,17 @@ fn before_recording_part(sequence_number: u32, runs: &[crate::fmp4::TrackRun<'_>
                 }),
                 trun: vec![mp4_atom::Trun {
                     data_offset: Some(offset),
-                    entries: run
+                    samples: run
                         .samples
                         .iter()
                         .map(|s| mp4_atom::TrunEntry {
                             duration: Some(s.duration),
                             size: Some(s.data.len() as u32),
                             flags: Some(if s.sync { 0x0200_0000 } else { 0x0101_0000 }),
-                            cts: Some(s.cts),
+                            cts: Some(i64::from(s.cts)),
                         })
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                 }],
                 ..Default::default()
             })
@@ -534,11 +535,21 @@ fn native_final_duration_changes_only_last_wire_entry_not_original_samples() {
         let a = &before.traf[0].trun[0];
         let b = &after.traf[0].trun[0];
         assert_eq!(a.data_offset, b.data_offset);
-        assert_eq!(a.entries[..2], b.entries[..2]);
-        let mut restored = b.entries[2].clone();
+        assert_eq!(
+            a.samples.get(0).expect("trun sample"),
+            b.samples.get(0).expect("trun sample")
+        );
+        assert_eq!(
+            a.samples.get(1).expect("trun sample"),
+            b.samples.get(1).expect("trun sample")
+        );
+        let mut restored = b.samples.get(2).expect("trun sample");
         restored.duration = Some(1024);
-        assert_eq!(restored, a.entries[2]);
-        assert_eq!(b.entries[2].duration, Some(1024 - trailing));
+        assert_eq!(restored, a.samples.get(2).expect("trun sample"));
+        assert_eq!(
+            b.samples.get(2).expect("trun sample").duration,
+            Some(1024 - trailing)
+        );
         assert_eq!(
             samples[2].duration, 1024,
             "shared publishing/sample metadata unchanged"

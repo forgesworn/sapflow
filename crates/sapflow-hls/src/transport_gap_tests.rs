@@ -21,7 +21,7 @@ fn samples(ingest: &TsIngest) -> usize {
                 moof.traf
                     .iter()
                     .flat_map(|t| &t.trun)
-                    .map(|r| r.entries.len())
+                    .map(|r| r.samples.len())
                     .sum::<usize>()
             })
             .sum()
@@ -108,7 +108,7 @@ fn track_frames(ingest: &TsIngest, track_id: u32) -> usize {
                 .iter()
                 .filter(|t| t.tfhd.track_id == track_id)
                 .flat_map(|t| &t.trun)
-                .map(|r| r.entries.len())
+                .map(|r| r.samples.len())
                 .sum::<usize>()
         })
         .sum()

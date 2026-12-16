@@ -4158,7 +4158,7 @@ pub(crate) mod tests {
         let base = traf.tfdt.as_ref().expect("tfdt").base_media_decode_time;
         let mut starts = Vec::new();
         let mut t = base;
-        for e in &traf.trun[0].entries {
+        for e in traf.trun[0].samples.iter() {
             starts.push(t);
             t += u64::from(e.duration.expect("duration"));
         }
@@ -4403,9 +4403,9 @@ pub(crate) mod tests {
                 .find(|t| t.tfhd.track_id == VIDEO_TRACK)
                 .expect("video traf");
             let mut dts = traf.tfdt.as_ref().expect("tfdt").base_media_decode_time as i64;
-            for e in &traf.trun[0].entries {
+            for e in traf.trun[0].samples.iter() {
                 let duration = i64::from(e.duration.expect("duration"));
-                out.push((after, dts, dts + i64::from(e.cts.unwrap_or(0)), duration));
+                out.push((after, dts, dts + e.cts.unwrap_or(0), duration));
                 dts += duration;
             }
         }

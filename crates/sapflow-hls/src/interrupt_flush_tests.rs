@@ -135,7 +135,7 @@ fn track_samples(m: &Muxer, track: u32) -> Vec<Vec<u8>> {
         for traf in moof.traf.iter().filter(|t| t.tfhd.track_id == track) {
             for run in &traf.trun {
                 let mut offset = run.data_offset.expect("offset") as usize;
-                for entry in &run.entries {
+                for entry in run.samples.iter() {
                     let end = offset + entry.size.expect("size") as usize;
                     out.push(part.data[offset..end].to_vec());
                     offset = end;
@@ -165,7 +165,7 @@ fn assert_honest_parts(m: &Muxer) {
         let sum: u64 = video
             .trun
             .iter()
-            .flat_map(|r| &r.entries)
+            .flat_map(|r| r.samples.iter())
             .map(|e| u64::from(e.duration.expect("duration")))
             .sum();
         let want = (part.duration.as_nanos() * 90_000 / 1_000_000_000) as u64;
@@ -462,7 +462,7 @@ fn video_spans(m: &Muxer, epoch: u64) -> Vec<(u64, u64)> {
             let length: u64 = video
                 .trun
                 .iter()
-                .flat_map(|r| &r.entries)
+                .flat_map(|r| r.samples.iter())
                 .map(|e| u64::from(e.duration.expect("duration")))
                 .sum();
             Some((base, base + length))
@@ -744,7 +744,7 @@ fn assert_continuous_audio_but_for(m: &Muxer, samples: u64) {
             base + audio
                 .trun
                 .iter()
-                .flat_map(|r| &r.entries)
+                .flat_map(|r| r.samples.iter())
                 .map(|e| u64::from(e.duration.expect("duration")))
                 .sum::<u64>(),
         );
@@ -856,7 +856,7 @@ fn assert_continuous_audio(m: &Muxer) {
         let length: u64 = audio
             .trun
             .iter()
-            .flat_map(|r| &r.entries)
+            .flat_map(|r| r.samples.iter())
             .map(|e| u64::from(e.duration.expect("duration")))
             .sum();
         if let Some(previous) = end {

@@ -76,7 +76,7 @@ fn audio_run(part: &Part) -> Option<(u64, Vec<u32>)> {
         traf.tfdt.as_ref().expect("tfdt").base_media_decode_time,
         traf.trun
             .iter()
-            .flat_map(|r| &r.entries)
+            .flat_map(|r| r.samples.iter())
             .map(|e| e.duration.expect("duration"))
             .collect(),
     ))
@@ -175,6 +175,7 @@ fn opus_init_has_an_opus_sample_entry_and_dops_set_by_rule() {
                     pre_skip: 0,
                     input_sample_rate: 48_000,
                     output_gain: 0,
+                    channel_mapping: None,
                 }
             );
             // The box itself, big-endian (encapsulation 4.3.2): size 19,
