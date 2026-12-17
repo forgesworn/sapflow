@@ -1,12 +1,14 @@
 //! Throughput of mixed FLV ingest including segment assembly and eviction.
 //! See docs/fmp4-kit.md for the dispatch adapter on earlier revisions.
-//! Run with `[variable|fixed] [seconds] [--cuts] [--owned]`. The first line gives
+//! Run with `[variable|fixed] [seconds] [--cuts] [--owned] [--budget]`. The first line gives
 //! profile, simulated seconds, sealed parts, closed window bytes, SHA-256
 //! of part IDs and payloads, then elapsed nanoseconds. Measure the optional
 //! keyframe latency distribution separately from the throughput runs.
+use sapflow_core::fragment::FragmentQuota;
 use sapflow_hls::{FlvIngest, MuxerConfig, muxer::Entry};
 use sha2::{Digest, Sha256};
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 const NOW: SystemTime = SystemTime::UNIX_EPOCH;
@@ -22,8 +24,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(variable: bool, owned: bool) -> Self {
-        let mut ingest = FlvIngest::new(MuxerConfig::default());
+    fn new(variable: bool, owned: bool, mut ingest: FlvIngest) -> Self {
         let config = [
             0x17, 0, 0, 0, 0, 1, 0x4d, 0x40, 0x0d, 0xff, 0xe1, 0, 25, 0x67, 0x4d, 0x40, 0x0d, 0xec,
             0xa0, 0xa0, 0xcf, 0xcf, 0x80, 0x88, 0, 0, 3, 0, 8, 0, 0, 3, 1, 0xe0, 0x78, 0xa1, 0x4c,
@@ -140,14 +141,27 @@ fn main() {
     assert!(matches!(profile.as_str(), "fixed" | "variable") && (1..=86_400).contains(&seconds));
     let mut cuts = None;
     let mut owned = false;
+    let mut budget = false;
     for arg in args {
         match arg.as_str() {
             "--cuts" => cuts = Some(Vec::with_capacity(seconds as usize)),
             "--owned" => owned = true,
+            "--budget" => budget = true,
             _ => panic!("unknown option {arg}"),
         }
     }
-    let mut feed = Feed::new(profile == "variable", owned);
+    // Use the same two pools as the RTMP server. Their limits are generous
+    // for this one synthetic stream so the comparison measures accounting.
+    let pools = budget.then(|| {
+        let pool = || Arc::new(FragmentQuota::new(64 * 1024 * 1024));
+        (pool(), pool())
+    });
+    let cfg = MuxerConfig::default();
+    let ingest = match &pools {
+        Some((live, kept)) => FlvIngest::with_fragment_budget(cfg, live.clone(), kept.clone()),
+        None => FlvIngest::new(cfg),
+    };
+    let mut feed = Feed::new(profile == "variable", owned, ingest);
     feed.advance(WARMUP, None);
     let start_id = feed.parts();
     let start = Instant::now();
@@ -155,6 +169,14 @@ fn main() {
     let elapsed = start.elapsed().as_nanos();
     let parts = feed.parts() - start_id;
     let (bytes, digest) = feed.verify();
+    if let Some((live, kept)) = pools {
+        assert!(
+            live.used() > 0 && kept.used() > 0,
+            "both pools must be active"
+        );
+        drop(feed);
+        assert_eq!((live.used(), kept.used()), (0, 0), "leaked fragment charge");
+    }
     println!("{profile} {seconds} {parts} {bytes} {digest} {elapsed}");
     if let Some(mut cuts) = cuts {
         assert_eq!(cuts.len(), seconds as usize);

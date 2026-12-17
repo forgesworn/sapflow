@@ -67,11 +67,17 @@ the message is available. To run this harness against f76e970, change the
 owned call to `self.ingest.video(ms, black_box(&data), NOW)` to reproduce
 the old dispatch. These tests omit socket I/O and chunk assembly.
 
+The comparison covers borrowed input, owned input and owned input with
+`--budget`. The last mode uses the server's `with_fragment_budget` path,
+with separate 64 MiB live and retention pools for one generated stream.
+It checks that both pools are in use after warm-up and that every charge
+is released when the stream drops. The limits are benchmark settings.
+
 ```sh
 cargo build --locked --release -p sapflow-hls --example mixed-ingest-bench
 target/release/examples/mixed-ingest-bench variable 1200
 target/release/examples/mixed-ingest-bench fixed 1200
-target/release/examples/mixed-ingest-bench variable 2400 --owned --cuts
+target/release/examples/mixed-ingest-bench variable 2400 --owned --budget --cuts
 cargo build --locked --release -p sapflow
 python3 -B scripts/check-mixed-rtmp.py target/release/sapflow --rate 44100
 python3 -B scripts/check-mixed-rtmp.py target/release/sapflow --rate 48000
@@ -116,8 +122,8 @@ python3 -B scripts/compare-mixed-ingest.py path/to/baseline path/to/candidate \
   --seconds 2400 --pairs 16
 ```
 
-The script alternates the run order, checks retained output across both
-dispatch methods and reports the median of each per-run metric. It measures
+The script alternates the run order, checks retained output across all
+three modes and reports the median of each per-run metric. It measures
 throughput and cut latency in separate processes. Timings are observations.
 A different part count, byte count or digest fails the comparison.
 
@@ -139,8 +145,8 @@ matched its five parts and was present in the recording.
 
 Two Linux x86-64 runs compared f76e970 with the changes in 4d604b6 on
 Ubuntu 24.04 and Rust 1.94.1. Each used 16 alternating pairs per profile
-and mode at 2,400 simulated seconds. The table covers the owned RTMP
-dispatch path. The hosts differed in speed, so compare within each pair
+and mode at 2,400 simulated seconds. The table covers owned RTMP dispatch
+without fragment quotas. The hosts differed in speed, so compare within each pair
 of builds. Retained output matched across both APIs and all runs.
 
 | Run | Sizes | µs/part | Keyframe p50 µs | Keyframe p99 µs | p99 wins |
@@ -152,3 +158,9 @@ of builds. Retained output matched across both APIs and all runs.
 
 Every owned throughput pair improved. Fixed-size p99 moved in both
 directions. These results cover generated in-process workloads only.
+
+A [cross-platform repeat](https://github.com/forgesworn/sapflow/actions/runs/49936896265)
+at 8dc0232 used the same unbudgeted dispatch. Arm64 reduced time per part
+by 16.2% for variable sizes and 13.5% for fixed sizes. Variable p99 fell
+9.0%, while fixed p99 rose 6.2%. On x86-64, time per part fell 14.0%
+and 15.2% respectively. Variable p99 fell 2.8% and fixed p99 rose 4.3%.

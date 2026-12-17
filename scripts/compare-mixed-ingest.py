@@ -5,10 +5,8 @@ import statistics
 import subprocess
 
 
-def measure(binary, profile, seconds, owned, cuts):
-    command = [binary, profile, str(seconds)]
-    if owned:
-        command.append("--owned")
+def measure(binary, profile, seconds, flags, cuts):
+    command = [binary, profile, str(seconds), *flags]
     if cuts:
         command.append("--cuts")
     output = subprocess.check_output(command, text=True, timeout=60).splitlines()
@@ -28,13 +26,13 @@ def measure(binary, profile, seconds, owned, cuts):
 def compare(binaries, profile, seconds, pairs):
     # The sealed window must also agree between owned and borrowed dispatch.
     expected = None
-    for owned in (True, False):
-        mode = "owned" if owned else "borrowed"
+    modes = (("budgeted", ("--owned", "--budget")), ("owned", ("--owned",)), ("borrowed", ()))
+    for mode, flags in modes:
         for cuts in (False, True):
             results = [[], []]
             for pair in range(pairs):
                 for index in ((0, 1) if pair % 2 == 0 else (1, 0)):
-                    proof, scores = measure(binaries[index], profile, seconds, owned, cuts)
+                    proof, scores = measure(binaries[index], profile, seconds, flags, cuts)
                     if expected is None:
                         expected = proof
                     if proof != expected:
