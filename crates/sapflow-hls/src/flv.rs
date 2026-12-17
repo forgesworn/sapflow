@@ -3,9 +3,10 @@
 //! The RTMP session itself is the server's business; this is the media part:
 //! the AVC and AAC tag headers (a few bytes each) and their sequence headers.
 
+use std::borrow::Cow;
 use std::time::SystemTime;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 
 use crate::TrackSet;
 use crate::codec::{self, AacConfig};
@@ -30,6 +31,7 @@ pub struct FlvIngest {
     audio_only_asc_compatible: Option<bool>,
     mixed_lc: bool,
     lead: Option<(i64, Bytes)>,
+    keyframe: BytesMut,
 }
 
 impl FlvIngest {
@@ -84,6 +86,7 @@ impl FlvIngest {
             audio_only_asc_compatible: None,
             mixed_lc: false,
             lead: None,
+            keyframe: BytesMut::new(),
         }
     }
 
@@ -114,6 +117,7 @@ impl FlvIngest {
     /// connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {
         self.lead = None;
+        self.keyframe = BytesMut::new();
         self.es.take_muxer()
     }
 
@@ -150,10 +154,30 @@ impl FlvIngest {
 
     /// A video tag body. Only AVC is accepted.
     pub fn video(&mut self, ms: u32, tag: &[u8], now: SystemTime) -> Result<Update, IngestError> {
+        self.video_tag(ms, Cow::Borrowed(tag), now)
+    }
+
+    /// Like [Self::video], taking ownership of a complete RTMP message.
+    /// Compact AVC messages already in MP4 form keep their payload in place.
+    pub fn video_owned(
+        &mut self,
+        ms: u32,
+        tag: Vec<u8>,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
+        self.video_tag(ms, Cow::Owned(tag), now)
+    }
+
+    fn video_tag(
+        &mut self,
+        ms: u32,
+        tag: Cow<'_, [u8]>,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
         if self.es.declared_tracks() == Some(TrackSet::AudioOnly) {
             return Err(IngestError::TrackConflict);
         }
-        let [head, packet_type, c0, c1, c2, body @ ..] = tag else {
+        let [head, packet_type, c0, c1, c2, body @ ..] = tag.as_ref() else {
             return Ok(Update::default());
         };
         if head & 0x0f != CODEC_AVC {
@@ -173,11 +197,8 @@ impl FlvIngest {
                 let raw = (u32::from(*c0) << 16) | (u32::from(*c1) << 8) | u32::from(*c2);
                 let cts = i64::from(((raw << 8) as i32) >> 8) * 90;
                 let (idr, update) =
-                    if let Some(idr) = codec::single_avcc_slice(body, self.nal_length_size) {
-                        let data = self
-                            .es
-                            .muxer_mut()
-                            .map_or_else(|| Bytes::copy_from_slice(body), |m| m.copy_sample(body));
+                    if let Some(idr) = codec::direct_avcc(body, self.nal_length_size) {
+                        let data = self.direct_payload(tag, idr);
                         (idr, self.es.video_sample(t, t + cts, idr, data, now)?)
                     } else {
                         let au = codec::access_unit_avcc(body, self.nal_length_size);
@@ -201,6 +222,34 @@ impl FlvIngest {
             }
             _ => Ok(Update::default()),
         }
+    }
+
+    // Called only after validating the five-byte FLV header and the AVC
+    // body. Avoid pinning unused capacity supplied by an arbitrary caller.
+    fn direct_payload(&mut self, tag: Cow<'_, [u8]>, idr: bool) -> Bytes {
+        let tag = match tag {
+            Cow::Owned(data) if data.capacity() == data.len() => {
+                // Advance the sole handle. Slicing it would briefly share
+                // ownership and allocate a reference count for every tag.
+                let mut payload = Bytes::from(data);
+                payload.advance(5);
+                return payload;
+            }
+            other => other,
+        };
+        let body = &tag[5..];
+        // Borrowed keyframes exceed the small packet buffers. Keep one
+        // bounded workspace and rewind only after the last alias is gone.
+        if idr && (16 * 1024 + 1..=128 * 1024).contains(&body.len()) {
+            if !self.keyframe.try_reclaim(body.len()) {
+                self.keyframe = BytesMut::with_capacity(body.len().next_power_of_two());
+            }
+            self.keyframe.extend_from_slice(body);
+            return self.keyframe.split().freeze();
+        }
+        self.es
+            .muxer_mut()
+            .map_or_else(|| Bytes::copy_from_slice(body), |m| m.copy_sample(body))
     }
 
     /// AAC media with explicit caller wall time and playlist/recording updates.

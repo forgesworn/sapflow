@@ -175,22 +175,37 @@ pub fn access_unit(annexb: &[u8]) -> AccessUnit {
     au
 }
 
-/// A complete four-byte-prefixed slice already has the required wire form.
-/// Leave parameter sets, filtering, multiple NAL units and short or invalid
-/// lengths to the normal converter.
-pub(crate) fn single_avcc_slice(data: &[u8], length_size: usize) -> Option<bool> {
-    if length_size != 4 || !(5..=MAX_NAL + 4).contains(&data.len()) {
+/// A complete run of four-byte-prefixed slices and SEI can be kept as
+/// supplied. Leave filtering, parameter sets and malformed tails to the
+/// normal converter. Bound the speculative scan on fragmented input.
+pub(crate) fn direct_avcc(mut data: &[u8], length_size: usize) -> Option<bool> {
+    if length_size != 4 {
         return None;
     }
-    let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
-    if len != data.len() - 4 {
-        return None;
+    let mut idr = false;
+    let mut slice = false;
+    for _ in 0..32 {
+        let (prefix, rest) = data.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*prefix) as usize;
+        if len == 0 || len > MAX_NAL {
+            return None;
+        }
+        let (nal, tail) = rest.split_at_checked(len)?;
+        match nal[0] & 0x1f {
+            1 => slice = true,
+            5 => {
+                slice = true;
+                idr = true;
+            }
+            6 => {}
+            _ => return None,
+        }
+        if tail.is_empty() {
+            return slice.then_some(idr);
+        }
+        data = tail;
     }
-    match data[4] & 0x1f {
-        1 => Some(false),
-        5 => Some(true),
-        _ => None,
-    }
+    None
 }
 
 /// Converts a length-prefixed access unit (FLV/MP4 style, `length_size`
@@ -731,20 +746,39 @@ mod tests {
     fn direct_avcc_path_accepts_only_complete_unmodified_slices() {
         for header in 0..=255 {
             let data = [0, 0, 0, 2, header, 7];
-            let direct = single_avcc_slice(&data, 4);
+            let direct = direct_avcc(&data, 4);
             assert_eq!(direct.is_some(), matches!(header & 0x1f, 1 | 5));
             if let Some(idr) = direct {
                 let converted = access_unit_avcc(&data, 4);
                 assert_eq!(converted.idr, idr);
                 assert_eq!(converted.data, data);
             }
-            assert!(single_avcc_slice(&data, 2).is_none());
-            assert!(single_avcc_slice(&data[..5], 4).is_none());
-            assert!(single_avcc_slice(&[data, data].concat(), 4).is_none());
+            assert!(direct_avcc(&data, 2).is_none());
+            assert!(direct_avcc(&data[..5], 4).is_none());
+            assert_eq!(direct_avcc(&[data, data].concat(), 4), direct);
         }
         let mut oversized = vec![0x65; MAX_NAL + 5];
         oversized[..4].copy_from_slice(&(MAX_NAL as u32 + 1).to_be_bytes());
-        assert!(single_avcc_slice(&oversized, 4).is_none());
+        assert!(direct_avcc(&oversized, 4).is_none());
+    }
+
+    #[test]
+    fn direct_avcc_preserves_multislice_units_and_rejects_partial_tails() {
+        let mut data = vec![0, 0, 0, 2, 0x06, 42, 0, 0, 0, 1, 0x41, 0, 0, 0, 1, 0x65];
+        assert_eq!(direct_avcc(&data, 4), Some(true));
+        let normal = access_unit_avcc(&data, 4);
+        assert_eq!(normal.data, data);
+        assert!(normal.idr);
+        for stop in 12..data.len() {
+            assert!(direct_avcc(&data[..stop], 4).is_none());
+        }
+        for header in [7, 8, 9, 10, 11, 12] {
+            data[4] = header;
+            assert!(direct_avcc(&data, 4).is_none());
+        }
+        let long = [0, 0, 0, 1, 0x65].repeat(33);
+        assert_eq!(direct_avcc(&long, 4), None);
+        assert_eq!(access_unit_avcc(&long, 4).data, long);
     }
 
     #[test]

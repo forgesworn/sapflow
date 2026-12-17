@@ -34,6 +34,11 @@ Notes for the release after 0.2.0-rc.1.
 
 ## sapflow-hls
 
+- The RTMP server passes owned AVC messages to `FlvIngest::video_owned`.
+  Compact, correctly framed slices can keep their original memory until
+  the part closes. The existing `video` entry point still accepts borrowed
+  tags and reuses up to 128 KiB for large keyframes.
+
 - [fmp4-kit](../fmp4-kit.md) writes live and recorded MP4. The muxer
   reuses sample storage and retains exact allocation accounting.
   The new opt-in `fmp4::encode_live_part` shares mixed payloads. The low-level

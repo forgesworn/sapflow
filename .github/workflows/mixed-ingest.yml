@@ -1,0 +1,60 @@
+name: Mixed ingest comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Exact ancestor commit to compare against
+        type: string
+        required: true
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mixed-ingest.yml
+      - crates/sapflow-hls/examples/mixed-ingest-bench.rs
+      - scripts/compare-mixed-ingest.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      BASELINE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build both revisions with the same workload
+        shell: bash
+        run: |
+          [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA"
+          rustup toolchain install --profile minimal
+          rustc -Vv
+          example=crates/sapflow-hls/examples/mixed-ingest-bench.rs
+          cp "$example" "$RUNNER_TEMP/bench.rs"
+          git switch --detach "$BASELINE"
+          git ls-files --error-unmatch "$example"
+          cp "$RUNNER_TEMP/bench.rs" "$example"
+          if ! grep -q 'pub fn video_owned(' crates/sapflow-hls/src/flv.rs; then
+            # Prior to video_owned the RTMP adapter borrowed a complete message.
+            sed -i 's/video_owned(ms, black_box(data), NOW)/video(ms, black_box(\&data), NOW)/' "$example"
+          fi
+          cargo build --locked --release -p sapflow-hls --example mixed-ingest-bench
+          cp target/release/examples/mixed-ingest-bench "$RUNNER_TEMP/baseline"
+          git restore -- "$example"
+          git switch --detach "$GITHUB_SHA"
+          cargo build --locked --release -p sapflow-hls --example mixed-ingest-bench
+      - name: Verify output and report paired timings
+        run: |
+          python3 -Bu scripts/compare-mixed-ingest.py "$RUNNER_TEMP/baseline" \
+            target/release/examples/mixed-ingest-bench

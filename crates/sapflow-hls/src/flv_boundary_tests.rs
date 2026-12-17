@@ -195,3 +195,93 @@ fn nonstandard_aac_headers_never_shift_the_first_picture() {
         assert_eq!(packets(&ing, AUDIO_TRACK)[0].2, 1);
     }
 }
+
+#[test]
+fn compact_tags_transfer_ownership_and_spare_capacity_stays_out_of_the_muxer() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    let compact = vec![0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 42];
+    let body_ptr = compact[5..].as_ptr();
+    let bytes = ing.direct_payload(Cow::Owned(compact), true);
+    assert_eq!(bytes.as_ptr(), body_ptr);
+    assert_eq!(&bytes[..], &[0, 0, 0, 2, 0x65, 42]);
+
+    let mut oversized = Vec::with_capacity(1024 * 1024);
+    oversized.extend_from_slice(&[0x17, 1, 0, 0, 0]);
+    oversized.extend_from_slice(&bytes);
+    let oversized_ptr = oversized[5..].as_ptr();
+    let copied = ing.direct_payload(Cow::Owned(oversized), true);
+    assert_ne!(copied.as_ptr(), oversized_ptr);
+    assert_eq!(copied, bytes);
+    assert_eq!(ing.keyframe.capacity(), 0);
+}
+
+#[test]
+fn borrowed_keyframes_reuse_only_released_storage() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    let mut tag = vec![1; 5 + 90_000];
+    let first = ing.direct_payload(Cow::Borrowed(&tag), true);
+    let ptr = first.as_ptr();
+    drop(first);
+    tag[5] = 2;
+    let held = ing.direct_payload(Cow::Borrowed(&tag), true);
+    assert_eq!(ptr, held.as_ptr());
+    tag[5] = 3;
+    let next = ing.direct_payload(Cow::Borrowed(&tag), true);
+    assert_ne!(held.as_ptr(), next.as_ptr());
+    assert_eq!(held[0], 2);
+    assert_eq!(next[0], 3);
+    ing.take_muxer();
+    assert_eq!(ing.keyframe.capacity(), 0);
+    let huge = vec![4; 5 + 128 * 1024 + 1];
+    assert_eq!(
+        ing.direct_payload(Cow::Borrowed(&huge), true).len(),
+        huge.len() - 5
+    );
+    assert_eq!(ing.keyframe.capacity(), 0);
+    assert_eq!(next[0], 3);
+}
+
+#[test]
+fn owned_avc_and_borrowed_avc_seal_identical_mixed_parts() {
+    let mut owned = FlvIngest::new(MuxerConfig::default());
+    let mut borrowed = FlvIngest::new(MuxerConfig::default());
+    for feed in [&mut owned, &mut borrowed] {
+        setup(feed, &[0x11, 0x88]);
+    }
+    for frame in 0..60 {
+        let ms = frame * 1000 / 30;
+        let tag = if frame % 30 == 0 {
+            vec![
+                0x17, 1, 0, 0, 0, 0, 0, 0, 1, 6, 0, 0, 0, 2, 0x65, 1, 0, 0, 0, 2, 0x65, 2,
+            ]
+        } else if frame % 3 == 0 {
+            // AUD requires the normal converter. Drop the incomplete tail.
+            vec![
+                0x27, 1, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0, 2, 0x41, 3, 0, 0, 0, 5, 0x41,
+            ]
+        } else {
+            vec![0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 4]
+        };
+        for feed in [&mut owned, &mut borrowed] {
+            feed.audio_at(ms, &[0xaf, 1, frame as u8], NOW)
+                .expect("audio");
+        }
+        let update = borrowed.video(ms, &tag, NOW).expect("borrowed");
+        assert_eq!(owned.video_owned(ms, tag, NOW).expect("owned"), update);
+    }
+    for feed in [&mut owned, &mut borrowed] {
+        assert!(feed.muxer_mut().expect("started").interrupt(NOW).segment);
+    }
+    let a = owned.muxer().expect("started");
+    let b = borrowed.muxer().expect("started");
+    assert_eq!(a.next_part_id(), b.next_part_id());
+    assert!(a.next_part_id() > 1);
+    for id in 0..a.next_part_id() {
+        let (crate::PartLookup::Found(left), crate::PartLookup::Found(right)) =
+            (a.part(id), b.part(id))
+        else {
+            panic!("missing mixed part")
+        };
+        assert_eq!(left.data, right.data);
+    }
+}
