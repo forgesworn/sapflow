@@ -715,6 +715,19 @@ impl EsIngest {
         }
     }
 
+    /// Allow a one-second keyframe request to land a little early, for
+    /// example on the preceding frame of a browser capture. Otherwise
+    /// waiting for the next sync sample can double the segment duration.
+    /// Leave other cadences, custom minima and existing muxers alone.
+    pub fn set_keyframe_interval_hint(&mut self, interval: std::time::Duration) {
+        if self.muxer.is_none()
+            && interval == std::time::Duration::from_secs(1)
+            && self.cfg.segment_min == interval
+        {
+            self.cfg.segment_min = std::time::Duration::from_millis(900);
+        }
+    }
+
     /// Parameter sets from out of band (RTMP's sequence header) or in band.
     /// The latest of each is kept; a change takes effect at the next IDR,
     /// as a new codec epoch ([`EsIngest::video`]).

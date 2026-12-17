@@ -1006,6 +1006,11 @@ Browsers send a keyframe when asked, not on a schedule. `TargetDuration` and
 - It then asks for a keyframe every `SAPFLOW_WHIP_KEYFRAME_INTERVAL`
   (proposed 2 s), sending PLI (or FIR where only FIR is negotiated). That keeps
   segments near the target that was fixed from the first one.
+- With a one-second request interval, a new WHIP video muxer uses a
+  900 ms segment minimum with the usual 10 ms tolerance. A browser keyframe
+  just before one second can then close the segment instead of making
+  viewers wait for the next keyframe. Audio-only sessions, resumed muxers
+  and other request intervals keep their existing minimum.
 - A sender may not act on keyframe requests. OBS 32 does not: in A3.10 its
   keyframes followed its own interval whether Sapflow asked every 2 s or
   not at all. OBS's offer has no `ccm fir`, so only PLI is used with it.
