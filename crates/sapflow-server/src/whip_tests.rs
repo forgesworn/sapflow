@@ -1007,6 +1007,7 @@ fn video_only(offer: &str) -> String {
 }
 
 const AUDIO_ONLY: Setup = Setup {
+    keyframe_interval: None,
     video: false,
     audio: true,
     panic_hooks: false,
@@ -1245,10 +1246,62 @@ fn dropped_for_room() -> Run {
 }
 
 const VIDEO_ONLY: Setup = Setup {
+    keyframe_interval: None,
     video: true,
     audio: false,
     panic_hooks: false,
 };
+
+#[test]
+fn one_second_video_accepts_an_early_sync_sample() {
+    use sapflow_hls::{EsIngest, MuxerConfig, muxer::LEADING_GAPS};
+    for (seconds, minimum_ms, next_sync, cut) in [
+        (Some(1), 1000, 24, true), // 960 ms at 25 fps
+        (Some(1), 1000, 20, false),
+        (Some(1), 1200, 24, false),
+        (Some(2), 1000, 24, false),
+        (None, 1000, 24, false),
+        (None, 1000, 25, true),
+    ] {
+        let mut source = Source::Es(Box::new(EsIngest::new(MuxerConfig {
+            segment_min: Duration::from_millis(minimum_ms),
+            ..MuxerConfig::default()
+        })));
+        let setup = Setup {
+            keyframe_interval: seconds.map(Duration::from_secs),
+            ..VIDEO_ONLY
+        };
+        let now = SystemTime::UNIX_EPOCH;
+        configure(&mut source, setup, now).expect("video setup");
+        for n in 0..=next_sync {
+            let Media::Video { au, .. } = frame(if n == next_sync { 25 } else { n }, SPS_WIDE)
+            else {
+                unreachable!()
+            };
+            feed_item(
+                &mut source,
+                Item::Video {
+                    pts: n * 3600,
+                    au,
+                    received: 0,
+                },
+                now,
+            )
+            .expect("fixture access unit");
+        }
+        let Source::Es(es) = source else {
+            unreachable!()
+        };
+        assert_eq!(
+            es.muxer()
+                .expect("video muxer")
+                .segment(LEADING_GAPS)
+                .is_some(),
+            cut,
+            "{seconds:?} {minimum_ms} {next_sync}"
+        );
+    }
+}
 
 /// Each path marks the recording through the server, and the muxer alone,
 /// given the same access units and audio, does not.

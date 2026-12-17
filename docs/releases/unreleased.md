@@ -184,6 +184,10 @@ Notes for the release after 0.2.0-rc.1.
 
 ## sapflow
 
+- WHIP video with a one-second keyframe request interval can now close
+  a segment on a slightly early keyframe, reducing waits for live viewers.
+  The default two-second request interval is unchanged.
+
 - The health callback gains `transportDropped` for an SRT publisher: the
   packets the receiver has given up on since the connection began. Until
   now that count was logged only when the connection closed, so an encoder

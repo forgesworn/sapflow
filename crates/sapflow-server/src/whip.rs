@@ -1896,6 +1896,7 @@ async fn publish(
     let setup = Setup {
         video: negotiated.video.is_some(),
         audio: negotiated.audio.is_some(),
+        keyframe_interval: whip.config.keyframe_interval,
         #[cfg(test)]
         panic_hooks: whip.panic_hooks.load(Ordering::Relaxed),
     };
@@ -1968,6 +1969,7 @@ async fn publish(
 #[derive(Debug, Clone, Copy)]
 struct Setup {
     video: bool,
+    keyframe_interval: Option<Duration>,
     audio: bool,
     /// Test builds only: whether the ingest's panic hook is on
     /// ([`injected`]).
@@ -1987,6 +1989,9 @@ fn configure(source: &mut Source, setup: Setup, now: SystemTime) -> Result<Updat
     match (setup.video, setup.audio) {
         (true, audio) => {
             es.set_expect_audio(audio);
+            if let Some(interval) = setup.keyframe_interval {
+                es.set_keyframe_interval_hint(interval);
+            }
             Ok(Update::default())
         }
         (false, true) => es.declare_tracks(TrackSet::AudioOnly, now),
