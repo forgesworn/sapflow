@@ -316,19 +316,73 @@ fn aac_ingest() -> EsIngest {
     es
 }
 
+// The trun itself must meet the 85% floor, even if sound from the
+// preceding picture part plays across the start of this part.
+fn assert_real_aac_parts(m: &Muxer, rate: u32, first_sample: u64, expected_end: u64) {
+    let target = m.part_target().as_millis() as u64 * u64::from(rate);
+    let mut end = first_sample;
+    for entry in m.entries() {
+        let crate::muxer::Entry::Segment(segment) = entry else {
+            continue;
+        };
+        for (i, p) in segment.parts.iter().enumerate() {
+            let moof = Moof::decode(&mut p.data.as_ref()).expect("moof");
+            let Some(traf) = moof.traf.iter().find(|t| t.tfhd.track_id == AUDIO_TRACK) else {
+                continue;
+            };
+            assert_eq!(
+                traf.tfdt
+                    .as_ref()
+                    .expect("AAC clock")
+                    .base_media_decode_time,
+                end
+            );
+            let samples: u64 = traf
+                .trun
+                .iter()
+                .flat_map(|tr| tr.samples.iter())
+                .map(|s| u64::from(s.duration.expect("audio duration")))
+                .sum();
+            end += samples;
+            if m.part_tracks(p.id) != Some(TrackSet::AudioOnly) {
+                continue;
+            }
+            assert!(p.independent);
+            assert!(samples > 0 && samples * 1000 <= target);
+            if i + 1 < segment.parts.len() {
+                assert!(
+                    samples * 100_000 >= target * 85,
+                    "{rate} Hz, {} real samples below 85% of {:?}, advertised {:?}",
+                    samples,
+                    m.part_target(),
+                    p.duration
+                );
+            }
+        }
+    }
+    assert_eq!(end, expected_end);
+}
+
 // Every offset of the first AAC frame within its 1024-sample period,
 // including all phases reached by clocks starting together at zero.
 #[test]
 fn transport_phase_sweep_keeps_complete_audio_after_the_picture() {
     for (fps, rate, index, part_ms, concert) in [
+        (60, 64_000, 2, 50, false),
+        (60, 32_000, 5, 85, false),
+        (50, 44_100, 4, 100, false),
         (60, 44_100, 4, 100, false),
         (60, 44_100, 4, 100, true),
         (60, 48_000, 3, 100, false),
+        (30, 16_000, 8, 200, false),
         (30, 16_000, 8, 200, true),
         (30, 22_050, 7, 200, false),
         (30, 24_000, 6, 200, false),
+        (30, 24_000, 6, 200, true),
         (30, 44_100, 4, 200, false),
+        (30, 44_100, 4, 200, true),
         (30, 48_000, 3, 200, false),
+        (30, 48_000, 3, 200, true),
     ] {
         let cfg = MuxerConfig {
             part_min: Duration::from_millis(part_ms),
@@ -359,6 +413,10 @@ fn transport_phase_sweep_keeps_complete_audio_after_the_picture() {
                 }
                 m.push_audio(at, Bytes::from_static(b"a"))
                     .expect("AAC unit");
+                if concert && i == fps + 6 {
+                    m.hold_next_gap();
+                    m.advance_concert_audio().expect("live hold");
+                }
             }
             let mut watch = Watch::default();
             watch.step(Some(&m));
@@ -371,6 +429,7 @@ fn transport_phase_sweep_keeps_complete_audio_after_the_picture() {
             );
             watch.step(Some(&m));
             assert_honest_parts(&m);
+            assert_real_aac_parts(&m, rate, phase, phase + count * 1024);
             assert_runs_end_with_their_media(&m);
         }
     }
@@ -381,6 +440,7 @@ fn transport_phase_sweep_keeps_complete_audio_after_the_picture() {
 #[test]
 fn transport_straddler_keeps_the_audio_tail_and_recording_clock() {
     for (fps, rate, index, pictures, count, missing) in [
+        (30, 16_000, 8, 36, 50, None),
         (30, 22_050, 7, 42, 70, None),
         (30, 24_000, 6, 36, 81, None),
         (30, 48_000, 3, 36, 161, Some(57)),
@@ -443,6 +503,7 @@ fn transport_straddler_keeps_the_audio_tail_and_recording_clock() {
             expected.push(b"new".to_vec());
             assert_eq!(track_samples(&m, AUDIO_TRACK), expected);
             assert_honest_parts(&m);
+            assert_real_aac_parts(&m, rate, 0, (count + 1) * 1024);
             assert_runs_end_with_their_media(&m);
             playlist::RuleCheck::default()
                 .check(&playlist::media(&m, "p"))
