@@ -1449,7 +1449,14 @@ impl TsIngest {
         } else if failed {
             Ok(())
         } else {
-            self.drain(now, true)
+            self.drain(now, true).and_then(|()| {
+                // EOF also ends a lead whose last AAC precedes the IDR.
+                // Only an established timeline can seal a lone IDR.
+                if !self.early_audio.is_empty() && self.es.muxer().is_some_and(Muxer::has_content) {
+                    self.admit_early_audio(now)?;
+                }
+                Ok(())
+            })
         };
         let program = self.program();
         let missing_declared_audio = self.es.origin.is_none()
@@ -1874,22 +1881,44 @@ impl TsIngest {
         self.waiting_keyframe = false;
         let up = self.startup_video(dts, pts, au, now)?;
         self.pending.merge(up);
-        if !self.early_audio.is_empty() && self.es.origin.is_some() {
-            self.admit_early_audio(now)?;
+        if let (Some(origin), Some(&(last, _))) = (self.es.origin, self.early_audio.back()) {
+            if last >= origin {
+                self.admit_early_audio(now)?;
+            } else {
+                // An interleaved picture does not complete the AAC lead.
+                // Hold further pictures until the whole prefix is known.
+                if !self.startup_replaying {
+                    self.startup_replaying = true;
+                    self.startup_has_successor = false;
+                    self.startup_now = Some(now);
+                }
+                while self
+                    .early_audio
+                    .front()
+                    .is_some_and(|(at, _)| dts.saturating_sub(*at) > STARTUP_AUDIO_TICKS)
+                {
+                    self.early_audio.pop_front();
+                    self.pending.media_loss = true;
+                }
+            }
         }
         Ok(())
     }
 
-    fn queue_early_audio(&mut self, at: i64, config: AacConfig, payload: &[u8]) {
+    fn contiguous_early_audio(&self, at: i64, config: AacConfig) -> bool {
         let rate = i64::from(config.sample_rate.max(1));
         let ticks = i64::from(AAC_FRAME_SAMPLES) * 90_000;
         let lo = ticks / rate;
         let hi = (ticks + rate - 1) / rate;
-        if self
-            .early_audio
+        // A PES timestamp and an elapsed-sample calculation can round
+        // to adjacent ticks. Keep the real PTS and reject larger jumps.
+        self.early_audio
             .back()
-            .is_some_and(|(prior, _)| !(lo..=hi).contains(&at.saturating_sub(*prior)))
-        {
+            .is_none_or(|(prior, _)| (lo - 1..=hi + 1).contains(&at.saturating_sub(*prior)))
+    }
+
+    fn queue_early_audio(&mut self, at: i64, config: AacConfig, payload: &[u8]) {
+        if !self.contiguous_early_audio(at, config) {
             self.pending.media_loss = true;
             self.early_audio.clear();
         }
@@ -1986,6 +2015,18 @@ impl TsIngest {
                     .checked_add(i64::try_from(offset).map_err(|_| IngestError::InvalidTimestamp)?)
                     .ok_or(IngestError::InvalidTimestamp)?;
                 if self.startup_replaying {
+                    // All leading frames (including earlier PESs) share one
+                    // clock shift. Admit them once, before projecting the
+                    // first non-negative frame against the combined budget.
+                    if !self.early_audio.is_empty()
+                        && self.es.origin.is_some_and(|origin| timestamp >= origin)
+                    {
+                        if self.es.known_audio() != Some(config) {
+                            return Err(IngestError::InvalidAudio);
+                        }
+                        self.pending.media_loss |= !self.contiguous_early_audio(timestamp, config);
+                        self.admit_early_audio(now)?;
+                    }
                     let fits =
                         self.es
                             .origin
@@ -2009,8 +2050,9 @@ impl TsIngest {
                     && self.es.origin.is_none()
                 {
                     if self.es.known_audio().is_some_and(|old| old != config) {
-                        self.early_audio.clear();
-                        self.pending.media_loss = true;
+                        // The first ASC is immutable. Never stage a new
+                        // format under the previous initialisation.
+                        return Err(self.refuse_startup(IngestError::InvalidAudio));
                     }
                     self.es.audio_at(timestamp, config, &[], now)?;
                     self.queue_early_audio(timestamp, config, payload);
@@ -2021,15 +2063,18 @@ impl TsIngest {
                     // A full second of held video leaves no prefix budget.
                     // Report that packet rather than losing the entire GOP
                     // when the bounded catch-up audio reaches the last AU.
+                    if self.es.known_audio() != Some(config) {
+                        return Err(IngestError::InvalidAudio);
+                    }
                     if self.startup.back().is_some_and(|frame| {
                         frame.dts.saturating_sub(timestamp) > STARTUP_AUDIO_TICKS
-                    }) {
+                    }) || self.es.muxer().is_some_and(|m| m.audio_units().1 != 0)
+                    {
+                        // A late negative timestamp cannot reopen an
+                        // already admitted prefix or start another budget.
                         self.pending.media_loss = true;
-                    } else if self.es.known_audio() != Some(config) {
-                        return Err(IngestError::InvalidAudio);
                     } else {
                         self.queue_early_audio(timestamp, config, payload);
-                        self.admit_early_audio(now)?;
                     }
                 } else {
                     self.pending

@@ -1613,16 +1613,17 @@ impl Muxer {
         {
             return Ok(());
         }
-        let step = AAC_FRAME * 1000 / i64::from(rate) * 90;
-        let Some(last) = at.checked_sub(step).filter(|&t| t >= part.start_dts) else {
-            return Ok(());
-        };
-        if last
-            .checked_mul(i64::from(rate))
-            .ok_or(MuxError::Timestamp)?
-            / i64::from(VIDEO_TIMESCALE)
-            != prev.dts
-        {
+        let scale = i64::from(rate);
+        at.checked_mul(scale).ok_or(MuxError::Timestamp)?;
+        // Adjacent rounded timestamps can differ by either the floor
+        // or ceiling of the interval. Check against the actual previous
+        // sample, including any rebase of a published timeline.
+        let lo = AAC_FRAME * 1000 / scale;
+        let hi = (AAC_FRAME * 1000 + scale - 1) / scale;
+        if !(lo..=hi).any(|step| {
+            let last = at - step * 90;
+            last >= part.start_dts && last * scale / i64::from(VIDEO_TIMESCALE) == prev.dts
+        }) {
             return Ok(());
         }
         let bytes = payload
@@ -1829,6 +1830,21 @@ impl Muxer {
         Ok(update)
     }
 
+    /// Before any segment is served, the provisional audio lead belongs
+    /// solely to this attempt. Abandon the offset together with its data.
+    fn discard_unpublished_run(&mut self) {
+        debug_assert!(self.timing.is_none());
+        self.pending_video = None;
+        self.pending_audio = None;
+        self.placed_audio = None;
+        self.last_frame_ticks = None;
+        self.offset = 0;
+        self.audio_floor = 0;
+        self.learning.clear();
+        self.next_segment = None;
+        self.part = None;
+    }
+
     /// Ends the stream's current run at `end` (output time), dropping the
     /// frame there: a hole or jump of over `BREAK_GAP` before `next`, or a
     /// segment about to outrun the target duration. The open part and
@@ -1850,12 +1866,9 @@ impl Muxer {
             // Nothing is served before the first segment completes: start
             // over, so the targets come from a whole segment.
             tracing::warn!("timestamps broke before the first segment was complete; starting over");
-            self.learning.clear();
-            self.next_segment = None;
-            self.part = None;
-            self.pending_audio = None;
-            self.placed_audio = None;
-            self.last_frame_ticks = None;
+            let mut next = next;
+            next.dts = next.dts.saturating_sub(self.offset);
+            self.discard_unpublished_run();
             self.pending_video = next.sync.then_some(next);
             return Ok(Update::default());
         }
@@ -1943,6 +1956,15 @@ impl Muxer {
                 ..Update::default()
             };
         }
+        if self.timing.is_none() {
+            self.close_late_audio(false);
+            let media_loss = self.pending_video.is_none() && self.pending_audio.is_some();
+            self.discard_unpublished_run();
+            return Update {
+                media_loss,
+                ..Update::default()
+            };
+        }
         let Some(cur) = self.pending_video.take() else {
             self.close_late_audio(false);
             // Between a cut on a continuing clock and its keyframe: what
@@ -1962,20 +1984,6 @@ impl Muxer {
                 ..Update::default()
             };
         };
-        if self.timing.is_none() {
-            self.close_late_audio(false);
-            // Nothing was published. A retry starts on its own clock and
-            // must never inherit a held packet from this abandoned attempt.
-            self.pending_audio = None;
-            self.placed_audio = None;
-            self.last_frame_ticks = None;
-            self.offset = 0;
-            self.audio_floor = 0;
-            self.learning.clear();
-            self.next_segment = None;
-            self.part = None;
-            return Update::default();
-        }
         let continuing = next_dts
             .map(|next| next.saturating_add(self.offset))
             .filter(|&next| self.continues(cur.dts, next));

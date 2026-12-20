@@ -1175,3 +1175,166 @@ fn full_gop_before_aac_keeps_all_in_window_audio_and_reports_missing_lead() {
         .collect();
     assert_eq!(v5_fragment_samples(&ts, 2), expected);
 }
+
+#[test]
+fn startup_delayed_pes_keeps_contiguous_lead_across_interleaved_video() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let audio = v5_audio_block(60);
+    let first = v5_audio_block(1).len();
+    let second = v5_audio_block(2).len();
+    let third = v5_audio_block(3).len();
+    let split = [
+        (-5760, &audio[..first]),
+        (-3840, &audio[first..second]),
+        (-1920, &audio[second..third]),
+        (0, &audio[third..]),
+    ];
+    let whole = [(-5760, audio.as_slice())];
+    for (before, blocks) in [(0, &split[..]), (1, &split), (12, &split), (12, &whole)] {
+        let mut ts = declared().with_audio_lead();
+        for (index, (dts, pts, data)) in source.iter().take(31).enumerate() {
+            if index >= before
+                && let Some(&(delta, payload)) = blocks.get(index - before)
+            {
+                ts.on_audio((base + delta) as u64, payload, NOW)
+                    .expect("AAC block");
+            }
+            ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+                .expect("video");
+        }
+        assert!(!ts.pending.media_loss, "{before} pictures before AAC");
+        let actual = fragment_samples_with_lead(&ts, 2, 5760);
+        assert_eq!(actual.len(), 50);
+        for (index, (_, payload)) in codec::adts_frames(&audio).into_iter().take(50).enumerate() {
+            assert_eq!(actual[index].0, index as u64 * 1024);
+            assert_eq!(actual[index].1, payload);
+        }
+    }
+}
+
+#[test]
+fn startup_pes_tick_rounding_preserves_real_stamps_but_refuses_a_missing_frame() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let audio = v5_audio_block(60);
+    let first = v5_audio_block(1).len();
+    let second = v5_audio_block(2).len();
+    for delta in [-1, 1, 1920] {
+        let mut ts = declared().with_audio_lead();
+        ts.on_audio((base - 3840) as u64, &audio[..first], NOW)
+            .expect("first lead");
+        ts.on_audio((base - 1920 + delta) as u64, &audio[first..second], NOW)
+            .expect("second lead");
+        for (index, (dts, pts, data)) in source.iter().take(31).enumerate() {
+            ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+                .expect("video");
+            if index == 6 {
+                ts.on_audio((base + delta) as u64, &audio[second..], NOW)
+                    .expect("remaining AAC");
+            }
+        }
+        assert_eq!(ts.pending.media_loss, delta == 1920, "clock delta {delta}");
+        let skip = usize::from(delta == 1920);
+        let lead = if skip == 1 { 0 } else { 3840 };
+        let actual = fragment_samples_with_lead(&ts, 2, lead);
+        assert_eq!(actual.len(), 49 - skip * 2);
+        for (index, (_, payload)) in codec::adts_frames(&audio)
+            .into_iter()
+            .skip(skip)
+            .take(actual.len())
+            .enumerate()
+        {
+            let at = if index == 0 || skip == 1 {
+                index as i64 * 1920
+            } else {
+                index as i64 * 1920 + delta
+            };
+            assert_eq!(actual[index].0, at as u64 * 48_000 / 90_000);
+            assert_eq!(actual[index].1, payload);
+        }
+    }
+}
+
+#[test]
+fn startup_refuses_changed_adts_before_first_idr() {
+    let mut ts = declared().with_audio_lead();
+    let mut frame = v5_audio_block(1);
+    ts.on_audio(0, &frame, NOW).expect("48 kHz");
+    frame[2] = (frame[2] & 0xc3) | (4 << 2); // 44.1 kHz
+    assert_eq!(
+        ts.on_audio(1920, &frame, NOW),
+        Err(IngestError::InvalidAudio)
+    );
+    assert!(ts.early_audio.is_empty());
+    assert!(ts.muxer().is_none());
+    assert_eq!(ts.finish(NOW), Err(IngestError::InvalidAudio));
+}
+
+#[test]
+fn startup_missing_aac_across_idr_is_reported() {
+    let mut ts = declared().with_audio_lead();
+    let at = frames()[0].0 as u64;
+    frame(&mut ts, 0, NOW).expect("IDR");
+    let wire = v5_audio_block(1);
+    ts.on_audio(at - 1920, &wire, NOW).expect("lead");
+    assert!(!ts.pending.media_loss);
+    ts.on_audio(at + 1920, &wire, NOW)
+        .expect("first positive frame");
+    assert!(ts.pending.media_loss, "missing AAC at the IDR timestamp");
+}
+
+#[test]
+fn startup_delayed_lead_and_successor_share_one_byte_budget() {
+    let mut ts = declared().with_audio_lead();
+    let at = frames()[0].0 as u64;
+    frame(&mut ts, 0, NOW).expect("IDR");
+    let wire = v6_resource_adts(8184);
+    for n in (1..=6).rev() {
+        ts.on_audio(at - n * 1920, &wire, NOW)
+            .expect("bounded pre-roll");
+    }
+    assert_eq!(ts.early_audio.len(), 6);
+    for n in 0..2 {
+        ts.on_audio(at + n * 1920, &wire, NOW)
+            .expect("fitting successor");
+    }
+    assert!(ts.early_audio.is_empty());
+    assert_eq!(
+        ts.muxer().expect("staged AAC").staged_audio_for_test(),
+        (8 * 8184, 8, Some(7 * 1920))
+    );
+    ts.on_audio(at + 3840, &wire, NOW)
+        .expect("optional catch-up refused");
+    v6_audio_refusal_keeps_input_open(&mut ts);
+}
+
+#[test]
+fn startup_terminal_drain_retains_resumed_lead_without_positive_successor() {
+    let fixture = include_bytes!("../tests/fixtures/transport-loss-6s.ts");
+    let cfg = MuxerConfig::default();
+    let mut first = TsIngest::new(cfg).with_audio_lead();
+    first.push(fixture, NOW).expect("generated fixture");
+    first.finish(NOW).expect("end");
+    let muxer = first.take_muxer().expect("established timeline");
+    let (accepted, staged) = muxer.audio_units();
+    assert!(accepted > 0 && staged == 0);
+    let mut retry = TsIngest::resume(cfg, muxer).with_audio_lead();
+    retry
+        .es
+        .declare_tracks(TrackSet::AudioVideo, NOW)
+        .expect("A/V");
+    let source = source_frames(fixture);
+    let (dts, pts, data) = &source[0];
+    retry
+        .on_video(*pts as u64, Some(*dts as u64), data, NOW)
+        .expect("resumed IDR");
+    retry
+        .on_audio((*dts - 3840) as u64, &v5_audio_block(2), NOW)
+        .expect("resumed AAC");
+    assert!(!retry.finish(NOW).expect("final lead").media_loss);
+    assert_eq!(
+        retry.muxer().expect("retained").audio_units(),
+        (accepted + 2, 0)
+    );
+}

@@ -650,3 +650,137 @@ fn rtmp_lead_keeps_the_last_packet_when_idr_rounds_up_on_the_wire() {
         }
     }
 }
+
+#[test]
+fn startup_rtmp_rounded_idr_keeps_ceil_step_and_contiguous_receipts() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    setup(&mut ing, &[0x11, 0x90]);
+    for (marker, stamp) in [0, 21, 42].into_iter().enumerate() {
+        ing.audio_at(stamp, &[0xaf, 1, marker as u8], NOW)
+            .expect("AAC");
+        assert_eq!(ing.take_aac_receipts(), Some(0));
+    }
+    ing.video(65, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+        .expect("rounded IDR");
+    assert_eq!(ing.take_aac_receipts(), Some(0));
+    ing.audio_at(64, &[0xaf, 1, 3], NOW).expect("rounded AAC");
+    assert_eq!(ing.take_aac_receipts(), Some(0));
+    let mut sealed = 0;
+    for i in 1..61 {
+        let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
+        ing.video(
+            65 + (i * 1000 + 15) / 30,
+            &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, nal, i as u8],
+            NOW,
+        )
+        .expect("video");
+        sealed += ing.take_aac_receipts().expect("continuous receipts");
+    }
+    assert!(!ing.finish(NOW).media_loss);
+    sealed += ing.take_aac_receipts().expect("sealed receipts");
+    assert_eq!(sealed, 4);
+    assert_eq!(
+        packets(&ing, AUDIO_TRACK),
+        [
+            (0, 1008, 0),
+            (1008, 1008, 1),
+            (2016, 1056, 2),
+            (3072, 1024, 3)
+        ]
+    );
+    assert_eq!(packets(&ing, VIDEO_TRACK)[0].0, 65 * 90);
+}
+
+#[test]
+fn startup_rtmp_stale_or_duplicate_rounded_tail_disables_receipts() {
+    for (stamp, duplicate) in [(24, false), (23, true)] {
+        let mut ing = FlvIngest::new(MuxerConfig::default());
+        setup(&mut ing, &[0x11, 0x90]);
+        ing.audio_at(0, &[0xaf, 1, 0], NOW).expect("AAC");
+        ing.video(stamp, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+            .expect("IDR");
+        if duplicate {
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+            ing.audio_at(22, &[0xaf, 1, 1], NOW).expect("AAC");
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+            ing.audio_at(22, &[0xaf, 1, 2], NOW).expect("duplicate");
+        }
+        assert_eq!(ing.take_aac_receipts(), None);
+    }
+}
+
+#[test]
+fn startup_unpublished_non_idr_break_does_not_shift_retry() {
+    let cfg = MuxerConfig::default();
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &[0x11, 0x90]);
+    send(&mut first, 1, 1, 21);
+    first
+        .video(2000, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 1], NOW)
+        .expect("clock break");
+    first.finish(NOW);
+    let mut retry = FlvIngest::resume(cfg, first.take_muxer().expect("unpublished"));
+    setup(&mut retry, &[0x11, 0x90]);
+    send(&mut retry, 60, 95, 21);
+    retry.finish(NOW);
+    assert_eq!(packets(&retry, AUDIO_TRACK)[0].0, 0);
+    assert_eq!(packets(&retry, VIDEO_TRACK)[0].0, 21 * 90);
+}
+
+#[test]
+fn startup_rounded_resume_rebases_once_after_last_sealed_sample() {
+    let cfg = MuxerConfig::default();
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &[0x11, 0x90]);
+    send(&mut first, 60, 95, 21);
+    assert!(!first.finish(NOW).media_loss);
+    assert_eq!(first.take_aac_receipts(), Some(95));
+    let last = packets(&first, AUDIO_TRACK)[94];
+    let start = last.0 + u64::from(last.1);
+    let mut retry = FlvIngest::resume(cfg, first.take_muxer().expect("published"));
+    setup(&mut retry, &[0x11, 0x90]);
+    for (i, stamp) in [0, 21, 42].into_iter().enumerate() {
+        retry.audio(stamp, &[0xaf, 1, i as u8]).expect("lead");
+    }
+    retry
+        .video(65, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+        .expect("IDR");
+    retry.audio(64, &[0xaf, 1, 3]).expect("rounded successor");
+    assert_eq!(retry.take_aac_receipts(), Some(0));
+    assert!(!retry.finish(NOW).media_loss);
+    assert_eq!(retry.take_aac_receipts(), Some(4));
+    assert_eq!(
+        packets(&retry, VIDEO_TRACK)[60].0,
+        start * 90 / 48 + 65 * 90
+    );
+    assert_eq!(
+        &packets(&retry, AUDIO_TRACK)[95..],
+        &[
+            (start, 1008, 0),
+            (start + 1008, 1008, 1),
+            (start + 2016, 1056, 2),
+            (start + 3072, 1024, 3)
+        ]
+    );
+}
+
+#[test]
+fn startup_unproved_or_over_budget_rounded_lead_never_gets_a_receipt() {
+    for next in [None, Some(22), Some(23)] {
+        let mut ing = FlvIngest::new(MuxerConfig::default());
+        setup(&mut ing, &[0x11, 0x90]);
+        let mut tag = vec![0xaf, 1];
+        tag.resize(MAX_LEAD_BYTES + 2, 7);
+        ing.audio_at(0, &tag, NOW).expect("full lead");
+        ing.video(23, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+            .expect("IDR");
+        assert_eq!(ing.take_aac_receipts(), Some(0));
+        if let Some(at) = next {
+            ing.audio_at(at, &[0xaf, 1, 1], NOW).expect("next frame");
+            assert_eq!(ing.take_aac_receipts(), None);
+        }
+        ing.finish(NOW);
+        assert!(ing.lead.is_empty());
+        assert_eq!(ing.take_aac_receipts(), None);
+    }
+}

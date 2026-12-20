@@ -33,6 +33,9 @@ pub struct FlvIngest {
     audio_only_asc_compatible: Option<bool>,
     mixed_lc: bool,
     lead: VecDeque<(i64, Bytes)>,
+    /// A borderline stale lead is provisional until the next AAC proves
+    /// the IDR rounded one millisecond past that frame.
+    rounded_idr: Option<(i64, SystemTime)>,
     keyframe: BytesMut,
     /// Nonempty raw AAC units offered, including those still provisional.
     /// Both counters start at the previous connection's sealed audio count.
@@ -92,6 +95,7 @@ impl FlvIngest {
             audio_only_asc_compatible: None,
             mixed_lc: false,
             lead: VecDeque::new(),
+            rounded_idr: None,
             keyframe: BytesMut::new(),
             offered: Some(0),
             acknowledged: 0,
@@ -127,6 +131,7 @@ impl FlvIngest {
     /// Removes and returns the muxer, for [`FlvIngest::resume`] on a later
     /// connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {
+        self.rounded_idr = None;
         self.lead.clear();
         self.keyframe = BytesMut::new();
         self.es.take_muxer()
@@ -210,6 +215,7 @@ impl FlvIngest {
                 Ok(Update::default())
             }
             1 => {
+                self.abandon_rounded_lead();
                 // Composition time: signed 24-bit milliseconds.
                 let raw = (u32::from(*c0) << 16) | (u32::from(*c1) << 8) | u32::from(*c2);
                 let cts = i64::from(((raw << 8) as i32) >> 8) * 90;
@@ -225,9 +231,17 @@ impl FlvIngest {
                     && !self.es.waiting_for_idr()
                     && let Some(muxer) = self.es.muxer_mut()
                 {
-                    if !self.lead.is_empty() {
-                        muxer.prepend_startup_audio(t, &mut self.lead, now)?;
-                        self.lead.clear();
+                    if let Some(&(last, _)) = self.lead.back() {
+                        let step = muxer.audio().map(|config| {
+                            (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate.max(1))
+                        });
+                        if step.is_some_and(|ms| t.saturating_sub(last) == (i64::from(ms) + 1) * 90)
+                        {
+                            self.rounded_idr = Some((t, now));
+                        } else {
+                            muxer.prepend_startup_audio(t, &mut self.lead, now)?;
+                            self.lead.clear();
+                        }
                     }
                     // Audio can also arrive between the IDR and its successor.
                     muxer.prepare_startup_audio(now);
@@ -269,6 +283,7 @@ impl FlvIngest {
     /// Terminal drain for this RTMP connection. Call before taking the
     /// final receipt and moving the muxer into a new [`Self::resume`].
     pub fn finish(&mut self, now: SystemTime) -> Update {
+        self.abandon_rounded_lead();
         let Some(muxer) = self.es.muxer_mut() else {
             return Update::default();
         };
@@ -348,7 +363,7 @@ impl FlvIngest {
                     .ok_or(IngestError::InvalidTimestamp)?;
                 let update = if let Some(config) = self.audio_config() {
                     let update = self.es.audio_at(t, config, body, now)?;
-                    self.remember_lead(t, config, body);
+                    self.remember_lead(t, config, body)?;
                     update
                 } else {
                     Update::default()
@@ -386,7 +401,7 @@ impl FlvIngest {
                     .ok_or(IngestError::InvalidTimestamp)?;
                 if let Some(c) = self.audio_config() {
                     self.es.audio(t, c, body)?;
-                    self.remember_lead(t, c, body);
+                    self.remember_lead(t, c, body)?;
                 }
                 self.offered = self.offered.and_then(|n| n.checked_add(1));
             }
@@ -395,10 +410,36 @@ impl FlvIngest {
         Ok(())
     }
 
-    fn remember_lead(&mut self, at: i64, config: AacConfig, body: &[u8]) {
-        if !self.mixed_lc || !self.es.waiting_for_idr() {
-            return;
+    fn abandon_rounded_lead(&mut self) {
+        if self.rounded_idr.take().is_some() {
+            self.lead.clear();
         }
+    }
+
+    fn remember_lead(
+        &mut self,
+        at: i64,
+        config: AacConfig,
+        body: &[u8],
+    ) -> Result<(), IngestError> {
+        if let Some((idr, now)) = self.rounded_idr.take() {
+            // The video-led ingest cannot place a negative timestamp
+            // without a prior staged frame. Only now is there evidence
+            // to admit the entire batch, under the original limits.
+            if self.mixed_lc && !self.lead.is_empty() && at == idr - 90 {
+                self.queue_lead(at, config, body);
+                if let Some(muxer) = self.es.muxer_mut() {
+                    muxer.prepend_startup_audio(idr, &mut self.lead, now)?;
+                }
+            }
+            self.lead.clear();
+        } else if self.mixed_lc && self.es.waiting_for_idr() {
+            self.queue_lead(at, config, body);
+        }
+        Ok(())
+    }
+
+    fn queue_lead(&mut self, at: i64, config: AacConfig, body: &[u8]) {
         if !(1..=MAX_LEAD_BYTES).contains(&body.len()) {
             self.lead.clear();
             return;
