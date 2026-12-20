@@ -13,8 +13,8 @@ open. Recorder admission and muxer input limits cover different owners.
 | SRT publishers | `N`, default 16, including pending admissions |
 | RTMP connections and publishers | `4N` connections; C9 separately admits `N` current publication owners |
 | Resident presentations | `SAPFLOW_MAX_PRESENTATIONS`, default `4 * N` capped at 4,096 (64 at default publisher admission); includes removed streams through their final owner |
-| Shared encoded init/fragment backings | `SAPFLOW_MAX_FRAGMENT_BYTES`, default 536,870,912 bytes (512 MiB); whole encoded Vec capacity, charged once through the final payload owner |
-| Media kept past the live window (RFC 8216bis 6.2.2) | `SAPFLOW_MAX_RETAINED_BYTES`, default 134,217,728 bytes (128 MiB); a part's or segment's charge moves here from the fragment bytes when it leaves the window, so it never refuses live media. Fragment memory is the two together |
+| Shared encoded init/fragment backings | `SAPFLOW_MAX_FRAGMENT_BYTES`, default 536,870,912 bytes (512 MiB), conservatively reduced with `SAPFLOW_MAX_RETAINED_BYTES` when needed to fit three quarters of a Linux cgroup memory limit; whole encoded Vec capacity, charged once through the final payload owner |
+| Media kept past the live window (RFC 8216bis 6.2.2) | `SAPFLOW_MAX_RETAINED_BYTES`, default 134,217,728 bytes (128 MiB), conservatively reduced when needed so the combined cap fits three quarters of a Linux cgroup memory limit; a part's or segment's charge moves here from the fragment bytes when it leaves the window, so it never refuses live media. Fragment memory is the two together |
 | HLS window | Default 24 entries per path, configurable from 7 through 1,000, plus open media |
 | Reconnect hold | Default 90 seconds, configurable up to 3,600 seconds per useful path |
 | HTTP connections | 20,000; this is not a media-byte limit |
@@ -54,6 +54,23 @@ The contract uses one App-owned registry admission domain, with these limits:
   All cache, segment, response, emitted-frame and recorder aliases retain that
   same charge. Release follows the final payload owner, including after cache
   eviction, codec replacement, reconnect or registry removal.
+- Implemented: conservative cgroup-aware default memory sizing
+  (`sapflow_core::memory::resolve_budgets`). Without a smaller Linux cgroup
+  memory limit, unset defaults remain 512 MiB live
+  (`SAPFLOW_MAX_FRAGMENT_BYTES`) plus 128 MiB post-window retention
+  (`SAPFLOW_MAX_RETAINED_BYTES`), 640 MiB combined; defaults are never scaled
+  up. When three quarters of the effective cgroup memory limit
+  (`sapflow_core::memory::max_fragment_bytes`) is smaller than the combined
+  budgets, unset defaults are reduced to fit that share: both in their 4:1
+  default ratio when neither is set (keeping each pool at least 1 byte), or
+  the single unset default to the remaining room when the other is explicit.
+  Explicit `SAPFLOW_MAX_FRAGMENT_BYTES` and `SAPFLOW_MAX_RETAINED_BYTES`
+  settings are always honoured unchanged; if the resolved combined cap still
+  exceeds three quarters of the cgroup limit, the server warns at startup with
+  `suggested_max`. Startup logs expose the resolved `fragment_bytes`,
+  `retained_bytes`, `combined_bytes`, per-pool sources (`default`,
+  `cgroup-reduced` or `explicit`), `memory_limit` and `safe_max_bytes`. Stream
+  admission rules are unchanged and run against the resolved budgets.
 
 The selected defaults still need operating qualification. Neither setting
 establishes a measured operating guarantee. Input/PES buffers, pending samples,
@@ -464,11 +481,15 @@ The same high-bitrate run found a memory limit that does not hold (finding 4).
    the maintainer's call.
 
    *Since then:* the TV channel's container runs with
-   `SAPFLOW_MAX_FRAGMENT_BYTES` at 256 MiB, and the server now warns at
+   `SAPFLOW_MAX_FRAGMENT_BYTES` at 256 MiB, and the server began warning at
    start when the cap is above three quarters of its cgroup memory limit,
    naming a value that fits
-   ([#41](https://github.com/forgesworn/sapflow/pull/41)). The default cap
-   is unchanged.
+   ([#41](https://github.com/forgesworn/sapflow/pull/41)). Unset defaults are
+   now also conservatively reduced on Linux when needed so that combined live
+   plus retention media memory fits three quarters of the effective cgroup
+   limit (4:1 when both are unset, or trimming the unset default to the
+   remaining share when the other is explicit), while explicit settings remain
+   honoured and warned about if unsafe.
 
 ### Limits
 

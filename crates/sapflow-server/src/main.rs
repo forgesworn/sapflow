@@ -129,15 +129,74 @@ fn main() -> std::process::ExitCode {
 /// The lowest cgroup memory limit over this process's cgroup and its
 /// parents, on Linux. None elsewhere or when unlimited.
 fn memory_limit() -> Option<u64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    memory_limit_with(
+        || std::fs::read_to_string("/proc/self/cgroup").ok(),
+        |file| std::fs::read_to_string(format!("/sys/fs/cgroup{file}")).ok(),
+    )
+}
+
+fn memory_limit_with(
+    read_proc_cgroup: impl FnOnce() -> Option<String>,
+    mut read_cgroup_file: impl FnMut(&str) -> Option<String>,
+) -> Option<u64> {
+    let own = read_proc_cgroup()?;
     sapflow_core::memory::limit_files(&own)
         .iter()
-        .filter_map(|file| std::fs::read_to_string(format!("/sys/fs/cgroup{file}")).ok())
+        .filter_map(|file| read_cgroup_file(file))
         .filter_map(|contents| sapflow_core::memory::parse_limit(&contents))
         .min()
 }
 
+fn log_memory_limits(config: &Config) {
+    let budgets = config.memory_budgets;
+    let combined_bytes = budgets.total_bytes();
+    tracing::info!(
+        presentations = config.max_presentations,
+        fragment_bytes = budgets.fragment_bytes,
+        fragment_source = %budgets.fragment_source,
+        retained_bytes = budgets.retained_bytes,
+        retained_source = %budgets.retained_source,
+        combined_bytes,
+        memory_limit = budgets.memory_limit,
+        safe_max_bytes = budgets.safe_max_bytes,
+        response_deadline_secs = config.http_body_timeout.as_secs(),
+        "retained HLS limits"
+    );
+    if let (Some(limit), Some(safe_max)) = (budgets.memory_limit, budgets.safe_max_bytes)
+        && budgets.was_reduced()
+        && !budgets.exceeds_safe_share()
+    {
+        tracing::info!(
+            fragment_bytes = budgets.fragment_bytes,
+            fragment_source = %budgets.fragment_source,
+            retained_bytes = budgets.retained_bytes,
+            retained_source = %budgets.retained_source,
+            combined_bytes,
+            memory_limit = limit,
+            safe_max_bytes = safe_max,
+            "reduced default HLS memory budgets to fit three quarters of the cgroup memory limit"
+        );
+    }
+    // The fragment budget and the retention pool beside it together bound
+    // fragment memory.
+    if let (Some(limit), Some(suggested_max)) = (budgets.memory_limit, budgets.safe_max_bytes)
+        && budgets.exceeds_safe_share()
+    {
+        tracing::warn!(
+            fragment_bytes = budgets.fragment_bytes,
+            fragment_source = %budgets.fragment_source,
+            retained_bytes = budgets.retained_bytes,
+            retained_source = %budgets.retained_source,
+            combined_bytes,
+            memory_limit = limit,
+            suggested_max,
+            "SAPFLOW_MAX_FRAGMENT_BYTES plus SAPFLOW_MAX_RETAINED_BYTES is above three quarters of the memory limit: a high-bitrate publisher can get the server killed instead of refused; lower them, so that together they are at most suggested_max, or raise the limit"
+        );
+    }
+}
+
 async fn run(config: Config) -> std::io::Result<()> {
+    let config = config.with_memory_limit(memory_limit());
     let (before, after) = fdlimit::raise();
     if after < 4_096 {
         tracing::warn!(
@@ -234,33 +293,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         config,
     });
 
-    let memory_limit = memory_limit();
-    tracing::info!(
-        presentations = app.config.max_presentations,
-        fragment_bytes = app.config.max_fragment_bytes,
-        retained_bytes = app.config.max_retained_bytes,
-        memory_limit,
-        response_deadline_secs = app.config.http_body_timeout.as_secs(),
-        "retained HLS limits"
-    );
-    // The fragment budget and the retention pool beside it together bound
-    // fragment memory.
-    let fragment_bytes = app.config.max_fragment_bytes as u64;
-    let retained_bytes = app.config.max_retained_bytes as u64;
-    if let Some(limit) = memory_limit
-        && sapflow_core::memory::fragment_cap_exceeds(
-            fragment_bytes.saturating_add(retained_bytes),
-            limit,
-        )
-    {
-        tracing::warn!(
-            fragment_bytes,
-            retained_bytes,
-            memory_limit = limit,
-            suggested_max = sapflow_core::memory::max_fragment_bytes(limit),
-            "SAPFLOW_MAX_FRAGMENT_BYTES plus SAPFLOW_MAX_RETAINED_BYTES is above three quarters of the memory limit: a high-bitrate publisher can get the server killed instead of refused; lower them, so that together they are at most suggested_max, or raise the limit"
-        );
-    }
+    log_memory_limits(&app.config);
 
     // Viewers are served on our own event loop, not on tokio.
     let threads = app.config.http_threads;
@@ -475,5 +508,171 @@ mod log_tests {
             log_directives(Some("debug,h264_reader=error")),
             "debug,h264_reader=error"
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::{log_memory_limits, memory_limit_with};
+    use crate::config::Config;
+    use crate::log_capture::Capture;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn load_config(env: &[(&str, &str)], limit: Option<u64>) -> Config {
+        let mut pairs = vec![("SAPFLOW_OPEN_PUBLISH", "1")];
+        pairs.extend_from_slice(env);
+        Config::load(
+            |key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            std::iter::empty(),
+        )
+        .expect("valid test config")
+        .with_memory_limit(limit)
+    }
+
+    fn capture_logs(config: &Config) -> String {
+        let capture = Capture::start();
+        log_memory_limits(config);
+        capture.text()
+    }
+
+    #[test]
+    fn cgroup_reader_picks_lowest_finite_limit_and_sizes_default_config() {
+        let limit = memory_limit_with(
+            || Some("0::/system.slice/sapflow.service\n".into()),
+            |file| match file {
+                "/system.slice/sapflow.service/memory.max" => Some("max\n".into()),
+                "/system.slice/memory.max" => Some("536870912\n".into()),
+                "/memory.max" => Some("402653184\n".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(limit, Some(384 * MIB));
+
+        let config = load_config(&[], limit);
+        assert_eq!(config.max_fragment_bytes, 241_591_911);
+        assert_eq!(config.max_retained_bytes, 60_397_977);
+        assert_eq!(config.memory_budgets.total_bytes(), 288 * MIB);
+
+        let unlimited = memory_limit_with(|| Some("0::/\n".into()), |_| Some("max\n".into()));
+        assert_eq!(unlimited, None);
+        assert_eq!(
+            memory_limit_with(|| None, |_| Some("402653184".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_logs_expose_resolved_budgets_and_warn_only_when_unsafe() {
+        // No cgroup limit: standard defaults, no reduction line, no warning.
+        let logs = capture_logs(&load_config(&[], None));
+        assert!(logs.contains("retained HLS limits"), "{logs}");
+        assert!(logs.contains("fragment_bytes=536870912"), "{logs}");
+        assert!(logs.contains("fragment_source=default"), "{logs}");
+        assert!(logs.contains("retained_bytes=134217728"), "{logs}");
+        assert!(logs.contains("retained_source=default"), "{logs}");
+        assert!(logs.contains("combined_bytes=671088640"), "{logs}");
+        assert!(!logs.contains("memory_limit="), "{logs}");
+        assert!(!logs.contains("safe_max_bytes="), "{logs}");
+        assert!(
+            !logs.contains("reduced default HLS memory budgets"),
+            "{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        // Large cgroup limit: standard defaults already fit, no reduction or warning.
+        let logs = capture_logs(&load_config(&[], Some(1024 * MIB)));
+        assert!(logs.contains("fragment_bytes=536870912"), "{logs}");
+        assert!(logs.contains("fragment_source=default"), "{logs}");
+        assert!(logs.contains("retained_bytes=134217728"), "{logs}");
+        assert!(logs.contains("retained_source=default"), "{logs}");
+        assert!(logs.contains("memory_limit=1073741824"), "{logs}");
+        assert!(logs.contains("safe_max_bytes=805306368"), "{logs}");
+        assert!(
+            !logs.contains("reduced default HLS memory budgets"),
+            "{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        // Tight 384 MiB cgroup limit: defaults reduced to fit 288 MiB, no warning.
+        let logs = capture_logs(&load_config(&[], Some(384 * MIB)));
+        assert!(logs.contains("fragment_bytes=241591911"), "{logs}");
+        assert!(logs.contains("fragment_source=cgroup-reduced"), "{logs}");
+        assert!(logs.contains("retained_bytes=60397977"), "{logs}");
+        assert!(logs.contains("retained_source=cgroup-reduced"), "{logs}");
+        assert!(logs.contains("combined_bytes=301989888"), "{logs}");
+        assert!(logs.contains("memory_limit=402653184"), "{logs}");
+        assert!(logs.contains("safe_max_bytes=301989888"), "{logs}");
+        assert!(
+            logs.contains(
+                "reduced default HLS memory budgets to fit three quarters of the cgroup memory limit"
+            ),
+            "{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        // Explicit 256 MiB live on 384 MiB cgroup: honoured, retention trimmed to 32 MiB, safe.
+        let logs = capture_logs(&load_config(
+            &[("SAPFLOW_MAX_FRAGMENT_BYTES", "268435456")],
+            Some(384 * MIB),
+        ));
+        assert!(logs.contains("fragment_bytes=268435456"), "{logs}");
+        assert!(logs.contains("fragment_source=explicit"), "{logs}");
+        assert!(logs.contains("retained_bytes=33554432"), "{logs}");
+        assert!(logs.contains("retained_source=cgroup-reduced"), "{logs}");
+        assert!(logs.contains("combined_bytes=301989888"), "{logs}");
+        assert!(
+            logs.contains(
+                "reduced default HLS memory budgets to fit three quarters of the cgroup memory limit"
+            ),
+            "{logs}"
+        );
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        // Explicit 300 MiB live alone exceeds 288 MiB share: honoured, retention at 1 B, warns.
+        let logs = capture_logs(&load_config(
+            &[("SAPFLOW_MAX_FRAGMENT_BYTES", "314572800")],
+            Some(384 * MIB),
+        ));
+        assert!(logs.contains("fragment_bytes=314572800"), "{logs}");
+        assert!(logs.contains("fragment_source=explicit"), "{logs}");
+        assert!(logs.contains("retained_bytes=1"), "{logs}");
+        assert!(logs.contains("retained_source=cgroup-reduced"), "{logs}");
+        assert!(logs.contains("combined_bytes=314572801"), "{logs}");
+        assert!(
+            !logs.contains("reduced default HLS memory budgets to fit"),
+            "{logs}"
+        );
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(
+            logs.contains("is above three quarters of the memory limit"),
+            "{logs}"
+        );
+        assert!(logs.contains("suggested_max=301989888"), "{logs}");
+
+        // Both explicit and unsafe: honoured unchanged, warns with suggested_max.
+        let logs = capture_logs(&load_config(
+            &[
+                ("SAPFLOW_MAX_FRAGMENT_BYTES", "268435456"),
+                ("SAPFLOW_MAX_RETAINED_BYTES", "134217728"),
+            ],
+            Some(384 * MIB),
+        ));
+        assert!(logs.contains("fragment_bytes=268435456"), "{logs}");
+        assert!(logs.contains("fragment_source=explicit"), "{logs}");
+        assert!(logs.contains("retained_bytes=134217728"), "{logs}");
+        assert!(logs.contains("retained_source=explicit"), "{logs}");
+        assert!(logs.contains("combined_bytes=402653184"), "{logs}");
+        assert!(
+            !logs.contains("reduced default HLS memory budgets to fit"),
+            "{logs}"
+        );
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("suggested_max=301989888"), "{logs}");
     }
 }

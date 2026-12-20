@@ -293,7 +293,7 @@ mediamtx today, then:
 (sapflow_hls) {
 	reverse_proxy <sapflow>:8888 {
 		transport http {
-			keepalive_idle_conns_per_host 1024
+			keepalive_idle_conns_per_host 2048
 		}
 	}
 }
@@ -306,10 +306,9 @@ mediamtx today, then:
 # the switch replaces its body with `import sapflow_hls`
 ```
 
-- [ ] The pool value (1024) and the directive name come from
-  [benchmarks.md](benchmarks.md); the lines the benchmark passed are not
-  recorded. Run `caddy validate` on the real file with the Caddy version in
-  use (2.11.7 was tested).
+- [ ] Verify the upstream pool of 2048 against the [loopback listener
+  check](benchmarks.md#concert-listeners). Run `caddy validate` on the real
+  file with the Caddy version in use. Check upstream descriptor headroom.
 - [ ] Add no CORS header for these paths: sapflow sets
   `Access-Control-Allow-Origin: *`, and two copies break clients.
 - [ ] HTTP/2 comes with TLS on the public site. Check, never assume:
@@ -673,7 +672,7 @@ full switch:
    in criteria 2, 3 and 6 are the likeliest)?
 2. How does delay compare with mediamtx through the same Caddy?
 3. What do CPU, memory and descriptors look like on Linux over a whole show?
-4. Was the Caddy pool (1024) enough? Any 502, and at what peak audience?
+4. Was the Caddy pool (2048) enough? Any 502, and at what peak audience?
 5. Did Larix's first-attempt SRT failure recur, and does a capture explain it?
 6. Did Safari return to the band after each drop with v4v's player fix?
 7. Did the stage stay `live` and keep its playback state across a reconnect
@@ -696,7 +695,7 @@ The outcome goes in [GOALS.md](../GOALS.md): widen, repeat or stop.
 | Our own app: reconnect is new and unmerged as of 2026-10-22. Phase B (2026-10-23): it streamed to a real stage through sapflow and survived Wi-Fi drops (new connection ready in 0.5 s), but after a drop it kept opening new connections by itself every 20 to 60 s on a clean link (zero loss on each abandoned connection), and each one stalled the viewers' player. After a long outage it also waits up to 8 s between retries. Cause: when 2 s of media backs up, the publish queue drops it and the next keyframe arrives more than 2 s after the last frame sent, which the MPEG-TS muxer refused as a clock gap; the app treated that as a failed connection. Fixed by starting a discontinuity instead; retest on the Pixel the same day: after a 15 s Wi-Fi drop the app had two more queue resets and kept its one connection for 6 minutes. The queue still backs up to 2 s on home Wi-Fi, which adds delay | Not for the first show until the fix is merged and a show-length run with drops passes; Larix with the same settings |
 | A rollback restarts sapflow and needs a command on the host | The command prepared and typed in before doors (section 3); timed in phase B; sapflow stops on SIGTERM at once |
 | mediamtx has SRT off: an SRT performer has no SRT fallback | RTMP first; an SRT encoder also holds the RTMP connection |
-| No wired Linux load test; the largest all-viewers-playing measurement through Caddy over HTTP/2 is 50 viewers (250 reached 0 failed requests with the pool at 1024, but on a shared Mac behind Docker Desktop, link-bound) | Planned peak 50 concurrent, closed beta only, the pool at 1024, watches for 5xx and CPU, R5 as the way out. The 750-viewer numbers are single-machine macOS |
+| No wired Linux load test; the 750-listener HTTP/2 success with a pool of 2048 used native loopback and no player decoding | Planned peak 50 concurrent, closed beta only, the pool at 2048, watches for 5xx and CPU, R5 as the way out. The 750-viewer numbers are single-machine macOS |
 | Nothing has run on Linux except CI's smoke test and the image serving a stream | Phase A's soak and phase B are the first Linux evidence; criterion 6 bounds are chosen, not measured |
 | No show-length run | The soak in phase A; RSS growth in criterion 6 |
 | Safari is 10.8 s behind over HTTP/1.1 | Safari only through `https://<domain>`; `curl --http2` at every Caddy change; the clock measurement at the checkpoint |

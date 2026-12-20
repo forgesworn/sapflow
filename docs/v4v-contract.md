@@ -278,10 +278,12 @@ muxer covered by holding the picture requires no timeline correction.
 
 Entries are in ascending order and limited to 32. An unknown entry also
 covers any suffix the writer could not track within that limit. The outbox
-preserves the timeline when resending a finished recording. A crash before
-finalisation can still leave playable fragments, whose gap map cannot be
-recovered from their output timestamps alone. An absent field means there is
-no timeline report.
+preserves the timeline when resending a finished recording. An interrupted
+recording can carry the map through its last verified checkpoint. If further
+whole fragments survive, a final `skippedMs: null` marks the start of the
+unverified remainder. At the 32-entry limit the last entry becomes unknown.
+An absent field means there is no timeline report. The output timestamps
+alone cannot establish source continuity.
 
 v4v reads `health.bitrateKbps` (Studio's bitrate and its lagging and
 unstable thresholds) and leaves the stage's status alone for an event name
@@ -368,6 +370,20 @@ while encoders connect:
   whole fragment is not reported.
 - A file that has gone, or is older than `SAPFLOW_RECORD_DELETE_AFTER`, is
   not reported, and what it owed is forgotten.
+
+After the first gap is inside a whole fragment, the recording worker flushes
+and syncs the MP4 before atomically replacing its open outbox entry. It
+coalesces changes and retries at least two seconds apart. With no further
+cuts it refreshes the checkpoint on the next part after 30 seconds. Files
+without gaps have no extra syncs. Each file still uses one private entry of
+at most 8 KiB. Finalisation replaces the checkpoint with the finished result.
+
+Recovery checks that the opened recording still has the same device and
+inode, and that the saved byte boundary, fragment count and media duration
+agree with the whole MP4 fragments there. A mismatch, including a restored
+copy with a different file identity, omits the map. The duration continues
+to include every whole fragment. The checkpoint contains no media, and its
+file identity and byte count stay private to the outbox.
 
 Each owed callback is stored with a format version. Entries with a gap map
 use version 2 and entries without one use version 1. Version 2 can add fields

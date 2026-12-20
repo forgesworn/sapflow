@@ -120,15 +120,20 @@ lower case with dashes overrides it (SAPFLOW_HTTP_ADDR = --http-addr).
                            and removed streams with owners (default 4x publishers;
                            64 at default, explicit values 1..4096)
   SAPFLOW_MAX_FRAGMENT_BYTES shared encoded init/fragment backing capacity
-                           (default 536870912, 512 MiB; positive byte count);
-                           a new stream is refused once the streams' expected
+                           (default 536870912, 512 MiB; positive byte count;
+                           unset defaults are conservatively reduced when
+                           needed so live plus retained bytes fit three
+                           quarters of a Linux cgroup memory limit); a new
+                           stream is refused once the streams' expected
                            windows would fill 80% of it, or while eight are
                            starting (a reconnect to a held one is not)
   SAPFLOW_MAX_RETAINED_BYTES media kept past the live window so parts and
                            segments stay fetchable (RFC 8216bis 6.2.2),
                            charged apart from the fragment bytes and never
                            refusing live media (default 134217728, 128 MiB;
-                           positive byte count); fragment memory is
+                           positive byte count; unset defaults are reduced
+                           when needed to fit three quarters of a Linux
+                           cgroup memory limit); fragment memory is
                            SAPFLOW_MAX_FRAGMENT_BYTES plus this
   SAPFLOW_MAX_PUBLISH_MBPS drop a publisher above this bitrate, averaged over
                            5 s (default 40)
@@ -540,6 +545,9 @@ pub struct Config {
     /// Bytes of media kept past the live window for RFC 8216bis 6.2.2, in a
     /// pool beside the fragment bytes.
     pub max_retained_bytes: usize,
+    /// Resolved fragment and retention budgets, their origin (default,
+    /// cgroup-reduced or explicit), and any cgroup memory limit considered.
+    pub memory_budgets: sapflow_core::memory::MemoryBudgets,
     pub max_publish_bps: u64,
     /// Bytes of free disk below which recording does not start or stops.
     pub record_min_free: u64,
@@ -834,23 +842,37 @@ impl Config {
                 })?,
         };
 
-        let max_fragment_bytes = match vals.get("SAPFLOW_MAX_FRAGMENT_BYTES") {
-            None => 512 * 1024 * 1024,
-            Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                ConfigError::Invalid(
-                    "SAPFLOW_MAX_FRAGMENT_BYTES: positive representable byte count".into(),
-                )
-            })?,
-        };
+        let explicit_fragment_bytes = vals
+            .get("SAPFLOW_MAX_FRAGMENT_BYTES")
+            .map(|v| {
+                v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    ConfigError::Invalid(
+                        "SAPFLOW_MAX_FRAGMENT_BYTES: positive representable byte count".into(),
+                    )
+                })
+            })
+            .transpose()?;
 
-        let max_retained_bytes = match vals.get("SAPFLOW_MAX_RETAINED_BYTES") {
-            None => 128 * 1024 * 1024,
-            Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                ConfigError::Invalid(
-                    "SAPFLOW_MAX_RETAINED_BYTES: positive representable byte count".into(),
-                )
-            })?,
-        };
+        let explicit_retained_bytes = vals
+            .get("SAPFLOW_MAX_RETAINED_BYTES")
+            .map(|v| {
+                v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    ConfigError::Invalid(
+                        "SAPFLOW_MAX_RETAINED_BYTES: positive representable byte count".into(),
+                    )
+                })
+            })
+            .transpose()?;
+
+        let memory_budgets = sapflow_core::memory::resolve_budgets(
+            explicit_fragment_bytes.map(|n| n as u64),
+            explicit_retained_bytes.map(|n| n as u64),
+            None,
+        );
+        let max_fragment_bytes =
+            usize::try_from(memory_budgets.fragment_bytes).unwrap_or(usize::MAX);
+        let max_retained_bytes =
+            usize::try_from(memory_budgets.retained_bytes).unwrap_or(usize::MAX);
 
         let max_publish_bps = match vals.get("SAPFLOW_MAX_PUBLISH_MBPS") {
             None => 40_000_000,
@@ -1081,6 +1103,7 @@ impl Config {
             max_presentations,
             max_fragment_bytes,
             max_retained_bytes,
+            memory_budgets,
             srt_addr: addr("SAPFLOW_SRT_ADDR", "0.0.0.0:8890")?,
             http_addr: addr("SAPFLOW_HTTP_ADDR", "0.0.0.0:8888")?,
             publisher,
@@ -1090,6 +1113,16 @@ impl Config {
             segment_count,
             window,
         })
+    }
+
+    /// Re-resolves unset default memory budgets against a Linux cgroup memory
+    /// limit while honouring explicit fragment and retention settings.
+    pub fn with_memory_limit(mut self, memory_limit: Option<u64>) -> Self {
+        let resolved = self.memory_budgets.with_memory_limit(memory_limit);
+        self.max_fragment_bytes = usize::try_from(resolved.fragment_bytes).unwrap_or(usize::MAX);
+        self.max_retained_bytes = usize::try_from(resolved.retained_bytes).unwrap_or(usize::MAX);
+        self.memory_budgets = resolved;
+        self
     }
 }
 
@@ -1624,6 +1657,121 @@ mod tests {
         )
         .expect("flag override");
         assert_eq!(config.max_retained_bytes, 64);
+    }
+
+    #[test]
+    fn cgroup_memory_limit_reduces_only_unset_defaults_and_honours_explicit_settings() {
+        use sapflow_core::memory::{BudgetSource, DEFAULT_FRAGMENT_BYTES, DEFAULT_RETAINED_BYTES};
+
+        const MIB: u64 = 1024 * 1024;
+        let open = ("SAPFLOW_OPEN_PUBLISH", "1");
+
+        // No limit or a large limit leaves standard defaults untouched.
+        for limit in [None, Some(1024 * MIB)] {
+            let config = load(&[open], &[])
+                .expect("defaults")
+                .with_memory_limit(limit);
+            assert_eq!(config.max_fragment_bytes, DEFAULT_FRAGMENT_BYTES as usize);
+            assert_eq!(config.max_retained_bytes, DEFAULT_RETAINED_BYTES as usize);
+            assert_eq!(config.memory_budgets.fragment_source, BudgetSource::Default);
+            assert_eq!(config.memory_budgets.retained_source, BudgetSource::Default);
+            assert!(!config.memory_budgets.was_reduced());
+            assert!(!config.memory_budgets.exceeds_safe_share());
+        }
+
+        // Tight 384 MiB container scales both unset defaults into the 288 MiB share.
+        let small = load(&[open], &[])
+            .expect("defaults")
+            .with_memory_limit(Some(384 * MIB));
+        assert_eq!(small.max_fragment_bytes, 241_591_911);
+        assert_eq!(small.max_retained_bytes, 60_397_977);
+        assert_eq!(small.memory_budgets.total_bytes(), 288 * MIB);
+        assert_eq!(
+            small.memory_budgets.fragment_source,
+            BudgetSource::CgroupReduced
+        );
+        assert_eq!(
+            small.memory_budgets.retained_source,
+            BudgetSource::CgroupReduced
+        );
+        assert!(small.memory_budgets.was_reduced());
+        assert!(!small.memory_budgets.exceeds_safe_share());
+        assert_eq!(small.max_presentations, 64);
+
+        // Explicit live cap is honoured; unset retention trims to remaining room.
+        let live_only = load(&[open, ("SAPFLOW_MAX_FRAGMENT_BYTES", "268435456")], &[])
+            .expect("explicit live")
+            .with_memory_limit(Some(384 * MIB));
+        assert_eq!(live_only.max_fragment_bytes, (256 * MIB) as usize);
+        assert_eq!(live_only.max_retained_bytes, (32 * MIB) as usize);
+        assert_eq!(
+            live_only.memory_budgets.fragment_source,
+            BudgetSource::Explicit
+        );
+        assert_eq!(
+            live_only.memory_budgets.retained_source,
+            BudgetSource::CgroupReduced
+        );
+        assert!(!live_only.memory_budgets.exceeds_safe_share());
+
+        // Explicit value equal to the standard default is still honoured as explicit.
+        let explicit_default = load(&[open, ("SAPFLOW_MAX_FRAGMENT_BYTES", "536870912")], &[])
+            .expect("explicit default live")
+            .with_memory_limit(Some(384 * MIB));
+        assert_eq!(
+            explicit_default.max_fragment_bytes,
+            DEFAULT_FRAGMENT_BYTES as usize
+        );
+        assert_eq!(
+            explicit_default.memory_budgets.fragment_source,
+            BudgetSource::Explicit
+        );
+        assert_eq!(explicit_default.max_retained_bytes, 1);
+        assert_eq!(
+            explicit_default.memory_budgets.retained_source,
+            BudgetSource::CgroupReduced
+        );
+        assert!(explicit_default.memory_budgets.exceeds_safe_share());
+
+        // Flag-set retention cap is honoured; unset live cap trims to fit.
+        let retained_flag = load(&[open], &["--max-retained-bytes", "33554432"])
+            .expect("explicit retention flag")
+            .with_memory_limit(Some(384 * MIB));
+        assert_eq!(retained_flag.max_fragment_bytes, (256 * MIB) as usize);
+        assert_eq!(retained_flag.max_retained_bytes, (32 * MIB) as usize);
+        assert_eq!(
+            retained_flag.memory_budgets.fragment_source,
+            BudgetSource::CgroupReduced
+        );
+        assert_eq!(
+            retained_flag.memory_budgets.retained_source,
+            BudgetSource::Explicit
+        );
+        assert!(!retained_flag.memory_budgets.exceeds_safe_share());
+
+        // Both explicit and unsafe: honoured unchanged and flagged for startup warning.
+        let both_unsafe = load(
+            &[
+                open,
+                ("SAPFLOW_MAX_FRAGMENT_BYTES", "268435456"),
+                ("SAPFLOW_MAX_RETAINED_BYTES", "134217728"),
+            ],
+            &[],
+        )
+        .expect("both explicit")
+        .with_memory_limit(Some(384 * MIB));
+        assert_eq!(both_unsafe.max_fragment_bytes, (256 * MIB) as usize);
+        assert_eq!(both_unsafe.max_retained_bytes, (128 * MIB) as usize);
+        assert_eq!(
+            both_unsafe.memory_budgets.fragment_source,
+            BudgetSource::Explicit
+        );
+        assert_eq!(
+            both_unsafe.memory_budgets.retained_source,
+            BudgetSource::Explicit
+        );
+        assert!(!both_unsafe.memory_budgets.was_reduced());
+        assert!(both_unsafe.memory_budgets.exceeds_safe_share());
     }
 
     #[test]

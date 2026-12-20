@@ -28,7 +28,8 @@
 			# hundred viewers it then churns connections until local ports
 			# run out and viewers get 502s. Keep this when copying the block.
 			transport http {
-				keepalive_idle_conns_per_host 1024
+				# A blocking playlist and its next part can both be in flight.
+				keepalive_idle_conns_per_host 2048
 			}
 			{$CADDY_PROXY_EXTRA}
 		}
