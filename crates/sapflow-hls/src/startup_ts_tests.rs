@@ -1611,6 +1611,156 @@ fn startup_terminal_drain_retains_resumed_lead_without_positive_successor() {
 }
 
 #[test]
+fn resumed_prefix_admitted_before_a_positive_aac_packet_or_second_picture() {
+    let fixture = include_bytes!("../tests/fixtures/transport-loss-6s.ts");
+    let source = source_frames(fixture);
+    let (dts, pts, data) = &source[0];
+    let cfg = MuxerConfig::default();
+    for concert in [true, false] {
+        let mut first = TsIngest::new(cfg)
+            .with_audio_lead()
+            .with_concert_audio(concert);
+        first.push(fixture, NOW).expect("first");
+        first.finish(NOW).expect("end");
+        let muxer = first.take_muxer().expect("established");
+        let accepted = muxer.audio_units().0;
+        let mut retry = TsIngest::resume(cfg, muxer)
+            .with_audio_lead()
+            .with_concert_audio(concert);
+        retry
+            .es
+            .declare_tracks(TrackSet::AudioVideo, NOW)
+            .expect("A/V");
+        retry
+            .on_audio((*dts - 3840) as u64, &v5_audio_block(2), NOW)
+            .expect("prefix");
+        retry
+            .on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("IDR");
+        retry
+            .on_audio(*dts as u64, &v5_audio_block(5), NOW)
+            .expect("positive AAC");
+        assert!(retry.early_audio.is_empty());
+        assert!(!retry.finish(NOW).expect("seal").media_loss);
+        assert_eq!(
+            retry.muxer().expect("retained").audio_units(),
+            (accepted + 7, 0)
+        );
+    }
+}
+
+#[test]
+fn concert_startup_transfers_accepted_aac_before_video_and_audio_budget_boundaries() {
+    let idr = frames()[0].clone();
+    for (count, size, video_limit) in [(55, 8, false), (12, 7000, false), (3, 8, true)] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_video(idr.1 as u64, Some(idr.0 as u64), &idr.2, NOW)
+            .expect("IDR");
+        for i in 0..count {
+            ts.on_audio(idr.0 as u64 + i * 1920, &v6_resource_adts(size), NOW)
+                .expect("AAC");
+        }
+        if video_limit {
+            ts.startup_limits.aus = 0;
+            frame(&mut ts, 1, NOW).expect("video queue pressure");
+        }
+        assert!(ts.prelude.is_some(), "count {count}");
+        ts.finish(NOW).expect("seal");
+        assert_eq!(ts.muxer().expect("retained").audio_units(), (count, 0));
+        assert_eq!(ts.startup_displaced.packets, 0);
+    }
+}
+
+#[test]
+fn concert_preserves_negative_only_aac_on_eof_pressure_or_a_verified_successor() {
+    let source = frames();
+    let start = 100_000;
+    for (mode, expected) in [("eof", 3), ("gap", 4), ("unverified", 1), ("budget", 10)] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_video(start, Some(start), &source[0].2, NOW)
+            .expect("IDR");
+        let (count, size) = if mode == "budget" { (9, 7000) } else { (3, 8) };
+        for n in (1..=count).rev() {
+            ts.on_audio(start - n * 1920, &v6_resource_adts(size), NOW)
+                .expect("negative lead");
+        }
+        assert_eq!(ts.early_audio.len(), count as usize);
+        if matches!(mode, "gap" | "unverified") {
+            ts.transport_gap(NOW);
+            assert!(ts.lead_needs_successor);
+        }
+        if mode != "eof" {
+            let at = if mode == "unverified" {
+                start + 1920
+            } else {
+                start
+            };
+            ts.on_audio(at, &v6_resource_adts(size), NOW)
+                .expect("positive AAC");
+        }
+        ts.finish(NOW).expect("finish");
+        let m = ts.muxer().expect("retained sound");
+        assert_eq!(m.tracks(), TrackSet::AudioOnly);
+        assert_eq!(m.audio_units(), (expected, 0), "{mode}");
+        assert_eq!(
+            ts.startup_displaced.packets,
+            if mode == "unverified" { 3 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn concert_idr_alone_cannot_release_unverified_pre_gap_aac_at_eof() {
+    let source = frames();
+    let start = 100_000;
+    let mut ts = declared().with_concert_audio(true);
+    ts.on_audio(start - 3 * 1920, &v5_audio_block(3), NOW)
+        .expect("early");
+    ts.transport_gap(NOW);
+    ts.on_video(start, Some(start), &source[0].2, NOW)
+        .expect("post-gap IDR");
+    assert!(ts.lead_needs_successor);
+    assert!(ts.finish(NOW).expect("seal").media_loss);
+    assert_eq!(ts.startup_displaced.packets, 3);
+    assert!(ts.muxer().is_none_or(|m| m.audio_units() == (0, 0)));
+}
+
+#[test]
+fn concert_recovers_the_first_gop_before_an_unpublished_video_break() {
+    let source = frames();
+    let mut ts = declared().with_concert_audio(true);
+    ts.on_video(0, Some(0), &source[0].2, NOW).expect("IDR");
+    ts.on_audio(0, &v5_audio_block(10), NOW).expect("AAC");
+    ts.on_video(3000, Some(3000), &source[1].2, NOW)
+        .expect("successor");
+    ts.on_video(100_000, Some(100_000), &source[1].2, NOW)
+        .expect("jump");
+    ts.finish(NOW).expect("seal");
+    assert_eq!(ts.muxer().expect("AAC").audio_units(), (10, 0));
+    assert_eq!(ts.startup_displaced.packets, 0);
+}
+
+#[test]
+fn explicit_ts_cut_can_end_an_established_programme_without_more_aac() {
+    let packet = FIXTURE
+        .chunks_exact(TS_SIZE)
+        .find(|p| p[2] == 0 && p[1] & 0x1f == 1 && p[3] & 0x20 != 0 && p[4] > 0)
+        .expect("video adaptation flags");
+    let mut cut = packet.to_vec();
+    cut[5] |= 0x80;
+    for concert in [false, true] {
+        let mut ts = TsIngest::new(MuxerConfig::default())
+            .with_audio_lead()
+            .with_concert_audio(concert);
+        ts.push(FIXTURE, NOW).expect("first run");
+        assert!(ts.muxer().expect("live").has_content());
+        assert!(ts.push(&cut, NOW).expect("cut").media_loss);
+        assert!(ts.es.origin.is_none());
+        ts.finish(NOW).expect("previous run stays valid");
+    }
+}
+
+#[test]
 fn concert_retains_accepted_sound_when_the_first_gop_is_interrupted() {
     let idr = frames()[0].clone();
     for gap in [false, true] {
@@ -1655,6 +1805,13 @@ fn explicit_ts_cut_after_packet_loss_revokes_held_aac_and_parameters() {
     assert!(ts.early_audio.is_empty() && !ts.lead_needs_successor);
     assert!(ts.es.sps.is_none() && ts.es.pps.is_none() && ts.es.origin.is_none());
     assert_eq!(ts.startup_displaced.packets, 4);
+    let idr = frames()[0].clone();
+    ts.on_video(idr.1 as u64, Some(idr.0 as u64), &idr.2, NOW)
+        .expect("post-cut IDR");
+    ts.on_audio(idr.0 as u64, &v5_audio_block(6), NOW)
+        .expect("post-cut AAC");
+    ts.finish(NOW).expect("post-cut finish");
+    assert_eq!(ts.muxer().expect("only new audio").audio_units(), (6, 0));
 }
 
 #[test]
@@ -1744,6 +1901,270 @@ fn concert_resume_and_clock_reset_reuse_existing_programme_without_losing_comple
 }
 
 #[test]
+fn concert_reconnect_reserves_the_fallback_roll_before_the_new_prelude() {
+    let mut first = declared().with_concert_audio(true);
+    first.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    first.finish(NOW).expect("seal");
+    let old = first.take_muxer().expect("AAC recording");
+    let mut ts = TsIngest::resume(MuxerConfig::default(), old).with_concert_audio(true);
+    ts.es
+        .declare_tracks(TrackSet::AudioVideo, NOW)
+        .expect("PMT");
+    let idr = &frames()[0].2;
+    ts.defer_concert_picture(true);
+    assert!(ts.prelude.is_none());
+    ts.on_video(0, Some(0), idr, NOW).expect("early IDR");
+    ts.on_audio(0, &v5_audio_block(60), NOW)
+        .expect("reconnected AAC");
+    assert_eq!(
+        ts.muxer().expect("unchanged").current_initialization_id(),
+        0
+    );
+    assert!(ts.prelude.is_some() && ts.startup.is_empty());
+    let at = 60 * 1920;
+    ts.defer_concert_picture(false);
+    ts.on_video(at, Some(at), idr, NOW).expect("queued IDR");
+    assert_eq!(ts.startup.len(), 1);
+    ts.defer_concert_picture(true);
+    ts.on_audio(at, &v5_audio_block(1), NOW).expect("no credit");
+    assert_eq!(ts.muxer().expect("still AAC").tracks(), TrackSet::AudioOnly);
+    ts.defer_concert_picture(false);
+    let at = at + 1920;
+    ts.on_video(at, Some(at), idr, NOW).expect("fresh IDR");
+    ts.on_audio(at, &v5_audio_block(1), NOW)
+        .expect("new credit");
+    ts.finish(NOW).expect("seal");
+    let m = ts.muxer().expect("promotion");
+    assert_eq!(m.tracks(), TrackSet::AudioVideo);
+    assert_eq!(m.current_initialization_id(), 1);
+    assert_eq!(m.audio_units(), (122, 0));
+}
+
+#[test]
+fn concert_new_gap_revokes_a_queued_return_and_backwards_pts_resets_cooldown() {
+    let mut ts = declared().with_concert_audio(true);
+    ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    let at = 60 * 1920;
+    ts.last_concert_fallback = Some(1000);
+    ts.concert_resume_after = Some(at as i64);
+    ts.on_video(at, Some(at), &frames()[0].2, NOW)
+        .expect("queued IDR");
+    assert_eq!(ts.startup.len(), 1);
+    ts.pending = Update::default();
+    ts.on_audio(at + 1920, &v5_audio_block(1), NOW)
+        .expect("lost frame");
+    assert!(ts.pending.media_loss);
+    assert_eq!(ts.muxer().expect("AAC").tracks(), TrackSet::AudioOnly);
+    assert!(ts.startup.is_empty());
+    assert_eq!(
+        ts.concert_resume_after,
+        Some(at as i64 + 1920 + CONCERT_STEADY_TICKS)
+    );
+    ts.on_audio(100, &v5_audio_block(1), NOW)
+        .expect("reset clock");
+    assert_eq!(ts.concert_resume_after, None);
+    assert_eq!(ts.last_concert_fallback, None);
+}
+
+#[test]
+fn concert_recording_credit_expires_at_a_fallback_inside_the_same_batch() {
+    let mut ts = declared().with_concert_audio(true);
+    let idr = &frames()[0].2;
+    let mut at = 60 * 1920;
+    ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    ts.on_video(at, Some(at), idr, NOW).expect("initial IDR");
+    ts.on_audio(at, &v5_audio_block(1), NOW).expect("promotion");
+    ts.transport_gap(NOW);
+    ts.defer_concert_picture(false);
+    at += 1920;
+    ts.on_audio(at, &v5_audio_block(16), NOW)
+        .expect("mixed AAC");
+    at += 17 * 1920;
+    ts.on_audio(at, &v5_audio_block(16), NOW).expect("fallback");
+    at += 16 * 1920;
+    ts.on_video(at, Some(at), idr, NOW).expect("same batch IDR");
+    ts.on_audio(at, &v5_audio_block(1), NOW)
+        .expect("no return credit yet");
+    assert_eq!(ts.muxer().expect("AAC").tracks(), TrackSet::AudioOnly);
+    ts.defer_concert_picture(false);
+    at += 1920;
+    ts.on_video(at, Some(at), idr, NOW).expect("next batch IDR");
+    ts.on_audio(at, &v5_audio_block(1), NOW)
+        .expect("refreshed credit");
+    ts.finish(NOW).expect("seal");
+    let m = ts.muxer().expect("AV");
+    assert_eq!(m.tracks(), TrackSet::AudioVideo);
+    assert_eq!(m.audio_units(), (95, 0));
+}
+
+#[test]
+fn concert_queued_video_burst_waits_for_each_corresponding_aac_timestamp() {
+    let source = frames();
+    for changed in [false, true] {
+        let mut ts = declared().with_concert_audio(true);
+        let start = 60 * 1920;
+        ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+        ts.on_video(start, Some(start), &source[0].2, NOW)
+            .expect("promote");
+        ts.on_audio(start, &v5_audio_block(1), NOW)
+            .expect("mixed AU");
+        ts.transport_gap(NOW);
+        ts.on_audio(start + 1920, &v5_audio_block(63), NOW)
+            .expect("pause");
+        let resume = start + 75 * 1920;
+        ts.on_video(resume, Some(resume), &source[0].2, NOW)
+            .expect("returning IDR");
+        assert!(ts.waiting_for_concert_audio());
+        for n in 1..=7 {
+            let at = resume + n * 3000;
+            let mut picture = if changed && n == 1 {
+                vec![0, 0, 1, 0x68, 0xaa]
+            } else {
+                Vec::new()
+            };
+            picture.extend_from_slice(&source[1].2);
+            ts.on_video(at, Some(at), &picture, NOW)
+                .expect("queued successor");
+        }
+        ts.on_audio(start + 64 * 1920, &v5_audio_block(12), NOW)
+            .expect("catch up to IDR");
+        if changed {
+            assert!(
+                ts.waiting_keyframe && ts.startup.is_empty(),
+                "invalidated IDR"
+            );
+        } else {
+            assert!(ts.startup_replaying);
+            assert_eq!(ts.startup.len(), 7, "no future picture may cut AAC yet");
+        }
+        let before = ts.muxer().expect("hold").next_part_id();
+        ts.on_audio(resume + 1920, &v5_audio_block(35), NOW)
+            .expect("catch up");
+        assert!(ts.muxer().expect("progress").next_part_id() > before);
+        assert!(ts.startup.is_empty());
+        ts.finish(NOW).expect("seal");
+        assert_eq!(ts.muxer().expect("kept").audio_units(), (171, 0));
+    }
+}
+
+#[test]
+fn concert_holds_an_early_idr_until_in_flight_audio_reaches_it() {
+    let idr = &frames()[0].2;
+    let audio = v5_audio_block(1);
+    for lead in [10, 15] {
+        for before in [65, 201] {
+            let mut ts = declared().with_concert_audio(true);
+            ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+            let start = 60 * 1920;
+            ts.on_video(start, Some(start), idr, NOW).expect("promote");
+            ts.on_audio(start, &audio, NOW).expect("first mixed AU");
+            ts.transport_gap(NOW);
+            for i in 1..before {
+                ts.on_audio(start + i * 1920, &audio, NOW).expect("hold");
+            }
+            let return_at = start + (before + lead) * 1920;
+            ts.on_video(return_at, Some(return_at), idr, NOW)
+                .expect("offered IDR");
+            assert!(
+                ts.waiting_for_concert_audio(),
+                "before {before} lead {lead}"
+            );
+            let after = before + lead + 4;
+            for i in before..after {
+                ts.on_audio(start + i * 1920, &audio, NOW)
+                    .expect("in flight");
+            }
+            assert!(!ts.waiting_for_concert_audio());
+            let m = ts.muxer().expect("active");
+            if before == 65 {
+                assert_eq!(m.tracks(), TrackSet::AudioVideo);
+                assert!(!ts.waiting_keyframe);
+            } else {
+                assert_eq!(m.tracks(), TrackSet::AudioOnly, "crossed deadline");
+            }
+            ts.finish(NOW).expect("seal");
+            let m = ts.muxer().expect("recorded");
+            assert_eq!(
+                m.audio_units(),
+                (60 + after, 0),
+                "before {before} lead {lead}"
+            );
+            crate::playlist::RuleCheck::default()
+                .check(&crate::playlist::media(m, "p"))
+                .expect("valid transition");
+        }
+    }
+}
+
+#[test]
+fn concert_skips_an_idr_behind_the_sealed_edge_without_moving_sound() {
+    let mut ts = declared().with_concert_audio(true);
+    let idr = &frames()[0].2;
+    let audio = v5_audio_block(1);
+    ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    let start = 60 * 1920;
+    ts.on_video(start, Some(start), idr, NOW).expect("promote");
+    ts.on_audio(start, &audio, NOW).expect("first mixed AU");
+    ts.transport_gap(NOW);
+    let mut index = 1;
+    loop {
+        ts.on_audio(start + index * 1920, &audio, NOW)
+            .expect("hold");
+        if index > 30
+            && ts
+                .muxer()
+                .expect("mixed")
+                .stale_concert_idr(((index - 20) * 1920) as i64)
+        {
+            break;
+        }
+        index += 1;
+        assert!(index < 60, "expected a sealed part in the first second");
+    }
+    let breaks = ts.muxer().expect("mixed").breaks();
+    let late = start + (index - 20) * 1920;
+    ts.on_video(late, Some(late), idr, NOW).expect("late IDR");
+    assert!(ts.waiting_keyframe && ts.startup.is_empty());
+    for i in index + 1..=index + 47 {
+        ts.on_audio(start + i * 1920, &audio, NOW)
+            .expect("continuing AAC");
+    }
+    let fresh = start + (index + 47) * 1920;
+    ts.on_video(fresh, Some(fresh), idr, NOW)
+        .expect("valid IDR");
+    assert!(!ts.waiting_keyframe);
+    assert_eq!(ts.muxer().expect("same clock").breaks(), breaks);
+    ts.finish(NOW).expect("seal");
+    assert_eq!(
+        ts.muxer().expect("all AAC").audio_units(),
+        (60 + index + 48, 0)
+    );
+}
+
+#[test]
+fn concert_break_without_a_sync_picture_restarts_audio_on_the_retained_muxer() {
+    let mut ts = declared().with_concert_audio(true);
+    let source = frames();
+    ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    let start = 60 * 1920;
+    ts.on_video(start, Some(start), &source[0].2, NOW)
+        .expect("promote");
+    ts.on_audio(start, &v5_audio_block(4), NOW)
+        .expect("mixed AAC");
+    ts.on_video(start + 3000, Some(start + 3000), &source[1].2, NOW)
+        .expect("next picture");
+    ts.on_video(start + 180_000, Some(start + 180_000), &source[1].2, NOW)
+        .expect("jump");
+    assert!(ts.waiting_keyframe && ts.es.origin.is_none());
+    ts.on_audio(start + 4 * 1920, &v5_audio_block(70), NOW)
+        .expect("new audio");
+    ts.finish(NOW).expect("seal");
+    let m = ts.muxer().expect("resume audio");
+    assert_eq!(m.tracks(), TrackSet::AudioOnly);
+    assert_eq!(m.audio_units(), (134, 0));
+}
+
+#[test]
 fn concert_repeated_outage_defers_video_until_stable_and_capacity_returns() {
     let idr = &frames()[0].2;
     let audio = v5_audio_block(1);
@@ -1763,8 +2184,10 @@ fn concert_repeated_outage_defers_video_until_stable_and_capacity_returns() {
             index += 1;
         }
         index += 5;
+        ts.pending = Update::default();
         ts.on_audio(index * 1920, &audio, NOW)
             .expect("damaged audio");
+        assert!(ts.pending.media_loss, "report the hole to the recorder");
         index += 1;
         assert_eq!(ts.muxer().expect("fallback").tracks(), TrackSet::AudioOnly);
         assert_eq!(ts.concert_resume_after.is_some(), n == 1);

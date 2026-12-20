@@ -820,13 +820,14 @@ impl Publication {
         let result = self.stream.apply(|source, now| {
             if let Source::Ts(ts) = source
                 && session.recorder_factory.is_some()
-                && let Some(muxer) = ts.muxer().filter(|m| m.video().is_none())
             {
-                ts.defer_concert_picture(
-                    !session
-                        .rolls
-                        .allows_concert_picture(muxer.published_media()),
-                );
+                // A mixed batch can itself enter AAC fallback. The roll
+                // must be charged before a subsequent IDR spends credit.
+                let defer = ts.muxer().is_some_and(|m| {
+                    m.video().is_none()
+                        && !session.rolls.allows_concert_picture(m.published_media())
+                });
+                ts.defer_concert_picture(defer);
             }
             let before = source.dropped_packets();
             let result = f(source, now);

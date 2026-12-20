@@ -274,21 +274,32 @@ IDR and parameter sets can restart the picture.
 After startup the last picture can be held. AAC keeps advancing in
 independent parts under the same initialisation while waiting for an
 IDR. Part metadata describes the tracks actually present. The next IDR
-normally starts a new segment on the existing clock. When a hold would
-exceed the segment limit, or the AAC clock breaks during the hold, the
-server can switch to a separate AAC run if whole samples fit the
+normally starts a new segment on the existing clock. The live hold
+leaves two AAC frames for interleaving, about 43 ms at 48 kHz. An IDR
+up to one second behind already sealed sound is skipped. Video can
+therefore wait another GOP while the audio clock keeps moving. If the IDR arrives
+ahead of the audio during the hold, the bounded startup queue can keep
+the picture for up to one second of media while the audio catches up.
+Video that exceeds the queue or crosses into another audio epoch may
+need a fresh IDR. At low AAC sample rates the part target can increase
+to fit a whole AAC frame with 2 ms of timestamp jitter.
+
+When a hold would exceed the segment limit, or the AAC clock breaks
+during the hold, the server can switch to a separate AAC run if whole samples fit the
 inherited part timing. Each change of tracks opens a new immutable HLS
 initialisation, a discontinuity and a separate recording file. An
 extended outage may therefore produce A/V, audio-only, then A/V files.
 Retain all files and use a player that handles track changes.
 
-During an audio-only run, the server keeps a bounded 160 ms lookahead
+During a separate audio-only run, the server keeps a bounded 160 ms lookahead
 to associate interleaved AAC with a returning picture. If a second
 mid-show fallback occurs within two minutes, the server waits for ten
 seconds without a transport or audio gap before trying video again.
 Repeated loss can therefore leave the programme in audio-only mode.
 When recording is enabled the server also checks the actual roll budget
-before restoring video. It needs credit for the return and, for a burst
+before restoring video. A fallback consumes its roll before a further
+return can be approved, even for back-to-back packets from the encoder.
+It needs credit for the return and, for a burst
 of two or more, another fallback. Refill requires elapsed media and
 wall time. The default burst is eight rolls with one regained per minute.
 This check preserves the configured limits. It cannot recover an
