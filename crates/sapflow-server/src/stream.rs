@@ -24,6 +24,8 @@ pub struct LiveStream {
     cfg: MuxerConfig,
     state: Mutex<State>,
     session: Mutex<Session>,
+    #[cfg(test)]
+    pub(crate) panic_on_finish: AtomicBool,
     version: watch::Sender<u64>,
     fragments: Budget,
     /// When the stream was first claimed, for [`STARTING_FOR`].
@@ -482,6 +484,8 @@ impl LiveStream {
                 clean_close: None,
                 unpublish: None,
             }),
+            #[cfg(test)]
+            panic_on_finish: AtomicBool::new(false),
             version: watch::Sender::new(0),
             fragments,
             claimed: Instant::now(),
@@ -665,11 +669,37 @@ impl LiveStream {
     /// Finalise only this session's accepted parser input, while its caller
     /// holds the session (and registry) lock. No successor can change source or
     /// recording policy before loss attribution, codec rollover and tail feed.
-    fn finish_connection(&self, session: &mut Session) {
+    /// A panicking drain cannot be retried or resumed. This runs from Drop
+    /// too, potentially during an unrelated unwind. Invalidate the receipt
+    /// and mark all open writers before the registry releases the path.
+    fn finish_connection(&self, session: &mut Session) -> bool {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drain_connection(session);
+        }))
+        .is_ok()
+        {
+            return true;
+        }
+        tracing::error!(path = %self.path.as_path(), "terminal ingest panicked, closing stream");
+        session.unpublish(&self.path);
+        session.rtmp_progress = None;
+        session.stopped_live = false;
+        session.mark_recording_incomplete(session.generation, IncompleteReason::IngestError);
+        if let Some((_, outgoing)) = &session.outgoing {
+            outgoing.mark_incomplete(IncompleteReason::IngestError);
+        }
+        false
+    }
+
+    fn drain_connection(&self, session: &mut Session) {
         let (result, changed) = {
             let mut state = self.lock();
             if state.closed {
                 return;
+            }
+            #[cfg(test)]
+            if self.panic_on_finish.swap(false, Ordering::Relaxed) {
+                panic!("synthetic terminal ingest failure");
             }
             // Repeated finishes return early; log the trim only once.
             let trimmed_before = state.ingest.trimmed_audio_tail();
@@ -1034,6 +1064,15 @@ pub enum Claim {
     Resumed,
 }
 
+/// Admission and its optional RTMP starting point are one decision. By the
+/// time a socket writes its response, shutdown may already have sealed it.
+pub(crate) struct Claimed {
+    pub stream: Arc<LiveStream>,
+    pub generation: u64,
+    pub claim: Claim,
+    pub initial_progress: Option<([u8; 16], u64)>,
+}
+
 /// An atomic end-of-connection decision, captured before a successor claim.
 pub enum Retirement {
     Stale,
@@ -1344,9 +1383,7 @@ impl Registry {
             .ok()
     }
 
-    /// Configure the accepted connection before another claim can observe it.
-    /// The cold setup runs under map -> session ownership; it must not re-enter
-    /// the registry or perform file IO. Ingest never calls this callback.
+    #[cfg(test)]
     pub fn claim_configured(
         &self,
         path: &StreamPath,
@@ -1356,6 +1393,22 @@ impl Registry {
         max_rtmp_publishers: usize,
         configure: impl FnOnce(&mut Session, Claim),
     ) -> Result<(Arc<LiveStream>, u64, Claim), ClaimError> {
+        self.claim_with_progress(path, cfg, kind, take_over, max_rtmp_publishers, configure)
+            .map(|c| (c.stream, c.generation, c.claim))
+    }
+
+    /// Configure the accepted connection before another claim can observe it.
+    /// The cold setup runs under map -> session ownership; it must not re-enter
+    /// the registry or perform file IO. Ingest never calls this callback.
+    pub(crate) fn claim_with_progress(
+        &self,
+        path: &StreamPath,
+        cfg: MuxerConfig,
+        kind: SourceKind,
+        take_over: impl Into<TakeOver>,
+        max_rtmp_publishers: usize,
+        configure: impl FnOnce(&mut Session, Claim),
+    ) -> Result<Claimed, ClaimError> {
         let take_over = take_over.into();
         let mut map = self.map();
         // Read under the map lock that stop_all sets it under.
@@ -1388,6 +1441,7 @@ impl Registry {
                         .map_err(|_| ClaimError::PublisherLimit)?,
                 });
             }
+            let mut drained = true;
             if session.attached {
                 // Preserve accepted terminal parser input and recorder loss
                 // attribution before replacing the source under this owner.
@@ -1402,7 +1456,7 @@ impl Registry {
                         IncompleteReason::EndOfInput,
                     );
                 }
-                stream.finish_connection(&mut session);
+                drained = stream.finish_connection(&mut session);
                 if interrupted_rtmp {
                     session.mark_recording_incomplete(
                         session.generation,
@@ -1418,13 +1472,14 @@ impl Registry {
             // Even if this claim needs a fresh stream after expiry,
             // the replaced connection no longer owns the old generation.
             session.generation += 1;
-            // A delayed expiry task cannot extend the original outage window.
-            if session
-                .outage_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
+            // Never reuse a damaged parser. A delayed expiry task cannot
+            // extend the original outage window either.
+            if !drained
+                || session
+                    .outage_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
             {
-                drop(session);
-                Self::end(&mut map, &stream);
+                Self::end(&mut map, &stream, session);
             } else {
                 session.attached = true;
                 session.last_input = Instant::now();
@@ -1450,7 +1505,12 @@ impl Registry {
                 if revoked || !same_owner || !was_rtmp || !matches!(kind, SourceKind::Flv) {
                     session.rtmp_progress = Session::new_progress(kind);
                 }
-                return Ok((stream.clone(), session.generation, Claim::Resumed));
+                return Ok(Claimed {
+                    stream: stream.clone(),
+                    generation: session.generation,
+                    claim: Claim::Resumed,
+                    initial_progress: session.rtmp_progress(session.generation),
+                });
             }
         }
         if !self.admits_new_stream(&map) {
@@ -1475,9 +1535,18 @@ impl Registry {
             presentation_permit,
             self.budget(),
         ));
-        configure(&mut stream.session(), Claim::Fresh);
+        let initial_progress = {
+            let mut session = stream.session();
+            configure(&mut session, Claim::Fresh);
+            session.rtmp_progress(0)
+        };
         map.insert(path.event_id().to_owned(), stream.clone());
-        Ok((stream, 0, Claim::Fresh))
+        Ok(Claimed {
+            stream,
+            generation: 0,
+            claim: Claim::Fresh,
+            initial_progress,
+        })
     }
 
     pub fn get(&self, event_id: &str) -> Option<Arc<LiveStream>> {
@@ -1555,15 +1624,14 @@ impl Registry {
         }
         session.unpublish(&stream.path);
         session.attached = false;
-        stream.finish_connection(&mut session);
+        let drained = stream.finish_connection(&mut session);
         session.publication_permit = None;
-        if hold {
+        if drained && hold {
             // Keep claim() excluded until the previous run and recording tail
             // are closed. A new publisher must not race this interruption.
             return true;
         }
-        drop(session);
-        Self::end(&mut map, stream);
+        Self::end(&mut map, stream, session);
         false
     }
 
@@ -1610,7 +1678,7 @@ impl Registry {
             session.attached = false;
             session.publication_permit = None;
             // Only stop_all may seal a still-current owner before its socket retires.
-            let receipt = if session.stopped_live && !session.revoked {
+            let receipt = if std::mem::take(&mut session.stopped_live) && !session.revoked {
                 session.rtmp_progress
             } else {
                 None
@@ -1619,7 +1687,7 @@ impl Registry {
         }
         session.hold_remaining(grace, Instant::now());
         session.attached = false;
-        stream.finish_connection(&mut session);
+        let drained = stream.finish_connection(&mut session);
         session.publication_permit = None;
         let receipt = if client_finished && !session.revoked {
             session.rtmp_progress
@@ -1628,11 +1696,10 @@ impl Registry {
         };
         // Terminal parsing cannot extend the original reconnect deadline.
         let remaining = session.hold_remaining(grace, Instant::now());
-        if can_hold && !remaining.is_zero() && stream.has_content() {
+        if drained && can_hold && !remaining.is_zero() && stream.has_content() {
             return (Retirement::Held(remaining), receipt);
         }
-        drop(session);
-        Self::end(&mut map, stream);
+        Self::end(&mut map, stream, session);
         (Retirement::Ended, receipt)
     }
 
@@ -1646,8 +1713,7 @@ impl Registry {
         if session.generation != generation || session.attached || stream.lock().closed {
             return false;
         }
-        drop(session);
-        Self::end(&mut map, stream);
+        Self::end(&mut map, stream, session);
         true
     }
 
@@ -1662,16 +1728,11 @@ impl Registry {
         {
             return false;
         }
-        let mut session = stream.session();
+        let session = stream.session();
         if session.generation != generation || stream.lock().closed {
             return false;
         }
-        session.unpublish(&stream.path);
-        session.attached = false;
-        stream.finish_connection(&mut session);
-        session.publication_permit = None;
-        drop(session);
-        Self::end(&mut map, stream);
+        Self::end(&mut map, stream, session);
         true
     }
 
@@ -1705,35 +1766,29 @@ impl Registry {
         let streams: Vec<_> = map.values().cloned().collect();
         let mut stopped = Stopped::default();
         for stream in streams {
-            {
-                let mut session = stream.session();
-                if stream.lock().closed {
-                    continue;
-                }
-                let generation = session.generation;
-                let live = session.attached;
-                if live {
-                    // Before the terminal drain, whose loss would otherwise
-                    // be the recording's first reason.
-                    session.mark_recording_incomplete(generation, IncompleteReason::ServerStopped);
-                    stopped.live += 1;
-                } else {
-                    stopped.held += 1;
-                }
-                session.unpublish(&stream.path);
-                if live {
-                    // The terminal drain can start a codec epoch and roll the
-                    // recording to a new, unmarked file: mark that one too (a
-                    // reason it already has is kept). end's drain repeats
-                    // nothing.
-                    stream.finish_connection(&mut session);
-                    session.mark_recording_incomplete(generation, IncompleteReason::ServerStopped);
-                    // No concurrent push between the final drain and end.
-                    session.attached = false;
-                    session.stopped_live = true;
-                }
+            let mut session = stream.session();
+            if stream.lock().closed {
+                continue;
             }
-            Self::end(&mut map, &stream);
+            if session.attached {
+                let generation = session.generation;
+                // Before the terminal drain, whose loss would otherwise
+                // be the recording's first reason.
+                session.mark_recording_incomplete(generation, IncompleteReason::ServerStopped);
+                stopped.live += 1;
+                session.unpublish(&stream.path);
+                // The terminal drain can start a codec epoch and roll the
+                // recording to a new, unmarked file: mark that one too (a
+                // reason it already has is kept). A failed drain must
+                // never confirm a prefix to a waiting publisher.
+                let drained = stream.finish_connection(&mut session);
+                session.mark_recording_incomplete(generation, IncompleteReason::ServerStopped);
+                session.attached = false;
+                session.stopped_live = drained;
+            } else {
+                stopped.held += 1;
+            }
+            Self::end(&mut map, &stream, session);
         }
         drop(map);
         self.rtmp_stop.send_replace(());
@@ -1742,25 +1797,31 @@ impl Registry {
 
     /// Frees the path (if still this stream's), closes the stream, and
     /// finishes its recording. Called with the map locked.
-    fn end(map: &mut HashMap<String, Arc<LiveStream>>, stream: &Arc<LiveStream>) {
+    fn end(
+        map: &mut HashMap<String, Arc<LiveStream>>,
+        stream: &Arc<LiveStream>,
+        mut session: MutexGuard<'_, Session>,
+    ) {
+        session.unpublish(&stream.path);
         if map
             .get(stream.path.event_id())
             .is_some_and(|s| Arc::ptr_eq(s, stream))
         {
             map.remove(stream.path.event_id());
         }
-        // Repeating a terminal drain is harmless. This also covers expiry
-        // after a held connection, without duplicating its final AAC part.
-        let recorder = {
-            let mut session = stream.session();
+        // A detached owner has already drained or failed. Never retry a
+        // partially unwound parser. Explicit termination of a live owner
+        // owes its callback before the drain can release a writer.
+        if session.attached {
             stream.finish_connection(&mut session);
-            session.attached = false;
-            session.publication_permit = None;
-            stream.close();
-            // Actual writer completion follows channel closure, not removal
-            // from the registry or a requested transport shutdown.
-            (session.outgoing.take(), session.recorder.take())
-        };
+        }
+        session.attached = false;
+        session.publication_permit = None;
+        stream.close();
+        // Actual writer completion follows channel closure, not removal
+        // from the registry or a requested transport shutdown.
+        let recorder = (session.outgoing.take(), session.recorder.take());
+        drop(session);
         drop(recorder);
     }
 }
@@ -2258,6 +2319,61 @@ mod publication_capacity_tests {
                     None
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stop_receipts_are_single_use_and_a_panicking_drain_cannot_block_its_neighbour() {
+        let registry = Registry::default();
+        let (bad, g, _) = attach(&registry, 2, "bad", SourceKind::Flv).expect("owner");
+        let (good, h, _) = attach(&registry, 2, "good", SourceKind::Flv).expect("other");
+        let expected = good.session().rtmp_progress(h).expect("receipt");
+        bad.panic_on_finish.store(true, Ordering::Relaxed);
+        assert_eq!(registry.stop_all().live, 2);
+        assert!(registry.get("event-bad").is_none());
+        assert!(registry.get("event-good").is_none());
+        assert!(bad.lock().closed && good.lock().closed);
+        assert_eq!(registry.active_rtmp_publishers(), 0);
+        let receipt = |stream, generation, finished| {
+            registry
+                .retire_with_receipt(stream, generation, Duration::ZERO, false, finished)
+                .1
+        };
+        assert_eq!(receipt(&bad, g, false), None);
+        assert_eq!(receipt(&good, h, false), Some(expected));
+        assert_eq!(receipt(&good, h, true), None);
+        assert_eq!(receipt(&bad, g, true), None);
+    }
+
+    #[test]
+    fn failed_terminal_ingest_never_holds_a_permit_or_resumes_a_damaged_stream() {
+        for takeover in [false, true] {
+            let registry = Registry::default().with_takeover_silence(Duration::ZERO);
+            let claim = || attach(&registry, 1, "fault", SourceKind::Flv).expect("owner");
+            let (failed, generation, _) = claim();
+            let old = failed.session().rtmp_progress(generation).expect("receipt");
+            failed.panic_on_finish.store(true, Ordering::Relaxed);
+            if !takeover {
+                let (outcome, receipt) = registry.retire_with_receipt(
+                    &failed,
+                    generation,
+                    Duration::from_secs(60),
+                    true,
+                    true,
+                );
+                assert!(matches!(outcome, Retirement::Ended));
+                assert!(registry.get("event-fault").is_none());
+                assert_eq!(receipt, None);
+                assert_eq!(registry.active_rtmp_publishers(), 0);
+            }
+            let (next, current, how) = claim();
+            assert_eq!(how, Claim::Fresh);
+            assert!(!Arc::ptr_eq(&failed, &next));
+            assert!(failed.lock().closed);
+            assert_ne!(next.session().rtmp_progress(current), Some(old));
+            assert_eq!(registry.active_rtmp_publishers(), 1);
+            assert!(registry.terminate(&next, current));
+            assert_eq!(registry.active_rtmp_publishers(), 0);
         }
     }
 

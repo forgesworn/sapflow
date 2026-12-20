@@ -387,8 +387,8 @@ impl Conn<'_> {
                     }
                 };
                 match begun {
-                    Ok(p) => {
-                        if let Some((epoch, units)) = p.rtmp_progress() {
+                    Ok(mut p) => {
+                        if let Some((epoch, units)) = p.advertise_rtmp() {
                             rtmp.accept_publish_with_receipts(epoch, units);
                         } else {
                             rtmp.accept_publish();
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_push_after_server_stop_does_not_lose_or_advance_the_final_receipt() {
+    async fn stop_before_the_publish_reply_preserves_both_ends_of_the_negotiation() {
         let mut fixture = crate::publish::loss_tests::Fixture::new();
         Arc::get_mut(&mut fixture.app)
             .expect("only owner")
@@ -669,8 +669,23 @@ mod tests {
         let mut publisher = fixture.begin_kind(SourceKind::Flv);
         let receipt = publisher.rtmp_progress().expect("owner");
         assert_eq!(fixture.app.streams.stop_all().live, 1);
+        assert_eq!(publisher.rtmp_progress(), None, "no live owner");
+        assert_eq!(publisher.advertise_rtmp(), Some(receipt));
         assert!(publisher.push_rtmp_audio(0, &[0xaf, 1, 8]).is_err());
         assert_eq!(publisher.end_rtmp(false), Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn stop_without_negotiating_sf1_does_not_send_an_epoch() {
+        let mut fixture = crate::publish::loss_tests::Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("only owner")
+            .config
+            .recordings = None;
+        let publisher = fixture.begin_kind(SourceKind::Flv);
+        assert!(publisher.rtmp_progress().is_some());
+        assert_eq!(fixture.app.streams.stop_all().live, 1);
+        assert_eq!(publisher.end_rtmp(false), None);
     }
 
     #[tokio::test]

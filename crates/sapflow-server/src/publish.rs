@@ -17,7 +17,7 @@ use crate::publish_sessions::ScopedLease;
 #[cfg(test)]
 use crate::recorder::Recorder;
 use crate::recorder::{IncompleteReason, RecorderFactory};
-use crate::stream::{Claim, ClaimError, LiveStream, Retirement, Source, SourceKind};
+use crate::stream::{Claim, ClaimError, Claimed, LiveStream, Retirement, Source, SourceKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -124,6 +124,8 @@ pub struct Publication {
     app: Arc<App>,
     pub stream: Arc<LiveStream>,
     generation: u64,
+    initial_progress: Option<([u8; 16], u64)>,
+    advertised_progress: bool,
     published: bool,
     retired: bool,
     connected: Instant,
@@ -607,9 +609,14 @@ impl Publication {
         };
         let recorder_factory = Self::recorder_factory(app, &req.path, &callbacks);
         let mut recording = false;
-        let (stream, generation, claim) = app
+        let Claimed {
+            stream,
+            generation,
+            claim,
+            initial_progress,
+        } = app
             .streams
-            .claim_configured(
+            .claim_with_progress(
                 &req.path,
                 cfg,
                 kind,
@@ -652,6 +659,8 @@ impl Publication {
             app: app.clone(),
             stream,
             generation,
+            initial_progress,
+            advertised_progress: false,
             published: false,
             connected: now,
             last_health: now,
@@ -758,7 +767,14 @@ impl Publication {
         }
     }
 
-    /// Authenticated RTMP publish response, before this connection's media.
+    /// Advertise the starting point captured at admission. Looking up the
+    /// live generation here could lose the offer during a concurrent stop.
+    pub(crate) fn advertise_rtmp(&mut self) -> Option<([u8; 16], u64)> {
+        self.advertised_progress = self.initial_progress.is_some();
+        self.initial_progress
+    }
+
+    #[cfg(test)]
     pub(crate) fn rtmp_progress(&self) -> Option<([u8; 16], u64)> {
         self.stream.session().rtmp_progress(self.generation)
     }
@@ -766,7 +782,10 @@ impl Publication {
     /// The generation may change as soon as retirement releases the
     /// registry lock. Only return the receipt captured during that drain.
     pub(crate) fn end_rtmp(mut self, client_finished: bool) -> Option<([u8; 16], u64)> {
-        self.retire(client_finished)
+        let (epoch, units) = self.retire(client_finished)?;
+        let (advertised, initial) = self.initial_progress?;
+        (self.advertised_progress && epoch == advertised && units >= initial)
+            .then_some((epoch, units))
     }
 
     /// Feeds media. An error means the publisher should be dropped.
@@ -1133,6 +1152,36 @@ pub(crate) mod loss_tests {
             })
             .await
             .expect("bounded completion")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_drain_releases_the_path_and_syncs_the_incomplete_prefix_once() {
+        for terminate in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut owner = fixture.begin();
+            owner.grace = Duration::from_secs(60);
+            Fixture::feed(&mut owner);
+            fixture.expect_callback("publish");
+            let stream = owner.stream.clone();
+            stream.panic_on_finish.store(true, Ordering::Relaxed);
+            if terminate {
+                assert!(fixture.app.streams.terminate(&stream, owner.generation));
+                owner.end();
+            } else {
+                // Publication::drop can itself be running during an unwind.
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _owner = owner;
+                    panic!("synthetic connection task panic");
+                }));
+                assert!(failed.is_err());
+            }
+            assert!(fixture.app.streams.get("event-a").is_none());
+            assert!(stream.session().recorder.is_none());
+            fixture.expect_callback("unpublish");
+            let completion = fixture.completion("incomplete").await;
+            assert_eq!(completion["recordingReason"], "ingest-error");
+            assert!(fixture.callbacks.try_recv().is_err());
         }
     }
 
@@ -1603,6 +1652,44 @@ mod publication_capacity_tests {
     }
 
     #[tokio::test]
+    async fn app_authorised_progress_follows_only_an_identical_grant() {
+        use crate::publish_auth::stub::Answer;
+        const KEY: &str = "gig-key";
+        let (fixture, stub) = guarded_app(Answer::Password(KEY)).await;
+        let mut first = rtmp(&fixture.app, KEY).await.expect("holder");
+        let (epoch, _) = first.advertise_rtmp().expect("offer");
+        {
+            let mut session = first.stream.session();
+            session.accepted_rtmp_aac(Some(31));
+            session.backdate_input(Duration::from_secs(61));
+        }
+        let mut resumed = rtmp(&fixture.app, KEY).await.expect("same grant");
+        assert_eq!(resumed.advertise_rtmp(), Some((epoch, 31)));
+        resumed
+            .stream
+            .session()
+            .backdate_input(Duration::from_secs(61));
+        // The app may restrict by source address. Even when it admits
+        // this request, the new grant cannot inherit another grant's count.
+        let mut changed = Publication::begin_authorised(
+            &fixture.app,
+            &keyed(KEY),
+            SourceKind::Flv,
+            "127.0.0.2".parse().expect("loopback"),
+        )
+        .await
+        .expect("new grant");
+        assert!(Arc::ptr_eq(&first.stream, &changed.stream));
+        assert_eq!(rechecks(&stub), [false, false, false]);
+        let (next, count) = changed.advertise_rtmp().expect("new offer");
+        assert_ne!(next, epoch);
+        assert_eq!(count, 0);
+        assert_eq!(first.end_rtmp(true), None);
+        assert_eq!(resumed.end_rtmp(true), None);
+        assert_eq!(changed.end_rtmp(true), Some((next, 0)));
+    }
+
+    #[tokio::test]
     async fn a_holder_whose_key_the_app_still_admits_keeps_its_stage() {
         use crate::publish_auth::stub::Answer;
         const KEY: &str = "gig-key-still-valid";
@@ -1944,7 +2031,7 @@ mod publication_capacity_tests {
             .expect("recorded accepted prefix");
         let generation = old.generation;
         let queued = fixture.callbacks.len();
-        let new = Publication::begin(&fixture.app, &request("a"), SourceKind::Flv, from)
+        let mut new = Publication::begin(&fixture.app, &request("a"), SourceKind::Flv, from)
             .expect("same-path replacement while cap is full");
         assert!(Arc::ptr_eq(&old.stream, &new.stream));
         assert!(new.generation > generation);
@@ -1978,6 +2065,7 @@ mod publication_capacity_tests {
         fixture.expect_callback("publish");
         let progress = new.rtmp_progress().expect("inherited receipt");
         assert_eq!(progress.1, 64);
+        assert_eq!(new.advertise_rtmp(), Some(progress));
         assert_eq!(new.end_rtmp(true), Some(progress));
         fixture.expect_callback("unpublish");
         assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
