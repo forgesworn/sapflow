@@ -169,6 +169,10 @@ pub struct Session {
     since_ack: u64,
     tracks: Option<TrackSet>,
     media_started: bool,
+    // Advertised only by origins which can return the final count on
+    // a clean publisher close. Consumed once, after the terminal drain.
+    confirm_close: bool,
+    closed_stream: Option<u32>,
 }
 
 impl Default for Session {
@@ -196,6 +200,8 @@ impl Session {
             since_ack: 0,
             tracks: None,
             media_started: false,
+            confirm_close: false,
+            closed_stream: None,
         };
         s.control(SET_CHUNK_SIZE, &OUT_CHUNK_SIZE.to_be_bytes());
         s.writer.set_chunk_size(OUT_CHUNK_SIZE);
@@ -305,6 +311,26 @@ impl Session {
         ));
     }
 
+    /// Accept with an explicit promise to acknowledge a complete
+    /// publisher close after draining the final ingest unit.
+    pub fn accept_publish_with_receipts(&mut self, epoch: [u8; 16], aac_units: u64) {
+        if !matches!(self.state, State::Pending(_)) {
+            return;
+        }
+        self.confirm_close = true;
+        self.accept_publish_with_progress(epoch, aac_units);
+    }
+
+    /// Confirm an ordinary close only for an admitted stream which
+    /// negotiated it. A partial interleaved message prevents confirmation.
+    pub fn confirm_publish_close(&mut self, epoch: [u8; 16], aac_units: u64) {
+        if let Some(id) = self.closed_stream.take()
+            && !self.unfinished_input()
+        {
+            self.terminal_status(id, epoch, aac_units);
+        }
+    }
+
     /// Ends the active publish with its final sealed AAC prefix. Call this
     /// only for the authenticated owner after terminal ingest has drained.
     /// A refusal, a client close or a repeated stop cannot produce a receipt.
@@ -313,6 +339,10 @@ impl Session {
             return;
         };
         self.state = State::Done;
+        self.terminal_status(id, epoch, aac_units);
+    }
+
+    fn terminal_status(&mut self, id: u32, epoch: [u8; 16], aac_units: u64) {
         self.on_status(
             id,
             "status",
@@ -540,6 +570,7 @@ impl Session {
                         _ => true,
                     };
                     if ours {
+                        self.closed_stream = self.confirm_close.then_some(id);
                         self.state = State::Done;
                         return Ok(Some(Event::Finished));
                     }
@@ -587,17 +618,21 @@ impl Session {
     }
 
     fn on_status(&mut self, stream_id: u32, level: &str, code: &str, description: &str) {
+        let mut fields = vec![
+            ("level".into(), Value::String(level.into())),
+            ("code".into(), Value::String(code.into())),
+            ("description".into(), Value::String(description.into())),
+        ];
+        if self.confirm_close && code == "NetStream.Publish.Start" {
+            fields.push(("sf1Close".into(), Value::Boolean(true)));
+        }
         self.command(
             stream_id,
             &[
                 Value::String("onStatus".into()),
                 Value::Number(0.0),
                 Value::Null,
-                Value::Object(vec![
-                    ("level".into(), Value::String(level.into())),
-                    ("code".into(), Value::String(code.into())),
-                    ("description".into(), Value::String(description.into())),
-                ]),
+                Value::Object(fields),
             ],
         );
     }
@@ -865,6 +900,51 @@ pub(crate) mod tests {
         refused.refuse_publish("NetStream.Publish.Denied", "refused");
         refused.accept_publish_with_progress(epoch, 1);
         assert!(!refused.take_output().windows(4).any(|b| b == b"SF1:"));
+    }
+
+    #[test]
+    fn ordinary_close_receipt_requires_advertisement_and_an_exact_close() {
+        for advertised in [false, true] {
+            let mut client = Client::new();
+            let mut sess = up_to_publish(&mut client);
+            let epoch = [5; 16];
+            if advertised {
+                sess.accept_publish_with_receipts(epoch, 2);
+            } else {
+                sess.accept_publish_with_progress(epoch, 2);
+            }
+            let replies = client.replies(&sess.take_output());
+            assert_eq!(
+                commands(&replies[1..])[0][3].get("sf1Close"),
+                advertised.then_some(&Value::Boolean(true))
+            );
+            sess.confirm_publish_close(epoch, 3);
+            assert!(sess.take_output().is_empty());
+            for stream in [2, 1] {
+                sess.feed(&client.command(
+                    0,
+                    &[s("deleteStream"), n(0.), Value::Null, n(f64::from(stream))],
+                ))
+                .expect("close");
+                assert_eq!(sess.poll(), Ok((stream == 1).then_some(Event::Finished)));
+                sess.confirm_publish_close(epoch, 7);
+                let replies = client.replies(&sess.take_output());
+                if advertised && stream == 1 {
+                    let reply = commands(&replies);
+                    assert_eq!(reply.len(), 1);
+                    assert_eq!(
+                        reply[0][3].get("description"),
+                        Some(&s(
+                            "Stopped publishing. SF1:05050505050505050505050505050505:7"
+                        ))
+                    );
+                } else {
+                    assert!(replies.is_empty());
+                }
+            }
+            sess.confirm_publish_close(epoch, 8);
+            assert!(sess.take_output().is_empty());
+        }
     }
 
     #[test]

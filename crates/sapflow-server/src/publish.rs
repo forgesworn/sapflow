@@ -764,11 +764,13 @@ impl Publication {
     /// Retire under the same registry lock as stop_all before checking who
     /// ended this connection. A push that raced the stop can have failed as
     /// superseded even though this owner is due the final receipt.
-    pub(crate) fn end_rtmp(self) -> Option<([u8; 16], u64)> {
+    pub(crate) fn end_rtmp(self, client_finished: bool) -> Option<([u8; 16], u64)> {
         let stream = self.stream.clone();
         let generation = self.generation;
         self.end();
-        stream.session().stopped_rtmp_progress(generation)
+        stream
+            .session()
+            .stopped_rtmp_progress(generation, client_finished)
     }
 
     /// Feeds media. An error means the publisher should be dropped.

@@ -330,9 +330,15 @@ async fn connection(
         } else {
             p.loss_notice().mark_clean_close();
         }
-        if let Some((epoch, units)) = p.end_rtmp()
+        let complete = result.is_ok() && !protocol_failed && !rtmp.unfinished_input();
+        if let Some((epoch, units)) = p.end_rtmp(complete)
             && !write_failed
         {
+            // Only the matching session state may write a reply. A
+            // server stop and a publisher close can race one another.
+            if complete {
+                rtmp.confirm_publish_close(epoch, units);
+            }
             rtmp.stop_publish_with_progress(epoch, units);
             let reply = rtmp.take_output();
             if !reply.is_empty() {
@@ -380,7 +386,7 @@ impl Conn<'_> {
                 match begun {
                     Ok(p) => {
                         if let Some((epoch, units)) = p.rtmp_progress() {
-                            rtmp.accept_publish_with_progress(epoch, units);
+                            rtmp.accept_publish_with_receipts(epoch, units);
                         } else {
                             rtmp.accept_publish();
                         }
@@ -661,7 +667,37 @@ mod tests {
         let receipt = publisher.rtmp_progress().expect("owner");
         assert_eq!(fixture.app.streams.stop_all().live, 1);
         assert!(publisher.push_rtmp_audio(0, &[0xaf, 1, 8]).is_err());
-        assert_eq!(publisher.end_rtmp(), Some(receipt));
+        assert_eq!(publisher.end_rtmp(false), Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn publisher_close_receipt_matches_the_complete_tail_even_without_grace() {
+        let mut fixture = crate::publish::loss_tests::Fixture::new();
+        let (mut socket, mut publisher, server, (epoch, initial)) =
+            open_publisher(fixture.app.clone(), TrackSet::AudioOnly).await;
+        assert_eq!(initial, 0);
+        publisher.send_aac_config(&[0x11, 0x88]).expect("ASC");
+        for frame in 0..121 {
+            publisher
+                .send_aac(frame * 1024 / 48, &[0x5a; 64])
+                .expect("AAC");
+        }
+        publisher.finish().expect("finish");
+        socket
+            .write_all(&publisher.take_output())
+            .await
+            .expect("write");
+        let reply = stop_reply(socket).await;
+        server.await.expect("task").expect("clean exit");
+        assert_eq!(
+            receipt(&reply, b"Stopped publishing. SF1:"),
+            Some((epoch, 121))
+        );
+        let body = fixture.completion("finalised").await;
+        assert_eq!(
+            crate::publish::terminal_tests::recording_samples(&body),
+            121
+        );
     }
 
     #[tokio::test]
@@ -748,6 +784,10 @@ mod tests {
                         .await
                         .expect("strict parser rejection input");
                 }
+            }
+            if ending == "cut-interleaved" {
+                let reply = stop_reply(socket).await;
+                assert_eq!(receipt(&reply, b"Stopped publishing. SF1:"), None);
             }
             let result = tokio::time::timeout(Duration::from_secs(3), server)
                 .await

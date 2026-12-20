@@ -145,6 +145,16 @@ impl Connection {
         self.session.accept_publish_with_progress(epoch, aac_units);
     }
 
+    /// Advertise terminal AAC confirmation on a clean publisher close.
+    pub fn accept_publish_with_receipts(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.session.accept_publish_with_receipts(epoch, aac_units);
+    }
+
+    /// Confirm an ordinary close after the exact owner has retired.
+    pub fn confirm_publish_close(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.session.confirm_publish_close(epoch, aac_units);
+    }
+
     /// Ends the current publish after a server stop, reporting only sealed AAC.
     /// See [`Session::stop_publish_with_progress`].
     pub fn stop_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {

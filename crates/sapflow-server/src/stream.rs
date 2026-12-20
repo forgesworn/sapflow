@@ -289,9 +289,19 @@ impl Session {
         }
     }
 
-    /// Available after retirement only if the server stopped this owner.
-    pub(crate) fn stopped_rtmp_progress(&self, generation: u64) -> Option<([u8; 16], u64)> {
-        if self.stopped_live && self.generation == generation && !self.revoked {
+    /// Only the exact retired owner may receive a sealed prefix.
+    /// Recheck generation and revocation after the final drain, including
+    /// a reconnect or shutdown that raced the previous socket.
+    pub(crate) fn stopped_rtmp_progress(
+        &self,
+        generation: u64,
+        client_finished: bool,
+    ) -> Option<([u8; 16], u64)> {
+        if (self.stopped_live || client_finished)
+            && !self.attached
+            && self.generation == generation
+            && !self.revoked
+        {
             self.rtmp_progress
         } else {
             None
