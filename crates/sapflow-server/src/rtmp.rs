@@ -553,6 +553,7 @@ mod tests {
     async fn server_stop_seals_the_final_aac_part_and_wakes_an_idle_tcp_publisher() {
         let mut fixture = crate::publish::loss_tests::Fixture::new();
         let app = fixture.app.clone();
+        let started = Instant::now();
         let (mut socket, mut publisher, server, (epoch, initial)) =
             open_publisher(app.clone(), TrackSet::AudioOnly).await;
         assert_eq!(initial, 0);
@@ -606,6 +607,13 @@ mod tests {
             receipt(&reply, b"Stopped publishing. SF1:"),
             Some((epoch, u64::from(UNITS)))
         );
+        let now = started.elapsed().as_millis() as u64;
+        for bytes in reply.chunks(3) {
+            publisher.feed(bytes, now).expect("native publisher stop");
+        }
+        assert_eq!(publisher.state(), PublisherState::Closed);
+        assert_eq!(publisher.next_deadline_ms(), None);
+        assert!(publisher.take_output().is_empty());
         server.await.expect("RTMP task").expect("server stop");
     }
 
