@@ -15,6 +15,22 @@ existing package outputs are preserved. Cargo continues to reuse the checkout's
 `target/`. Run `node --test scripts/native-build-options.test.mjs` to check option,
 path and output-preservation behaviour.
 
+On Apple Silicon, run `python3 scripts/check-concert-mobile.py` after building
+the Apple and combined ARM64/x86_64 Android packages. It looks in
+`target/native-packages`. Pass `--packages PATH` for a different output root
+or `--only ios` or `--only android` for a single runtime. Install Xcode with
+an iPhone 16-compatible iOS simulator, Kotlin, JDK 21 and the Android SDK
+with command-line tools, platform tools, the emulator, platform 35, build
+tools 35.0.0 and the API 35 default ARM64 system image. Set `JAVA_HOME` and
+`ANDROID_HOME` if they differ from the Homebrew JDK and macOS SDK defaults.
+
+The check compiles these same consumers against the XCFramework simulator
+slice and the AAR's ARM64 JNI libraries, then runs them via `simctl spawn`
+and `app_process64` on disposable headless devices. It removes both devices
+and their fixtures on exit. These checks cover synthetic compressed media
+and session state. Physical capture, hardware codecs, x86_64 runtime behaviour,
+transport delivery and signed app installation need separate verification.
+
 Both consumers also exercise selective fanout admission closure.
 `closePublishingAdmission` and `closeRecordingAdmission` stop new admission to
 one branch without cancelling the other or clearing already accepted samples.
