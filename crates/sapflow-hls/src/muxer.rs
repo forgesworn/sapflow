@@ -2577,14 +2577,33 @@ impl Muxer {
                 };
                 split = index;
             } else {
-                // The picture cannot end earlier. Keep the straddler with
-                // it only if the next part can actually seal, moving the
-                // resume point beyond the last stored audio sample.
+                // The picture cannot end before this unit. Keep it only
+                // if a following part moves the resume point beyond it.
                 let follows = if retain_aac {
-                    end - part.start_dts >= timing.cut
-                        && self
-                            .aac_tail_part(split, end, segment_limit, timing)
-                            .is_some()
+                    let first = self.aac_tail_part(split, end, segment_limit, timing);
+                    // The straddler also plays over the start of the
+                    // first AAC part. If its phase makes that part too
+                    // short to continue, end the held picture just early
+                    // enough for both spans to meet the cut. Prove the
+                    // same complete units and a successor fit first.
+                    if let Some((to, count)) = first
+                        && to - end < timing.cut
+                        && split + count < units
+                        && part.audio_end(0..split) == Some(part.audio_times[split].1)
+                    {
+                        let earlier = to - timing.cut;
+                        if earlier > cur.dts
+                            && earlier > at
+                            && earlier - part.start_dts >= timing.cut
+                            && self.aac_tail_part(split, earlier, segment_limit, timing) == first
+                            && self
+                                .aac_tail_part(split + count, to, segment_limit, timing)
+                                .is_some()
+                        {
+                            end = earlier;
+                        }
+                    }
+                    end - part.start_dts >= timing.cut && first.is_some()
                 } else {
                     tail_end(split, end).is_some()
                 };
