@@ -1904,6 +1904,55 @@ async fn active_attempt_echo_is_runtime_only_and_a_fresh_revision_cannot_restore
     assert!(refreshed.connection_attempt_id.is_none() && refreshed.fresh_media.is_none());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn worker_panic_and_idle_both_close_scoped_srt_without_another_media_packet() {
+    use crate::srt_own::app_key_tests::{Encoder, key, origin};
+    use sapflow_srt::crypto::KeySize::Aes256;
+    let scratch = Scratch::new();
+    let manager = scratch.open(true).await;
+    prepare(&manager).await;
+    let (mut app, _callbacks) = fresh_media_app(&manager);
+    let config = &mut Arc::get_mut(&mut app).expect("unshared app fixture").config;
+    config.control = Some(scratch.config());
+    config.recordings = Some(scratch.0.join("recordings"));
+    config.record_min_free = 0;
+    config.max_publishers = 1;
+    let (addr, server) = origin(&app);
+    let stream_id = format!("publish:live/{EVENT}:{SID}:{PASSWORD}");
+    let (fire, trigger) = tokio::sync::oneshot::channel();
+    crate::srt_own::PANIC_WORKER.set(Some(trigger));
+    let mut fault = Some(fire);
+
+    // Pump only keepalives. No Data event or peer shutdown can rescue a
+    // missed worker exit. Reconnecting also proves the sole slot was freed.
+    for epoch in 1..=2 {
+        let mut live =
+            Encoder::call_as(addr, &stream_id, Some(key(TRANSPORT_SECRET, Aes256))).await;
+        assert!(live.connected, "{:?}", live.closed);
+        assert_eq!(
+            manager.status(SID).await.expect("active").protocol,
+            "active"
+        );
+        if let Some(fire) = fault.take() {
+            live.pump(Duration::from_millis(1100)).await;
+            fire.send(()).expect("armed worker");
+            live.pump(Duration::from_secs(1)).await;
+        } else {
+            live.pump(crate::srt::IDLE + Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            live.closed,
+            Some(sapflow_srt::CallerCloseReason::PeerClosed)
+        );
+        let receipt = manager.status(SID).await.expect("stopped");
+        assert_eq!(receipt.connection_epoch, epoch);
+        assert_eq!((receipt.protocol, receipt.state), ("stopped", "prepared"));
+        assert!(app.streams.get(EVENT).is_none());
+    }
+    server.abort();
+    let _ = server.await;
+}
+
 /// The real SRT loop in scoped mode, with our encrypting caller. A caller
 /// with the session's credentials but a key the strict accept would refuse
 /// is refused before anything is reserved: no connection epoch is burnt,

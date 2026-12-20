@@ -11,7 +11,7 @@ use sapflow_core::PublishRequest;
 use sapflow_srt::crypto::{CryptoConfig, KeySize};
 use sapflow_srt::{CloseReason, Config, ConnId, Event, KeyCheckError, Listener, RejectCode};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 use crate::App;
@@ -85,8 +85,8 @@ struct Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Also covers listener failure/cancellation before the normal ended
-        // message. Native protocol state is destroyed before its receipt says
+        // Also covers listener failure/cancellation before a worker exits.
+        // Native protocol state is destroyed before its receipt says
         // stopped, and dropping senders lets independent media owners finish.
         for (id, publisher) in &self.publishers {
             publisher
@@ -98,6 +98,23 @@ impl Drop for Engine {
             }
         }
     }
+}
+
+/// On a worker exit only, check the bounded publisher set (at most 1000).
+/// Wakes can coalesce. The current sender, not an old connection id, proves
+/// which worker has gone, even if the listener has reused an id meanwhile.
+fn reap_workers(listener: &mut Listener, publishers: &mut HashMap<ConnId, Publisher>) {
+    let now = Instant::now();
+    publishers.retain(|&id, publisher| {
+        if !publisher.tx.is_closed() {
+            return true;
+        }
+        listener.close(id, now);
+        if let Some(scope) = &publisher.scope {
+            scope.protocol_stopped();
+        }
+        false
+    });
 }
 
 /// Receive buffer asked for per allowed publisher. Every SRT publisher shares
@@ -236,7 +253,7 @@ async fn run(
     // before their path is claimed, and the writes.
     let mut checked = HashMap::new();
     let mut persisting = JoinSet::new();
-    let (ended_tx, mut ended_rx) = mpsc::channel::<ConnId>(app.config.max_publishers.max(1));
+    let ended = Arc::new(Notify::new());
     let mut buf = vec![0u8; 65_536];
     let timer = tokio::time::sleep(std::time::Duration::ZERO);
     tokio::pin!(timer);
@@ -263,19 +280,18 @@ async fn run(
                 if let Ok((n,peer))=result && let Some(datagram)=buf.get(..n) {listener.handle_datagram(Instant::now(),peer,datagram);}
             }
             ()=&mut timer,if armed.is_some()=>{armed=None;}
-            Some(id)=ended_rx.recv()=>{
-                listener.close(id,Instant::now());
-                if let Some(publisher)=publishers.remove(&id) && let Some(scope)=publisher.scope {scope.protocol_stopped();}
+            ()=ended.notified()=>{
+                reap_workers(listener,publishers);
             }
             Some(result)=admissions.join_next(),if !admissions.is_empty()=>{
                 if let Ok(admission)=result {
                     let mut pending=Persisting{checked:&mut checked,writes:&mut persisting};
-                    complete_admission(&app,listener,publishers,&mut pending,&ended_tx,admission);
+                    complete_admission(&app,listener,publishers,&mut pending,&ended,admission);
                 }
             }
             Some(result)=persisting.join_next(),if !persisting.is_empty()=>{
                 if let Ok((id,written))=result && let Some((peer,caller))=checked.remove(&id) {
-                    complete_persisted(&app,listener,publishers,&ended_tx,(id,peer,caller,written));
+                    complete_persisted(&app,listener,publishers,&ended,(id,peer,caller,written));
                 }
             }
         }
@@ -435,7 +451,7 @@ fn complete_admission(
     listener: &mut Listener,
     publishers: &mut HashMap<ConnId, Publisher>,
     waiting: &mut Persisting<'_>,
-    ended: &mpsc::Sender<ConnId>,
+    ended: &Arc<Notify>,
     (id, peer, result): (ConnId, SocketAddr, Result<Admission, Refused>),
 ) {
     if app.publish_sessions.is_some() {
@@ -542,7 +558,7 @@ fn complete_persisted(
     app: &Arc<App>,
     listener: &mut Listener,
     publishers: &mut HashMap<ConnId, Publisher>,
-    ended: &mpsc::Sender<ConnId>,
+    ended: &Arc<Notify>,
     (id, peer, caller, written): (ConnId, SocketAddr, Checked, Result<(), ReplayStoreError>),
 ) {
     if let Err(error) = written {
@@ -568,7 +584,7 @@ fn complete_persisted(
 fn start(
     listener: &Listener,
     publishers: &mut HashMap<ConnId, Publisher>,
-    ended: &mpsc::Sender<ConnId>,
+    ended: &Arc<Notify>,
     id: ConnId,
     (mut publication, scope, capacity, encryption): (
         Publication,
@@ -596,7 +612,13 @@ fn start(
         key_len,
         "SRT publisher accepted"
     );
-    tokio::spawn(publish(id, publication, rx, ended.clone()));
+    let worker = MediaWorker {
+        publication,
+        rx,
+        _wake: WakeOnExit(ended.clone()),
+        finished: false,
+    };
+    tokio::spawn(worker.run());
 }
 
 /// How often one address's unkeyed attempts are reported to the app, and how
@@ -1002,31 +1024,79 @@ fn reject_stale(publication: &Publication, received: Instant, scoped: bool) -> b
     }
 }
 
-async fn publish(
-    id: ConnId,
-    mut publication: Publication,
-    mut rx: mpsc::Receiver<Payload>,
-    ended: mpsc::Sender<ConnId>,
-) {
-    let scope = publication.scoped_lease();
-    let mut cancel = scope.as_ref().map(ScopedLease::cancellation);
-    loop {
-        tokio::select! {
-            biased;
-            ()=cancelled(&mut cancel)=>break,
-            result=tokio::time::timeout(IDLE,rx.recv())=>match result {
-                Ok(Some(data))=>{
-                    if reject_stale(&publication, data.received, scope.is_some()){tracing::warn!("SRT scoped media queue exceeded one second");break}
-                    publication.note_arrival(data.arrived);
-                    if let Err(error)=feed_payload(&mut publication,&data.bytes,data.after_loss){tracing::warn!(%error,"dropping SRT publisher");break}
-                }
-                Ok(None)=>break,
-                Err(_)=>{tracing::info!("SRT publisher idle");break}
-            }
+struct WakeOnExit(Arc<Notify>);
+
+#[cfg(test)]
+std::thread_local! {
+    // Only the next worker on the isolated current-thread test runtime.
+    pub(crate) static PANIC_WORKER: std::cell::Cell<Option<tokio::sync::oneshot::Receiver<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+struct MediaWorker {
+    // Fields drop in declaration order, even if cancelled before the first
+    // poll. Retire the publication and close the receiver before waking the
+    // UDP owner. A paused encoder might never send another media packet.
+    publication: Publication,
+    rx: mpsc::Receiver<Payload>,
+    _wake: WakeOnExit,
+    finished: bool,
+}
+
+impl Drop for MediaWorker {
+    fn drop(&mut self) {
+        // Publication handles unwind itself. Task cancellation can discard
+        // queued media without unwinding or a listener shutdown notice.
+        if !self.finished && !std::thread::panicking() {
+            self.publication
+                .loss_notice()
+                .mark_incomplete(IncompleteReason::ListenerStopped);
         }
     }
-    publication.end();
-    let _ = ended.send(id).await;
+}
+
+impl MediaWorker {
+    async fn run(mut self) {
+        #[cfg(test)]
+        if let Some(trigger) = PANIC_WORKER.take()
+            && trigger.await.is_ok()
+        {
+            panic!("synthetic SRT worker panic");
+        }
+        let scope = self.publication.scoped_lease();
+        let mut cancel = scope.as_ref().map(ScopedLease::cancellation);
+        loop {
+            tokio::select! {
+                biased;
+                () = cancelled(&mut cancel) => break,
+                result = tokio::time::timeout(IDLE, self.rx.recv()) => match result {
+                    Ok(Some(data)) => {
+                        if reject_stale(&self.publication, data.received, scope.is_some()) {
+                            tracing::warn!("SRT scoped media queue exceeded one second");
+                            break;
+                        }
+                        self.publication.note_arrival(data.arrived);
+                        if let Err(error) = feed_payload(&mut self.publication, &data.bytes, data.after_loss) {
+                            tracing::warn!(%error, "dropping SRT publisher");
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        tracing::info!("SRT publisher idle");
+                        break;
+                    }
+                }
+            }
+        }
+        self.finished = true;
+    }
 }
 
 #[cfg(test)]
@@ -1037,6 +1107,52 @@ mod tests {
     use sapflow_srt::seq::Seq;
     use sapflow_srt::{Caller, CallerConfig};
     use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_an_unpolled_worker_wakes_the_listener_and_marks_the_recording() {
+        use crate::publish::loss_tests::Fixture;
+        let mut fixture = Fixture::new();
+        let mut publication = fixture.begin();
+        Fixture::feed(&mut publication);
+        let mut listener = Listener::new(Config::default(), Instant::now());
+        let mut publishers = HashMap::new();
+        let (tx, rx) = mpsc::channel(1);
+        publishers.insert(
+            ConnId(1),
+            Publisher {
+                tx,
+                scope: None,
+                loss: publication.loss_notice(),
+                dropped: publication.transport_drops(),
+            },
+        );
+        let wake = Arc::new(Notify::new());
+        let worker = MediaWorker {
+            publication,
+            rx,
+            _wake: WakeOnExit(wake.clone()),
+            finished: false,
+        };
+        let task = tokio::spawn(worker.run());
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("listener wake");
+        // A coalesced exit for an old channel must leave a reused id alone.
+        let (replacement, active) = mpsc::channel(1);
+        let slot = publishers.get_mut(&ConnId(1)).expect("publisher slot");
+        assert!(slot.tx.is_closed());
+        slot.tx = replacement;
+        reap_workers(&mut listener, &mut publishers);
+        assert!(publishers.contains_key(&ConnId(1)));
+        drop(active);
+        reap_workers(&mut listener, &mut publishers);
+        assert!(publishers.is_empty());
+        assert!(fixture.app.streams.get("event-a").is_none());
+        let body = fixture.completion("incomplete").await;
+        assert_eq!(body["recordingReason"], "srt-listener-stopped");
+    }
 
     #[tokio::test]
     async fn queue_full_marks_gap_but_closed_worker_and_graceful_shutdown_do_not() {
