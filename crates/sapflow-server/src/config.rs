@@ -82,6 +82,9 @@ lower case with dashes overrides it (SAPFLOW_HTTP_ADDR = --http-addr).
                            {token} are substituted
   SAPFLOW_CALLBACK_SECRET  the callback token (appended as token= if the URL
                            has no {token})
+  SAPFLOW_TS_CONCERT_AUDIO set to 1 for a 4 s minimum HLS target on mixed TS
+                           streams and up to 4 s of contiguous AAC before a
+                           delayed first picture after loss (default 0)
   SAPFLOW_SEGMENT_COUNT    segments the playlist keeps (default 24, 7 to 1000);
                            more while that many would last under three target
                            durations: up to 256 entries, with at most 64 MiB of
@@ -207,6 +210,7 @@ const KEYS: &[&str] = &[
     "SAPFLOW_OPEN_PUBLISH",
     "SAPFLOW_CALLBACK_URL",
     "SAPFLOW_CALLBACK_SECRET",
+    "SAPFLOW_TS_CONCERT_AUDIO",
     "SAPFLOW_SEGMENT_COUNT",
     "SAPFLOW_WINDOW_SECONDS",
     "SAPFLOW_HLS_MODE",
@@ -528,6 +532,7 @@ pub struct Config {
     pub publish_auth: Option<Endpoint>,
     pub callback_url: Option<String>,
     pub callback_secret: Option<String>,
+    pub ts_concert_audio: bool,
     pub segment_count: usize,
     /// The most media the playlist keeps (`SAPFLOW_WINDOW_SECONDS`), beside
     /// `segment_count`; `None` for no limit.
@@ -1110,6 +1115,15 @@ impl Config {
             publish_auth,
             callback_url,
             callback_secret: vals.get("SAPFLOW_CALLBACK_SECRET").cloned(),
+            ts_concert_audio: match vals.get("SAPFLOW_TS_CONCERT_AUDIO").map(String::as_str) {
+                None | Some("0") => false,
+                Some("1") => true,
+                _ => {
+                    return Err(ConfigError::Invalid(
+                        "SAPFLOW_TS_CONCERT_AUDIO: 0 or 1".into(),
+                    ));
+                }
+            },
             segment_count,
             window,
         })
@@ -1455,6 +1469,19 @@ mod tests {
             |k| env.iter().find(|(e, _)| e == k).map(|(_, v)| v.clone()),
             args.iter().map(|s| s.to_string()),
         )
+    }
+
+    #[test]
+    fn ts_concert_audio_is_explicit() {
+        let open = ("SAPFLOW_OPEN_PUBLISH", "1");
+        let key = "SAPFLOW_TS_CONCERT_AUDIO";
+        assert!(!load(&[open], &[]).expect("default").ts_concert_audio);
+        assert!(
+            load(&[open, (key, "1")], &[])
+                .expect("enabled")
+                .ts_concert_audio
+        );
+        assert!(load(&[open, (key, "on")], &[]).is_err());
     }
 
     #[test]

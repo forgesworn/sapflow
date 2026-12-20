@@ -114,7 +114,9 @@ impl Source {
         let (live, kept) = (budget.fragments.clone(), budget.retained.clone());
         match kind {
             SourceKind::Ts => Self::Ts(Box::new(
-                TsIngest::with_fragment_budget(cfg, live, kept).with_audio_lead(),
+                TsIngest::with_fragment_budget(cfg, live, kept)
+                    .with_audio_lead()
+                    .with_concert_audio(budget.ts_concert_audio),
             )),
             SourceKind::Flv => {
                 Self::Flv(Box::new(FlvIngest::with_fragment_budget(cfg, live, kept)))
@@ -127,9 +129,11 @@ impl Source {
     fn resume(kind: SourceKind, cfg: MuxerConfig, muxer: Option<Muxer>, budget: &Budget) -> Self {
         match (kind, muxer) {
             (_, None) => Self::new(kind, cfg, budget),
-            (SourceKind::Ts, Some(m)) => {
-                Self::Ts(Box::new(TsIngest::resume(cfg, m).with_audio_lead()))
-            }
+            (SourceKind::Ts, Some(m)) => Self::Ts(Box::new(
+                TsIngest::resume(cfg, m)
+                    .with_audio_lead()
+                    .with_concert_audio(budget.ts_concert_audio),
+            )),
             (SourceKind::Flv, Some(m)) => Self::Flv(Box::new(FlvIngest::resume(cfg, m))),
             (SourceKind::Es, Some(m)) => Self::Es(Box::new(EsIngest::resume(cfg, m))),
         }
@@ -551,6 +555,7 @@ impl LiveStream {
                 break;
             }
             if part.independent && id <= JS_MAX {
+                let tracks = muxer.part_tracks(id)?;
                 let root = self.path.as_path();
                 return Some(FreshMediaPart {
                     part_id: id,
@@ -560,8 +565,8 @@ impl LiveStream {
                         playlist::epoch_init_name(&state.prefix, init_id)
                     ),
                     part_path: format!("/{root}/{}", playlist::part_name(&state.prefix, id)),
-                    has_video: muxer.video().is_some(),
-                    has_audio: muxer.audio_config().is_some(),
+                    has_video: tracks.has_video(),
+                    has_audio: tracks.has_audio(),
                 });
             }
         }
@@ -1134,6 +1139,7 @@ pub struct Registry {
     /// What muxers keep past their windows for RFC 8216bis 6.2.2, charged
     /// apart from `fragments` so that it never refuses live media.
     retained: Arc<sapflow_core::fragment::FragmentQuota>,
+    ts_concert_audio: bool,
     /// Set by [`Registry::stop_all`] with the map locked: no claim after it.
     stopping: AtomicBool,
     /// Wake idle RTMP sockets once every live stream has drained. The
@@ -1161,6 +1167,7 @@ pub struct Stopped {
 struct Budget {
     fragments: Arc<sapflow_core::fragment::FragmentQuota>,
     retained: Arc<sapflow_core::fragment::FragmentQuota>,
+    ts_concert_audio: bool,
 }
 
 impl Default for Registry {
@@ -1196,11 +1203,17 @@ impl Registry {
             presentations: Arc::new(PresentationQuota::new(maximum_presentations)),
             fragments: Arc::new(sapflow_core::fragment::FragmentQuota::new(fragment_bytes)),
             retained: Arc::new(sapflow_core::fragment::FragmentQuota::new(retained_bytes)),
+            ts_concert_audio: false,
             stopping: AtomicBool::new(false),
             rtmp_stop: watch::Sender::new(()),
             takeover_silence: Duration::ZERO,
             proven_silence: PROVEN_TAKEOVER_SILENCE,
         }
+    }
+
+    pub fn with_ts_concert_audio(mut self, enabled: bool) -> Self {
+        self.ts_concert_audio = enabled;
+        self
     }
 
     /// A takeover ([`Registry::claim_configured`] with `take_over`) replaces
@@ -1291,6 +1304,7 @@ impl Registry {
         Budget {
             fragments: self.fragments.clone(),
             retained: self.retained.clone(),
+            ts_concert_audio: self.ts_concert_audio,
         }
     }
     #[cfg(test)]

@@ -461,7 +461,7 @@ impl RuleCheck {
 
 /// The multivariant playlist pointing at the one media playlist.
 pub fn multivariant(m: &Muxer) -> String {
-    let (peak, avg) = m.bandwidth();
+    let (peak, avg) = m.variant_bandwidth();
     let mut codecs = m.video().map_or_else(String::new, |v| v.codec_string());
     if let Some(a) = m.audio_config() {
         if !codecs.is_empty() {

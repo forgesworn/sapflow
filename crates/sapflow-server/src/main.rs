@@ -280,6 +280,7 @@ async fn run(config: Config) -> std::io::Result<()> {
                 config.max_fragment_bytes,
                 config.max_retained_bytes,
             )
+            .with_ts_concert_audio(config.ts_concert_audio)
             .with_takeover_silence(config.takeover_silence),
         ),
         refusal_log: std::sync::Mutex::new(sapflow_core::limits::LogLimiter::new(
