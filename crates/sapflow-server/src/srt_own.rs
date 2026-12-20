@@ -1,7 +1,7 @@
 //! Our own SRT listener. Admission persistence runs in bounded asynchronous
 //! tasks; the UDP owner continues handling timers and established publishers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use sapflow_srt::crypto::{CryptoConfig, KeySize};
 use sapflow_srt::{CloseReason, Config, ConnId, Event, KeyCheckError, Listener, RejectCode};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinError, JoinSet};
 
 use crate::App;
 use crate::publish::{Admitted, Publication, PublicationLoss, Refusal};
@@ -262,11 +262,7 @@ async fn run(
         listener: Listener::new(listener_config(&app.config), Instant::now()),
         publishers: HashMap::new(),
     };
-    let mut admissions = JoinSet::new();
-    // Callers whose key passed, waiting for the replay store to be written
-    // before their path is claimed, and the writes.
-    let mut checked = HashMap::new();
-    let mut persisting = JoinSet::new();
+    let mut admissions = Admissions::default();
     let ended = Arc::new(Notify::new());
     let mut buf = vec![0u8; 65_536];
     let timer = tokio::time::sleep(std::time::Duration::ZERO);
@@ -289,25 +285,19 @@ async fn run(
             }
             armed = deadline;
         }
+        let mut completed = None;
+        let mut reap = false;
         tokio::select! {
             result=socket.recv_from(&mut buf)=>{
                 if let Ok((n,peer))=result && let Some(datagram)=buf.get(..n) {listener.handle_datagram(Instant::now(),peer,datagram);}
             }
             ()=&mut timer,if armed.is_some()=>{armed=None;}
-            ()=ended.notified()=>{
-                reap_workers(listener,publishers);
+            ()=ended.notified()=>{reap=true;}
+            Some(result)=admissions.jobs.join_next_with_id(),if !admissions.jobs.is_empty()=>{
+                completed=Some(result);
             }
-            Some(result)=admissions.join_next(),if !admissions.is_empty()=>{
-                if let Ok(admission)=result {
-                    let mut pending=Persisting{checked:&mut checked,writes:&mut persisting};
-                    complete_admission(&app,listener,publishers,&mut pending,&ended,admission);
-                }
-            }
-            Some(result)=persisting.join_next(),if !persisting.is_empty()=>{
-                if let Ok((id,written))=result && let Some((peer,caller))=checked.remove(&id) {
-                    complete_persisted(&app,listener,publishers,&ended,(id,peer,caller,written));
-                }
-            }
+            // A bounded completion batch may have left callers to consider.
+            ()=std::future::ready(()),if !admissions.queue.is_empty()=>{}
         }
         let now = Instant::now();
         if listener
@@ -325,6 +315,60 @@ async fn run(
         while let Some(caller) = listener.poll_unkeyed() {
             report_unkeyed(&app, &mut unkeyed_told, caller, Instant::now());
         }
+        admissions.events(&app, listener, publishers);
+        if reap {
+            reap_workers(listener, publishers);
+        }
+        if let Some(result) = completed {
+            admissions.complete(&app, listener, publishers, &ended, result);
+        }
+        admissions.advance(&app, listener, publishers, &ended);
+        while let Some((to, datagram)) = listener.poll_transmit() {
+            if socket.send_to(&datagram, to).await.is_err() {
+                tracing::debug!("SRT send failed");
+            }
+        }
+    }
+}
+
+struct Waiting {
+    id: ConnId,
+    peer: SocketAddr,
+    stream_id: Vec<u8>,
+    seen: Option<Seen>,
+}
+
+enum Decision {
+    Admitted(Result<Admission, Refused>),
+    Persisted(Checked, Result<(), ReplayStoreError>),
+}
+
+type Completion = Result<(Id, Decision), JoinError>;
+
+/// One charged slot per task across both stages, including a cancelled or
+/// panicking task until joined. The task id identifies the original caller
+/// even if a timed-out connection's protocol id is later reused.
+#[derive(Default)]
+struct Admissions {
+    jobs: JoinSet<Decision>,
+    callers: HashMap<Id, (ConnId, SocketAddr)>,
+    queue: VecDeque<Waiting>,
+}
+
+// Return to UDP and overdue timers between batches, even if tasks keep
+// finishing immediately as fresh callers arrive.
+const COMPLETION_BUDGET: usize = 8;
+
+impl Admissions {
+    /// Preserve media and close order, including the last queued payloads.
+    /// A handshake can precede a close in the same timer batch. Register
+    /// replay ownership now but only charge capacity after all those closes.
+    fn events(
+        &mut self,
+        app: &Arc<App>,
+        listener: &mut Listener,
+        publishers: &mut HashMap<ConnId, Publisher>,
+    ) {
         while let Some(event) = listener.poll_event() {
             match event {
                 Event::Connect {
@@ -353,34 +397,11 @@ async fn run(
                         app.log_refusal("srt", &"key material belongs to another caller");
                         continue;
                     }
-                    let active = occupied_slots(
-                        listener,
-                        publishers,
-                        admissions.len() + checked.len(),
-                        app.config.max_publishers,
-                    );
-                    if active >= app.config.max_publishers {
-                        listener.reject(id, RejectCode::http(402));
-                        continue;
-                    }
-                    // Scoped sessions check it before reserving anything.
-                    let key_material = app
-                        .publish_sessions
-                        .is_some()
-                        .then(|| listener.pending_key_material(id).map(<[u8]>::to_vec))
-                        .flatten();
-                    let app = app.clone();
-                    admissions.spawn(async move {
-                        let result = admit(
-                            &app,
-                            &String::from_utf8_lossy(&stream_id),
-                            peer.ip(),
-                            active,
-                            key_material,
-                            seen,
-                        )
-                        .await;
-                        (id, peer, result)
+                    self.queue.push_back(Waiting {
+                        id,
+                        peer,
+                        stream_id,
+                        seen,
                     });
                 }
                 Event::Data {
@@ -414,6 +435,10 @@ async fn run(
                     }
                 }
                 Event::Closed { id, reason, stats } => {
+                    if reason.is_none() {
+                        self.queue.retain(|caller| caller.id != id);
+                        self.callers.retain(|_, (caller, _)| *caller != id);
+                    }
                     if let Some(publisher) = publishers.remove(&id) {
                         publisher.closed(reason, stats.dropped);
                     }
@@ -451,36 +476,147 @@ async fn run(
                 }
             }
         }
-        while let Some((to, datagram)) = listener.poll_transmit() {
-            if socket.send_to(&datagram, to).await.is_err() {
-                tracing::debug!("SRT send failed");
+    }
+
+    fn advance(
+        &mut self,
+        app: &Arc<App>,
+        listener: &mut Listener,
+        publishers: &mut HashMap<ConnId, Publisher>,
+        ended: &Arc<Notify>,
+    ) {
+        let mut budget = COMPLETION_BUDGET;
+        let limit = app.config.max_publishers;
+        while !self.queue.is_empty() {
+            let active = occupied_slots(listener, publishers, self.jobs.len(), limit);
+            if active >= limit && !self.jobs.is_empty() {
+                if budget == 0 {
+                    // Queued callers are bounded by the listener's pending
+                    // handshakes and expire with them. Resume next turn.
+                    break;
+                }
+                if let Some(done) = self.jobs.try_join_next_with_id() {
+                    budget -= 1;
+                    self.complete(app, listener, publishers, ended, done);
+                    continue;
+                }
+            }
+            let Some(Waiting {
+                id,
+                peer,
+                stream_id,
+                seen,
+            }) = self.queue.pop_front()
+            else {
+                break;
+            };
+            if active >= limit {
+                listener.reject(id, RejectCode::http(402));
+                continue;
+            }
+            // Scoped sessions check it before reserving anything.
+            let key_material = app
+                .publish_sessions
+                .is_some()
+                .then(|| listener.pending_key_material(id).map(<[u8]>::to_vec))
+                .flatten();
+            let app = app.clone();
+            let task = self.jobs.spawn(async move {
+                let result = admit(
+                    &app,
+                    &String::from_utf8_lossy(&stream_id),
+                    peer.ip(),
+                    active,
+                    key_material,
+                    seen,
+                )
+                .await;
+                Decision::Admitted(result)
+            });
+            self.callers.insert(task.id(), (id, peer));
+        }
+    }
+
+    fn persist(
+        &mut self,
+        id: ConnId,
+        peer: SocketAddr,
+        caller: Checked,
+        write: impl FnOnce() -> Result<(), ReplayStoreError> + Send + 'static,
+    ) -> tokio::task::AbortHandle {
+        let task = self
+            .jobs
+            .spawn_blocking(move || Decision::Persisted(caller, write()));
+        self.callers.insert(task.id(), (id, peer));
+        task
+    }
+
+    fn complete(
+        &mut self,
+        app: &Arc<App>,
+        listener: &mut Listener,
+        publishers: &mut HashMap<ConnId, Publisher>,
+        ended: &Arc<Notify>,
+        result: Completion,
+    ) {
+        if app.publish_sessions.is_some() {
+            // A scoped admission task remembered without evicting, since only
+            // this loop can say which connections are waiting or open.
+            app.srt_replay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trim(|c| listener.caller_socket(c));
+        }
+        let task = match &result {
+            Ok((task, _)) => *task,
+            Err(error) => error.id(),
+        };
+        let Some((id, peer)) = self.callers.remove(&task) else {
+            // The pending handshake timed out. Never refuse, claim for or
+            // accept a later caller on the same protocol id.
+            if let Ok((_, Decision::Admitted(Ok(Admission::Claimed(publication))))) = result
+                && let Some(scope) = publication.scoped_lease()
+            {
+                scope.protocol_stopped();
+            }
+            return;
+        };
+        match result {
+            Ok((_, Decision::Admitted(admission))) => {
+                complete_admission(
+                    app,
+                    listener,
+                    publishers,
+                    self,
+                    ended,
+                    (id, peer, admission),
+                );
+            }
+            Ok((_, Decision::Persisted(caller, written))) => {
+                complete_persisted(
+                    app,
+                    listener,
+                    publishers,
+                    ended,
+                    (id, peer, caller, written),
+                );
+            }
+            Err(_) => {
+                tracing::error!("SRT admission worker failed; caller refused");
+                listener.reject(id, RejectCode::http(503));
             }
         }
     }
-}
-
-/// Callers whose key passed, waiting for the replay store, and its writes.
-struct Persisting<'a> {
-    checked: &'a mut HashMap<ConnId, (SocketAddr, Checked)>,
-    writes: &'a mut JoinSet<(ConnId, Result<(), ReplayStoreError>)>,
 }
 
 fn complete_admission(
     app: &Arc<App>,
     listener: &mut Listener,
     publishers: &mut HashMap<ConnId, Publisher>,
-    waiting: &mut Persisting<'_>,
+    waiting: &mut Admissions,
     ended: &Arc<Notify>,
     (id, peer, result): (ConnId, SocketAddr, Result<Admission, Refused>),
 ) {
-    if app.publish_sessions.is_some() {
-        // A scoped admission task remembered without evicting, since only
-        // this loop can say which connections are waiting or open.
-        app.srt_replay
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .trim(|c| listener.caller_socket(c));
-    }
     let (publication, scope, capacity, encryption) = match result {
         Err(error) => {
             listener.reject(id, reject_code(error));
@@ -506,13 +642,9 @@ fn complete_admission(
                 // Its key material is already refused to everyone else; the
                 // file work runs off this loop, and the path is claimed only
                 // once it is written (complete_persisted).
-                waiting.checked.insert(id, (peer, caller));
                 let app = app.clone();
-                waiting.writes.spawn_blocking(move || {
-                    (
-                        id,
-                        crate::srt_replay::persist(&app.srt_replay, &store, generation),
-                    )
+                waiting.persist(id, peer, caller, move || {
+                    crate::srt_replay::persist(&app.srt_replay, &store, generation)
                 });
                 return;
             }
@@ -1131,6 +1263,238 @@ mod tests {
     use sapflow_srt::seq::Seq;
     use sapflow_srt::{Caller, CallerConfig};
     use std::time::Duration;
+
+    fn one_slot() -> crate::publish::loss_tests::Fixture {
+        let mut fixture = crate::publish::loss_tests::Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("sole app owner")
+            .config
+            .max_publishers = 1;
+        fixture
+    }
+
+    /// Start a real in-memory handshake, leaving the last datagram for the
+    /// test to deliver in the same ready batch as other events.
+    fn conclusion(listener: &mut Listener, socket: u32, now: Instant) -> (SocketAddr, Vec<u8>) {
+        let server = SocketAddr::from(([127, 0, 0, 1], 9000));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 9001));
+        let mut caller = Caller::with_ids(
+            CallerConfig {
+                stream_id: "publish:live/event-next".into(),
+                ..CallerConfig::default()
+            },
+            server,
+            socket,
+            Seq::new(100),
+            now,
+        )
+        .expect("caller");
+        while listener.poll_transmit().is_some() {}
+        let (_, induction) = caller.poll_transmit(now).expect("induction");
+        listener.handle_datagram(now, peer, &induction);
+        let (_, reply) = listener.poll_transmit().expect("cookie");
+        caller.handle_datagram(now, server, &reply);
+        (peer, caller.poll_transmit(now).expect("conclusion").1)
+    }
+
+    fn waiting(listener: &mut Listener, socket: u32, now: Instant) -> (ConnId, SocketAddr) {
+        let (peer, bytes) = conclusion(listener, socket, now);
+        listener.handle_datagram(now, peer, &bytes);
+        let Some(Event::Connect { id, .. }) = listener.poll_event() else {
+            panic!("expected a pending connection");
+        };
+        (id, peer)
+    }
+
+    #[tokio::test]
+    async fn ready_connect_preceding_a_timeout_in_one_batch_gets_the_vacated_slot() {
+        let fixture = one_slot();
+        let mut publication = fixture.begin();
+        let start = Instant::now();
+        let mut listener = Listener::new(Config::default(), start);
+        let (old, _) = waiting(&mut listener, 11, start);
+        assert!(listener.accept(old, start));
+        let (tx, rx) = mpsc::channel(1);
+        let mut publishers = HashMap::from([(
+            old,
+            Publisher {
+                tx,
+                scope: None,
+                loss: publication.loss_notice(),
+                dropped: publication.transport_drops(),
+            },
+        )]);
+        let now = start + Config::default().peer_idle + Duration::from_secs(1);
+        let mut ready = Some(conclusion(&mut listener, 12, now));
+        service_ready_timers(
+            &mut listener,
+            &mut [0; 1500],
+            || now,
+            |buf| {
+                let (peer, bytes) = ready.take().ok_or(std::io::ErrorKind::WouldBlock)?;
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok((bytes.len(), peer))
+            },
+        );
+        let mut admissions = Admissions::default();
+        admissions.events(&fixture.app, &mut listener, &mut publishers);
+        assert!(publishers.is_empty() && rx.is_closed());
+        drop(publication);
+        assert_eq!(admissions.queue.len(), 1);
+        let next = admissions.queue.front().expect("queued").id;
+        let ended = Arc::new(Notify::new());
+        admissions.advance(&fixture.app, &mut listener, &mut publishers, &ended);
+        assert_eq!(admissions.jobs.len(), 1);
+        let result = admissions.jobs.join_next_with_id().await.expect("job");
+        admissions.complete(&fixture.app, &mut listener, &mut publishers, &ended, result);
+        assert!(publishers.contains_key(&next));
+        assert_eq!(listener.connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_finished_refusal_frees_capacity_but_an_unfinished_check_still_counts() {
+        let fixture = one_slot();
+        let start = Instant::now();
+        let mut listener = Listener::new(Config::default(), start);
+        let mut publishers = HashMap::new();
+        let mut admissions = Admissions::default();
+        let ended = Arc::new(Notify::new());
+        let (old, peer) = waiting(&mut listener, 11, start);
+        let task = admissions
+            .jobs
+            .spawn(async { Decision::Admitted(Err(Refused::Replay)) });
+        admissions.callers.insert(task.id(), (old, peer));
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+        for socket in [12, 13] {
+            let (peer, bytes) = conclusion(&mut listener, socket, start);
+            listener.handle_datagram(start, peer, &bytes);
+        }
+        admissions.events(&fixture.app, &mut listener, &mut publishers);
+        let first = admissions.queue.front().expect("first").id;
+        let second = admissions.queue.back().expect("second").id;
+        assert_ne!(first, second);
+        admissions.advance(&fixture.app, &mut listener, &mut publishers, &ended);
+        assert!(listener.caller_socket(old).is_none());
+        assert_eq!(listener.caller_socket(first), Some(12));
+        assert!(listener.caller_socket(second).is_none());
+        assert_eq!(admissions.jobs.len(), 1);
+        assert_eq!(admissions.callers.len(), 1);
+        assert!(admissions.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_completions_returns_to_timers_before_more_admissions() {
+        let limit = COMPLETION_BUDGET + 1;
+        let mut fixture = one_slot();
+        let app = Arc::get_mut(&mut fixture.app).expect("sole app owner");
+        app.config.max_publishers = limit;
+        let start = Instant::now();
+        let mut listener = Listener::new(listener_config(&app.config), start);
+        let mut publishers = HashMap::new();
+        let mut admissions = Admissions::default();
+        let ended = Arc::new(Notify::new());
+        for socket in 0..limit as u32 {
+            let caller = waiting(&mut listener, socket + 11, start);
+            let task = admissions
+                .jobs
+                .spawn(async { Decision::Admitted(Err(Refused::Replay)) });
+            admissions.callers.insert(task.id(), caller);
+        }
+        tokio::task::yield_now().await;
+        for socket in 0..limit as u32 {
+            let (peer, bytes) = conclusion(&mut listener, socket + 100, start);
+            listener.handle_datagram(start, peer, &bytes);
+        }
+        admissions.events(&fixture.app, &mut listener, &mut publishers);
+        assert_eq!(admissions.queue.len(), limit);
+        admissions.advance(&fixture.app, &mut listener, &mut publishers, &ended);
+        assert_eq!(admissions.jobs.len(), limit);
+        assert_eq!(admissions.queue.len(), 1, "last caller waits for next turn");
+        assert_eq!(listener.connections(), limit + 1);
+
+        // A stall long enough to expire pending callers must forget both
+        // queued and dispatched handshakes. Their jobs stay charged until
+        // joined, even if all their protocol ids have become reusable.
+        listener.handle_timeout(start + Config::default().accept_timeout);
+        admissions.events(&fixture.app, &mut listener, &mut publishers);
+        assert!(admissions.queue.is_empty() && admissions.callers.is_empty());
+        assert_eq!(listener.connections(), 0);
+        assert_eq!(admissions.jobs.len(), limit);
+        while let Some(done) = admissions.jobs.join_next_with_id().await {
+            admissions.complete(&fixture.app, &mut listener, &mut publishers, &ended, done);
+        }
+        assert!(publishers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_write_success_keeps_the_slot_but_error_or_panic_releases_it() {
+        #[derive(Clone, Copy)]
+        enum Write {
+            Success,
+            Failure,
+            Panic,
+        }
+        for outcome in [Write::Success, Write::Failure, Write::Panic] {
+            let fixture = one_slot();
+            let start = Instant::now();
+            let mut listener = Listener::new(Config::default(), start);
+            let mut publishers = HashMap::new();
+            let mut admissions = Admissions::default();
+            let (old, peer) = waiting(&mut listener, 11, start);
+            let Ok(Admission::Pending(pending)) = admit(
+                &fixture.app,
+                "publish:live/event-old",
+                peer.ip(),
+                0,
+                None,
+                None,
+            )
+            .await
+            else {
+                panic!("expected unclaimed caller");
+            };
+            let checked = check_pending(
+                &fixture.app,
+                &mut listener,
+                &mut ReplayGuard::default(),
+                old,
+                peer,
+                pending,
+            )
+            .expect("checked");
+            let task = admissions.persist(old, peer, checked, move || match outcome {
+                Write::Success => Ok(()),
+                Write::Failure => Err(ReplayStoreError::Missing),
+                Write::Panic => panic!("simulated replay writer panic"),
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("replay worker stopped");
+            let (peer, bytes) = conclusion(&mut listener, 12, start);
+            listener.handle_datagram(start, peer, &bytes);
+            admissions.events(&fixture.app, &mut listener, &mut publishers);
+            let next = admissions.queue.front().expect("queued").id;
+            let ended = Arc::new(Notify::new());
+            admissions.advance(&fixture.app, &mut listener, &mut publishers, &ended);
+            if matches!(outcome, Write::Success) {
+                assert!(publishers.contains_key(&old));
+                assert!(listener.caller_socket(next).is_none());
+                assert!(admissions.jobs.is_empty() && admissions.callers.is_empty());
+            } else {
+                assert!(publishers.is_empty());
+                assert!(listener.caller_socket(old).is_none());
+                assert_eq!(listener.caller_socket(next), Some(12));
+                assert_eq!(admissions.jobs.len(), 1);
+                assert_eq!(admissions.callers.len(), 1);
+            }
+            assert!(!admissions.callers.contains_key(&task.id()));
+        }
+    }
 
     #[tokio::test]
     async fn a_pending_exit_cannot_block_admission_at_the_publisher_limit() {
