@@ -1294,14 +1294,24 @@ async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancella
 #[tokio::test]
 async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs_on_loss() {
     use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
-    use crate::recorder::IncompleteReason::TransportTimeout;
-    // A timeout on connection 1 marks only its file. One on connection
-    // 2 must also reach the file created by the terminal AAC packet.
-    for (truncated, timeout) in [
+    use crate::recorder::IncompleteReason::{
+        IngestDiscard, IngestQueueFull, ListenerStopped, OverRate, Protocol, StaleMedia,
+        TransportDrop, TransportTimeout,
+    };
+    // A fault on connection 1 marks only its file. On connection 2
+    // it must also reach the file created by the terminal AAC packet.
+    for (truncated, fault) in [
         (false, None),
         (true, None),
-        (false, Some(1)),
-        (false, Some(2)),
+        (false, Some((1, TransportTimeout))),
+        (false, Some((2, TransportTimeout))),
+        (false, Some((2, TransportDrop))),
+        (false, Some((2, StaleMedia))),
+        (false, Some((2, ListenerStopped))),
+        (false, Some((2, IngestQueueFull))),
+        (false, Some((2, OverRate))),
+        (false, Some((2, Protocol))),
+        (false, Some((2, IngestDiscard))),
     ] {
         let scratch = Scratch::new();
         let manager = scratch.open(true).await;
@@ -1322,8 +1332,8 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
             &mut old,
             include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts"),
         );
-        if timeout == Some(first_epoch) {
-            delayed_timeout.mark_incomplete(TransportTimeout);
+        if let Some((_, reason)) = fault.filter(|(epoch, _)| *epoch == first_epoch) {
+            delayed_timeout.mark_incomplete(reason);
         }
         old.end();
         old_lease.protocol_stopped();
@@ -1341,8 +1351,14 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         }
         feed_generated(&mut next, &wire);
         delayed_timeout.mark_incomplete(TransportTimeout);
-        if timeout == Some(second_epoch) {
-            next.loss_notice().mark_incomplete(TransportTimeout);
+        if let Some((_, reason)) = fault.filter(|(epoch, _)| *epoch == second_epoch) {
+            if reason == IngestDiscard {
+                // A mid-stream WHIP mark belongs to the current writer only.
+                next.loss_notice().mark_current_incomplete(reason);
+            } else {
+                next.loss_notice().mark_incomplete(reason);
+                next.loss_notice().mark_incomplete(ListenerStopped);
+            }
         }
         assert!(
             manager
@@ -1381,18 +1397,23 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         for body in &recordings {
             assert_eq!(body["sessionId"], SID);
             assert_eq!(body["eventGeneration"], 1);
-            let timed_out =
-                timeout == Some(second_epoch) || timeout == body["connectionEpoch"].as_u64();
+            let affected = fault.filter(|(epoch, reason)| {
+                if *reason == IngestDiscard {
+                    body["connectionEpoch"] == first_epoch
+                } else {
+                    *epoch == second_epoch || Some(*epoch) == body["connectionEpoch"].as_u64()
+                }
+            });
             assert_eq!(
                 body["recordingState"],
-                if truncated || timed_out {
+                if truncated || affected.is_some() {
                     "incomplete"
                 } else {
                     "finalised"
                 }
             );
-            if timed_out {
-                assert_eq!(body["recordingReason"], "srt-timeout");
+            if let Some((_, reason)) = affected {
+                assert_eq!(body["recordingReason"], reason.as_str());
             }
         }
         assert_ne!(recordings[0]["recordingId"], recordings[1]["recordingId"]);

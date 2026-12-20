@@ -253,9 +253,9 @@ pub struct Session {
     outage_deadline: Option<Instant>,
     /// The generation whose transport reported an orderly, lossless close.
     clean_close: Option<u64>,
-    /// A timed-out transport can leave the last codec change buffered
-    /// until the terminal drain starts a new recording.
-    transport_timeout: Option<u64>,
+    /// A failed transport can leave a codec change in the media queue
+    /// or the terminal drain. Preserve its first fault across those rolls.
+    terminal_loss: Option<(u64, IncompleteReason)>,
     /// The last ready connection's callback scope. An attached takeover
     /// keeps the stage live. Until the successor publishes, the predecessor's
     /// scope is still owed one `unpublish` when that stage goes quiet.
@@ -347,8 +347,12 @@ impl Session {
     }
 
     pub(crate) fn transport_loss(&mut self, generation: u64, reason: IncompleteReason) {
-        if reason == IncompleteReason::TransportTimeout && self.owns_connection(generation) {
-            self.transport_timeout = Some(generation);
+        if self.owns_connection(generation)
+            && self
+                .terminal_loss
+                .is_none_or(|(owner, _)| owner != generation)
+        {
+            self.terminal_loss = Some((generation, reason));
         }
         self.mark_recording_incomplete(generation, reason);
     }
@@ -505,7 +509,7 @@ impl LiveStream {
                 recorder_factory: None,
                 outage_deadline: None,
                 clean_close: None,
-                transport_timeout: None,
+                terminal_loss: None,
                 unpublish: None,
             }),
             #[cfg(test)]
@@ -770,10 +774,6 @@ impl LiveStream {
         let reported = result.is_ok_and(|update| update.restarted);
         let restarted = changed || reported;
         let unrecorded = self.roll_recording(session, restarted);
-        if session.transport_timeout == Some(session.generation) {
-            session
-                .mark_recording_incomplete(session.generation, IncompleteReason::TransportTimeout);
-        }
         if restarted {
             if !reported {
                 // Ingest failed after an epoch switch. The outgoing file
@@ -904,6 +904,9 @@ impl LiveStream {
             Roll::Skip => None,
         };
         let outgoing = std::mem::replace(&mut session.recorder, successor);
+        if let Some((generation, reason)) = session.terminal_loss {
+            session.mark_recording_incomplete(generation, reason);
+        }
         if let (Some(recorder), Some(epoch)) = (outgoing, epoch)
             && open == Some(epoch)
         {
@@ -2258,7 +2261,7 @@ mod grace_tests {
             recorder_factory: None,
             outage_deadline: None,
             clean_close: None,
-            transport_timeout: None,
+            terminal_loss: None,
             unpublish: None,
         };
         let grace = Duration::from_secs(90);

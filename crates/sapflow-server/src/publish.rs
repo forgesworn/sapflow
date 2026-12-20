@@ -153,12 +153,19 @@ pub struct PublicationLoss {
     scope: Option<ScopedLease>,
 }
 impl PublicationLoss {
+    /// A terminal fault also applies to any codec change still queued.
     pub fn mark_incomplete(&self, reason: IncompleteReason) {
-        let mark = || {
-            self.stream
-                .session()
-                .transport_loss(self.generation, reason)
-        };
+        self.with_session(|session| session.transport_loss(self.generation, reason));
+    }
+
+    /// An in-band loss is ordered with the media. Later epochs on a
+    /// continuing connection need not inherit this recording's damage.
+    pub fn mark_current_incomplete(&self, reason: IncompleteReason) {
+        self.with_session(|session| session.mark_recording_incomplete(self.generation, reason));
+    }
+
+    fn with_session(&self, action: impl FnOnce(&mut crate::stream::Session)) {
+        let mark = || action(&mut self.stream.session());
         if let Some(scope) = &self.scope {
             // Revoke/end and this notice share gate -> session lock order.
             // Authority cutoff itself is not evidence of a missing sample.

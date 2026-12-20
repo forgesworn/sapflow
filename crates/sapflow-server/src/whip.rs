@@ -2143,7 +2143,7 @@ fn take(
     if let Item::Marks(marks) = item {
         let loss = publication.loss_notice();
         for reason in marks {
-            loss.mark_incomplete(reason);
+            loss.mark_current_incomplete(reason);
         }
         return true;
     }
