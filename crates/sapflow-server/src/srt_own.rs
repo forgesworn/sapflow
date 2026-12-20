@@ -117,6 +117,20 @@ fn reap_workers(listener: &mut Listener, publishers: &mut HashMap<ConnId, Publis
     });
 }
 
+fn occupied_slots(
+    listener: &mut Listener,
+    publishers: &mut HashMap<ConnId, Publisher>,
+    pending: usize,
+    limit: usize,
+) -> usize {
+    // At capacity a new handshake may win the select against an exit.
+    // Check the current channels before refusing the caller.
+    if publishers.len() + pending >= limit {
+        reap_workers(listener, publishers);
+    }
+    publishers.len() + pending
+}
+
 /// Receive buffer asked for per allowed publisher. Every SRT publisher shares
 /// one UDP socket, so the OS default (under 1 MB on macOS, 208 KB on Linux)
 /// overflows in bursts with tens of streams and drops datagrams before SRT
@@ -339,7 +353,12 @@ async fn run(
                         app.log_refusal("srt", &"key material belongs to another caller");
                         continue;
                     }
-                    let active = publishers.len() + admissions.len() + checked.len();
+                    let active = occupied_slots(
+                        listener,
+                        publishers,
+                        admissions.len() + checked.len(),
+                        app.config.max_publishers,
+                    );
                     if active >= app.config.max_publishers {
                         listener.reject(id, RejectCode::http(402));
                         continue;
@@ -1089,6 +1108,11 @@ impl MediaWorker {
                     }
                     Ok(None) => break,
                     Err(_) => {
+                        // Protocol keepalives can outlive a stalled encoder.
+                        // An idle media queue is not an orderly SHUTDOWN.
+                        self.publication
+                            .loss_notice()
+                            .mark_incomplete(IncompleteReason::TransportTimeout);
                         tracing::info!("SRT publisher idle");
                         break;
                     }
@@ -1107,6 +1131,38 @@ mod tests {
     use sapflow_srt::seq::Seq;
     use sapflow_srt::{Caller, CallerConfig};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_pending_exit_cannot_block_admission_at_the_publisher_limit() {
+        use crate::publish::loss_tests::Fixture;
+        let fixture = Fixture::new();
+        let mut publication = fixture.begin();
+        let mut listener = Listener::new(Config::default(), Instant::now());
+        let mut publishers = HashMap::new();
+        let mut make = |id| {
+            let (tx, rx) = mpsc::channel(1);
+            publishers.insert(
+                ConnId(id),
+                Publisher {
+                    tx,
+                    scope: None,
+                    loss: publication.loss_notice(),
+                    dropped: publication.transport_drops(),
+                },
+            );
+            rx
+        };
+        let departing = make(1);
+        let active = make(2);
+        // Include an in-progress handshake. A new Connect can be processed
+        // ahead of the wake for the departed worker, even in the same poll.
+        assert_eq!(occupied_slots(&mut listener, &mut publishers, 1, 3), 3);
+        drop(departing);
+        assert_eq!(occupied_slots(&mut listener, &mut publishers, 1, 3), 2);
+        assert!(!publishers.contains_key(&ConnId(1)));
+        assert!(publishers.contains_key(&ConnId(2)));
+        assert!(!active.is_closed());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancelling_an_unpolled_worker_wakes_the_listener_and_marks_the_recording() {

@@ -1084,6 +1084,111 @@ async fn fresh_publication_request(
 }
 
 #[tokio::test]
+async fn an_unbound_reconnect_cannot_hide_a_held_recording_from_the_control_gate() {
+    use crate::publish::terminal_tests::recording_samples;
+    const MEDIA: &[u8] = include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts");
+    for cut in ["revoke", "expire", "failed", "replace", "abandoned"] {
+        let scratch = Scratch::new();
+        let manager = scratch.open(true).await;
+        let expires = prepare(&manager).await;
+        let (mut app, mut callbacks) = fresh_media_app(&manager);
+        let config = &mut Arc::get_mut(&mut app).expect("sole fixture").config;
+        config.recordings = Some(scratch.0.join("recordings"));
+        config.record_min_free = 0;
+        let mut old = fresh_publication(&app).await;
+        feed_generated(&mut old, MEDIA);
+        let lease = old.scoped_lease().expect("original lease");
+        let held = old.stream.clone();
+        let prefix = held.lock().prefix.clone();
+        old.end();
+        lease.protocol_stopped();
+        assert_eq!(manager.status(SID).await.expect("held").state, "held");
+
+        // Simulate a lost admission result, then another admission between
+        // durable reservation and claim_scoped. Neither has a registry claim.
+        drop(manager.admit(&request(SID)).await.expect("lost admission"));
+        let pending = manager
+            .admit(&attempt_request("0123456789abcdef0123456789abcdef"))
+            .await
+            .expect("pending claim");
+        let status = manager.status(SID).await.expect("not bound yet");
+        assert_eq!(status.connection_epoch, 3);
+        assert!(status.connection_attempt_id.is_none() && status.fresh_media.is_none());
+        assert!(app.streams.get(EVENT).is_some());
+        let pending = (cut != "abandoned").then_some(pending);
+        match cut {
+            "revoke" => {
+                manager
+                    .revoke(SID, revoke(SID, 1, 2))
+                    .await
+                    .expect("revoke");
+            }
+            "expire" => {
+                manager
+                    .0
+                    .clock
+                    .forced_now
+                    .store(expires + 1, Ordering::Release);
+                manager.expire().await.expect("expire");
+            }
+            "failed" => manager.poison(),
+            _ => {
+                manager
+                    .put(NEXT_SID, put(NEXT_SID, 2, 1, expires), MAX_BPS)
+                    .await
+                    .expect("new event generation");
+            }
+        }
+        assert!(app.streams.get(EVENT).is_none(), "{cut}");
+        assert!(held.lock().closed, "{cut}");
+        let replace = matches!(cut, "replace" | "abandoned");
+        if replace {
+            let mut next = fresh_publication_request(&app, &request(NEXT_SID)).await;
+            assert!(!Arc::ptr_eq(&next.stream, &held));
+            assert_ne!(next.stream.lock().prefix, prefix);
+            assert!(next.stream.lock().media.is_none());
+            if let Some(pending) = pending {
+                assert!(matches!(pending.with_open(|| ()), Err(Error::Denied)));
+                pending.released(false);
+                pending.protocol_stopped();
+            }
+            assert!(matches!(lease.with_open(|| ()), Err(Error::Denied)));
+            feed_generated(&mut next, MEDIA);
+            assert_eq!(
+                manager.status(NEXT_SID).await.expect("replacement").state,
+                "live"
+            );
+            manager
+                .revoke(NEXT_SID, revoke(NEXT_SID, 2, 2))
+                .await
+                .expect("stop replacement");
+            next.end();
+        }
+        let mut files = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while files.len() < 1 + usize::from(replace) {
+                let item = callbacks.recv().await.expect("completion");
+                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+                if body["event"] == "recordSegmentComplete" {
+                    files.push(body);
+                }
+            }
+        })
+        .await
+        .expect("held writer closed");
+        files.sort_by_key(|body| body["eventGeneration"].as_u64());
+        assert_eq!(files[0]["sessionId"], SID);
+        assert_eq!(files[0]["connectionEpoch"], 1);
+        assert!(recording_samples(&files[0]) > 0);
+        if replace {
+            assert_eq!(files[1]["sessionId"], NEXT_SID);
+            assert_ne!(files[1]["recordingId"], files[0]["recordingId"]);
+            assert_eq!(recording_samples(&files[1]), recording_samples(&files[0]));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancellation() {
     use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
     const SECOND: &str = "event-other-stage";
@@ -1189,7 +1294,15 @@ async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancella
 #[tokio::test]
 async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs_on_loss() {
     use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
-    for truncated in [false, true] {
+    use crate::recorder::IncompleteReason::TransportTimeout;
+    // A timeout on connection 1 marks only its file. One on connection
+    // 2 must also reach the file created by the terminal AAC packet.
+    for (truncated, timeout) in [
+        (false, None),
+        (true, None),
+        (false, Some(1)),
+        (false, Some(2)),
+    ] {
         let scratch = Scratch::new();
         let manager = scratch.open(true).await;
         prepare(&manager).await;
@@ -1199,6 +1312,7 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         config.record_min_free = 0;
         let mut old = fresh_publication(&app).await;
         let old_lease = old.scoped_lease().expect("old scope");
+        let delayed_timeout = old.loss_notice();
         let first_epoch = manager
             .status(SID)
             .await
@@ -1208,6 +1322,9 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
             &mut old,
             include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts"),
         );
+        if timeout == Some(first_epoch) {
+            delayed_timeout.mark_incomplete(TransportTimeout);
+        }
         old.end();
         old_lease.protocol_stopped();
         let mut next = fresh_publication(&app).await;
@@ -1223,6 +1340,10 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
             wire.extend(&one(ADTS44)[376..426]);
         }
         feed_generated(&mut next, &wire);
+        delayed_timeout.mark_incomplete(TransportTimeout);
+        if timeout == Some(second_epoch) {
+            next.loss_notice().mark_incomplete(TransportTimeout);
+        }
         assert!(
             manager
                 .status(SID)
@@ -1260,10 +1381,19 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         for body in &recordings {
             assert_eq!(body["sessionId"], SID);
             assert_eq!(body["eventGeneration"], 1);
+            let timed_out =
+                timeout == Some(second_epoch) || timeout == body["connectionEpoch"].as_u64();
             assert_eq!(
                 body["recordingState"],
-                if truncated { "incomplete" } else { "finalised" }
+                if truncated || timed_out {
+                    "incomplete"
+                } else {
+                    "finalised"
+                }
             );
+            if timed_out {
+                assert_eq!(body["recordingReason"], "srt-timeout");
+            }
         }
         assert_ne!(recordings[0]["recordingId"], recordings[1]["recordingId"]);
         assert_eq!(
@@ -1902,6 +2032,52 @@ async fn active_attempt_echo_is_runtime_only_and_a_fresh_revision_cannot_restore
         .expect("authoritative refresh");
     assert_eq!(refreshed.state, "prepared");
     assert!(refreshed.connection_attempt_id.is_none() && refreshed.fresh_media.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keepalives_without_media_timeout_an_active_srt_recording() {
+    use crate::publish::terminal_tests::recording_samples;
+    use crate::srt_own::app_key_tests::{Encoder, key, origin};
+    use sapflow_srt::crypto::KeySize::Aes256;
+    let scratch = Scratch::new();
+    let manager = scratch.open(true).await;
+    prepare(&manager).await;
+    let (mut app, mut callbacks) = fresh_media_app(&manager);
+    let config = &mut Arc::get_mut(&mut app).expect("unshared app fixture").config;
+    config.control = Some(scratch.config());
+    config.recordings = Some(scratch.0.join("recordings"));
+    config.record_min_free = 0;
+    let (addr, server) = origin(&app);
+    let stream_id = format!("publish:live/{EVENT}:{SID}:{PASSWORD}");
+    let mut live = Encoder::call_as(addr, &stream_id, Some(key(TRANSPORT_SECRET, Aes256))).await;
+    assert!(live.connected, "{:?}", live.closed);
+    live.send_media().await;
+    live.pump(Duration::from_secs(1)).await;
+    assert_eq!(manager.status(SID).await.expect("streaming").state, "live");
+    live.pump(crate::srt::IDLE + Duration::from_secs(1)).await;
+    assert_eq!(
+        live.closed,
+        Some(sapflow_srt::CallerCloseReason::PeerClosed)
+    );
+    let receipt = manager.status(SID).await.expect("timeout");
+    assert_eq!((receipt.protocol, receipt.state), ("stopped", "held"));
+    manager.revoke(SID, revoke(SID, 1, 2)).await.expect("close");
+    let body = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let item = callbacks.recv().await.expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            if body["event"] == "recordSegmentComplete" {
+                break body;
+            }
+        }
+    })
+    .await
+    .expect("held writer closed");
+    server.abort();
+    let _ = server.await;
+    assert_eq!(body["recordingState"], "incomplete");
+    assert_eq!(body["recordingReason"], "srt-timeout");
+    assert!(recording_samples(&body) > 0);
 }
 
 #[tokio::test(flavor = "current_thread")]

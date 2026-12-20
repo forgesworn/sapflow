@@ -253,6 +253,9 @@ pub struct Session {
     outage_deadline: Option<Instant>,
     /// The generation whose transport reported an orderly, lossless close.
     clean_close: Option<u64>,
+    /// A timed-out transport can leave the last codec change buffered
+    /// until the terminal drain starts a new recording.
+    transport_timeout: Option<u64>,
     /// The last ready connection's callback scope. An attached takeover
     /// keeps the stage live. Until the successor publishes, the predecessor's
     /// scope is still owed one `unpublish` when that stage goes quiet.
@@ -341,6 +344,13 @@ impl Session {
         {
             recorder.mark_incomplete(reason);
         }
+    }
+
+    pub(crate) fn transport_loss(&mut self, generation: u64, reason: IncompleteReason) {
+        if reason == IncompleteReason::TransportTimeout && self.owns_connection(generation) {
+            self.transport_timeout = Some(generation);
+        }
+        self.mark_recording_incomplete(generation, reason);
     }
 
     /// The transport of `generation` closed in order with nothing dropped.
@@ -495,6 +505,7 @@ impl LiveStream {
                 recorder_factory: None,
                 outage_deadline: None,
                 clean_close: None,
+                transport_timeout: None,
                 unpublish: None,
             }),
             #[cfg(test)]
@@ -759,6 +770,10 @@ impl LiveStream {
         let reported = result.is_ok_and(|update| update.restarted);
         let restarted = changed || reported;
         let unrecorded = self.roll_recording(session, restarted);
+        if session.transport_timeout == Some(session.generation) {
+            session
+                .mark_recording_incomplete(session.generation, IncompleteReason::TransportTimeout);
+        }
         if restarted {
             if !reported {
                 // Ingest failed after an epoch switch. The outgoing file
@@ -2243,6 +2258,7 @@ mod grace_tests {
             recorder_factory: None,
             outage_deadline: None,
             clean_close: None,
+            transport_timeout: None,
             unpublish: None,
         };
         let grace = Duration::from_secs(90);

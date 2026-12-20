@@ -157,7 +157,7 @@ impl PublicationLoss {
         let mark = || {
             self.stream
                 .session()
-                .mark_recording_incomplete(self.generation, reason)
+                .transport_loss(self.generation, reason)
         };
         if let Some(scope) = &self.scope {
             // Revoke/end and this notice share gate -> session lock order.

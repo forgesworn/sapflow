@@ -103,6 +103,9 @@ struct Grant {
     grace: Duration,
     observations: Arc<SessionObservations>,
     owner: Option<Arc<Owner>>,
+    // The last claim can still be held for reconnect while an admission
+    // owns an epoch but has no claim. For termination only, never receipts.
+    previous_binding: Option<Binding>,
 }
 struct Binding {
     registry: Weak<Registry>,
@@ -309,6 +312,7 @@ impl PublishSessions {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
+                .or(grant.previous_binding.as_ref())
                 .and_then(|binding| {
                     Some((
                         binding.registry.upgrade()?,
@@ -475,6 +479,7 @@ impl PublishSessions {
                         grace: Duration::from_millis(wire.reconnect_grace_ms.into()),
                         observations,
                         owner: None,
+                        previous_binding: None,
                     },
                 );
             }
@@ -788,6 +793,18 @@ impl PublishSessions {
                             held: AtomicBool::new(false),
                             binding: Mutex::new(None),
                         });
+                        // Do not lose the weak termination handle if this
+                        // reservation is dropped or refused before claim.
+                        // Several abandoned admissions can follow one hold.
+                        if let Some(previous) = grant.owner.as_ref()
+                            && let Some(binding) = previous
+                                .binding
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                        {
+                            grant.previous_binding = Some(binding);
+                        }
                         grant.owner = Some(owner.clone());
                         Ok(ScopedLease {
                             manager: self.clone(),
