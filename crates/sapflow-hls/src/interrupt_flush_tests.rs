@@ -316,6 +316,114 @@ fn aac_ingest() -> EsIngest {
     es
 }
 
+// The final picture part is too short to move its cut back to the AAC
+// boundary. The following independent parts must keep all received units.
+#[test]
+fn transport_straddler_keeps_the_audio_tail_and_recording_clock() {
+    for (fps, rate, index, pictures, count, missing) in [
+        (30, 24_000, 6, 36, 81, None),
+        (30, 48_000, 3, 36, 161, Some(57)),
+        (60, 48_000, 3, 132, 150, None),
+        (60, 44_100, 4, 84, 120, None),
+    ] {
+        let cfg = MuxerConfig {
+            part_min: Duration::from_millis(if fps == 60 { 100 } else { 200 }),
+            ..MuxerConfig::default()
+        };
+        let audio = AacConfig {
+            sample_rate: rate,
+            sample_rate_index: index,
+            ..crate::muxer::tests::aac()
+        };
+        for reconnect in [true, false] {
+            let mut m = Muxer::new(cfg, crate::muxer::tests::video(), Some(audio));
+            let mut expected = Vec::new();
+            let video = Bytes::from_static(b"v");
+            let stamp = |k: u64| (k * 1024 * 90_000).div_ceil(u64::from(rate)) as i64;
+            let mut i = 0;
+            for k in 0..count {
+                while i < pictures && i * 90_000 / fps <= stamp(k) {
+                    let at = i * 90_000 / fps;
+                    m.push_video(at, at, i % fps == 0, video.clone(), NOW)
+                        .expect("video frame");
+                    if i == 0 {
+                        m.prepare_startup_audio(NOW);
+                    }
+                    i += 1;
+                }
+                if Some(k) != missing {
+                    let bytes = k.to_be_bytes().to_vec();
+                    m.push_audio(stamp(k), Bytes::from(bytes.clone()))
+                        .expect("AAC unit");
+                    expected.push(bytes);
+                }
+            }
+            m.hold_next_gap();
+            let resume = if reconnect { 0 } else { 450_000 };
+            let update = if reconnect {
+                let up = m.interrupt(NOW);
+                m.push_video(0, 0, true, video.clone(), NOW)
+                    .expect("fresh IDR");
+                up
+            } else {
+                m.push_video(resume, resume, true, video.clone(), NOW)
+                    .expect("IDR after loss")
+            };
+            assert_eq!(
+                m.audio_units(),
+                (expected.len() as u64, 0),
+                "{rate} Hz, {fps} fps"
+            );
+            assert!(update.segment && !update.media_loss);
+            m.push_audio(resume, Bytes::from_static(b"new"))
+                .expect("new AAC");
+            assert!(!m.interrupt(NOW).media_loss);
+            expected.push(b"new".to_vec());
+            assert_eq!(track_samples(&m, AUDIO_TRACK), expected);
+            assert_honest_parts(&m);
+            assert_runs_end_with_their_media(&m);
+            playlist::RuleCheck::default()
+                .check(&playlist::media(&m, "p"))
+                .expect("valid held parts");
+
+            let mut origin = None;
+            let mut end = 0;
+            let mut tails = 0;
+            let mut cuts = 0;
+            for p in parts(&m) {
+                if m.part_tracks(p.id) == Some(TrackSet::AudioOnly) {
+                    assert!(p.independent);
+                    tails += 1;
+                }
+                if let Some(cut) = p.recording_cut {
+                    assert_eq!(cut.pts_90khz, stamp(count) as u64);
+                    assert_eq!(end, count * 1024);
+                    cuts += 1;
+                }
+                let (bytes, _) =
+                    crate::fmp4::rebase_part_for_file_timed(&p.data, Some(rate), &mut origin)
+                        .expect("recording fragment");
+                let moof = Moof::decode(&mut bytes.as_ref()).expect("recorded moof");
+                for track in moof.traf.iter().filter(|t| t.tfhd.track_id == AUDIO_TRACK) {
+                    assert_eq!(
+                        track
+                            .tfdt
+                            .as_ref()
+                            .expect("AAC base")
+                            .base_media_decode_time,
+                        end
+                    );
+                    for sample in track.trun.iter().flat_map(|r| r.samples.iter()) {
+                        end += u64::from(sample.duration.expect("sample duration"));
+                    }
+                }
+            }
+            assert_eq!((cuts, end), (1, (count + 1) * 1024));
+            assert!(tails > 1);
+        }
+    }
+}
+
 /// The codec epoch change with the fixture in time order, then the end.
 #[test]
 fn an_epoch_change_keeps_every_video_and_aac_frame() {
