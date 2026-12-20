@@ -1726,6 +1726,78 @@ fn concert_idr_alone_cannot_release_unverified_pre_gap_aac_at_eof() {
 }
 
 #[test]
+fn concert_recovers_unpublished_sound_when_a_new_idr_changes_video_config() {
+    let source = frames();
+    let replacement = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let new_idr = codec::access_unit(&replacement[0].2);
+    let config = H264Config::new(
+        new_idr.sps.as_ref().expect("SPS"),
+        new_idr.pps.as_ref().expect("PPS"),
+    )
+    .expect("supported replacement config");
+    for successor in [true, false] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_video(0, Some(0), &source[0].2, NOW).expect("IDR");
+        ts.on_audio(0, &v5_audio_block(15), NOW).expect("AAC");
+        if successor {
+            ts.on_video(3000, Some(3000), &source[1].2, NOW)
+                .expect("successor");
+        }
+        let m = ts.muxer().expect("initial video");
+        assert_ne!(m.video(), Some(&config));
+        assert!(m.can_recover_concert_startup());
+        ts.on_video(30_000, Some(30_000), &replacement[0].2, NOW)
+            .expect("new IDR");
+        ts.on_audio(15 * 1920, &v5_audio_block(10), NOW)
+            .expect("continuous AAC");
+        ts.on_video(33_000, Some(33_000), &replacement[1].2, NOW)
+            .expect("new picture");
+        ts.finish(NOW).expect("seal");
+        let m = ts.muxer().expect("retained audio");
+        assert_eq!(m.audio_units(), (25, 0), "successor={successor}");
+        assert_eq!(m.video(), Some(&config));
+        assert_eq!(ts.startup_displaced.packets, 0);
+    }
+}
+
+#[test]
+fn concert_requires_a_contiguous_successor_after_losing_the_first_ts_picture() {
+    let first = FIXTURE
+        .chunks_exact(TS_SIZE)
+        .position(|p| p[2] == 0 && p[1] & 0x1f == 1 && p[1] & 0x40 != 0)
+        .expect("first video PES");
+    for (malformed, contiguous) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut ts = declared().with_concert_audio(true);
+        let prefix = first + usize::from(!malformed);
+        ts.push(&FIXTURE[..prefix * TS_SIZE], NOW).expect("PMT");
+        ts.on_audio(0, &v5_audio_block(5), NOW).expect("prefix");
+        assert_eq!(ts.early_audio.len(), 5);
+        // Neither failure comes with an external transport notification.
+        if malformed {
+            let mut packet = FIXTURE[first * TS_SIZE..(first + 1) * TS_SIZE].to_vec();
+            let payload = 5 + usize::from(packet[4]);
+            assert_eq!(&packet[payload..payload + 3], &[0, 0, 1]);
+            packet[payload] = 0xff;
+            ts.push(&packet, NOW).expect("malformed first PES");
+        } else {
+            // Drop one continuation of the IDR.
+            ts.push(&FIXTURE[(first + 2) * TS_SIZE..(first + 3) * TS_SIZE], NOW)
+                .expect("continuity gap");
+        }
+        assert_ne!(ts.dropped_packets(), 0);
+        assert!(ts.lead_needs_successor);
+        assert_eq!(ts.startup_displaced.packets, 0);
+        let next = if contiguous { 5 } else { 6 };
+        ts.on_audio(next * 1920, &v5_audio_block(10), NOW)
+            .expect("successor");
+        assert!(ts.finish(NOW).expect("seal").media_loss);
+        let m = ts.muxer().expect("accepted audio");
+        assert_eq!(m.audio_units(), (if contiguous { 15 } else { 10 }, 0));
+        assert_eq!(ts.startup_displaced.packets, if contiguous { 0 } else { 5 });
+    }
+}
+
+#[test]
 fn concert_recovers_the_first_gop_before_an_unpublished_video_break() {
     let source = frames();
     let mut ts = declared().with_concert_audio(true);

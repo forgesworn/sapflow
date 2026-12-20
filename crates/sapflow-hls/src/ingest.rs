@@ -1499,10 +1499,6 @@ impl TsIngest {
             feed.continuity.clear();
             self.pes = Some(PesPacketReader::new(feed));
         }
-        let recovering = self.concert_audio
-            && self.es.origin.is_none()
-            && self.es.muxer().is_none_or(|m| !m.has_content());
-        self.lead_needs_successor = recovering && !self.early_audio.is_empty();
         if !self.lead_needs_successor {
             self.discard_early_audio();
         }
@@ -2129,14 +2125,12 @@ impl TsIngest {
         let pts = dts + signed_delta(pts_raw, dts_raw);
         let au = codec::access_unit(data);
         if self.can_recover_concert_startup()
-            && self
-                .es
-                .origin
-                .zip(self.es.muxer())
-                .is_some_and(|(origin, m)| m.concert_startup_break(dts.saturating_sub(origin)))
+            && let Some((origin, m)) = self.es.origin.zip(self.es.muxer())
+            && (m.concert_startup_break(dts.saturating_sub(origin))
+                || self.changes_startup_video(&au, m))
         {
-            // Preserve the unpublished sound before a jump would make
-            // the video muxer discard the incomplete first segment.
+            // A jump or a new codec epoch would discard the incomplete
+            // first segment. Move its sound onto its own clock first.
             self.recover_concert_startup(now)?;
         }
         if au.idr
@@ -2366,6 +2360,19 @@ impl TsIngest {
             })
     }
 
+    fn changes_startup_video(&self, au: &codec::AccessUnit, muxer: &Muxer) -> bool {
+        // Match EsIngest::change_parameter_sets. The IDR may repeat
+        // neither, one or both parameter sets supplied by earlier AUs.
+        let (Some(current), Some(sps), Some(pps)) = (
+            muxer.video(),
+            au.sps.as_ref().or(self.es.sps.as_ref()),
+            au.pps.as_ref().or(self.es.pps.as_ref()),
+        ) else {
+            return false;
+        };
+        au.idr && !same_parameter_sets(current, sps, pps) && H264Config::new(sps, pps).is_some()
+    }
+
     fn quarantine_concert_lead(&mut self) {
         if self.can_recover_concert_startup()
             && self.es.muxer().is_some_and(|m| m.audio_units().1 == 0)
@@ -2373,8 +2380,13 @@ impl TsIngest {
             // Only pre-IDR AAC exists. Revoke the picture, but quarantine
             // these complete AUs until the first post-gap timestamp.
             self.detach_concert_startup();
-            self.lead_needs_successor = true;
         }
+        // Both a transport notification and an internal PES failure can
+        // arrive while the initial IDR is only partly assembled.
+        self.lead_needs_successor = self.concert_audio
+            && self.es.origin.is_none()
+            && self.es.muxer().is_none_or(|m| !m.has_content())
+            && !self.early_audio.is_empty();
     }
 
     fn detach_concert_startup(&mut self) -> Muxer {
