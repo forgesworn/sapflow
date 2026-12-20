@@ -1295,8 +1295,8 @@ async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancella
 async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs_on_loss() {
     use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
     use crate::recorder::IncompleteReason::{
-        IngestDiscard, IngestQueueFull, ListenerStopped, OverRate, Protocol, StaleMedia,
-        TransportDrop, TransportTimeout,
+        IngestDiscard, IngestError, IngestQueueFull, ListenerStopped, OverRate, Protocol,
+        StaleMedia, TransportDrop, TransportTimeout,
     };
     // A fault on connection 1 marks only its file. On connection 2
     // it must also reach the file created by the terminal AAC packet.
@@ -1312,6 +1312,7 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         (false, Some((2, OverRate))),
         (false, Some((2, Protocol))),
         (false, Some((2, IngestDiscard))),
+        (false, Some((2, IngestError))),
     ] {
         let scratch = Scratch::new();
         let manager = scratch.open(true).await;
@@ -1352,7 +1353,14 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         feed_generated(&mut next, &wire);
         delayed_timeout.mark_incomplete(TransportTimeout);
         if let Some((_, reason)) = fault.filter(|(epoch, _)| *epoch == second_epoch) {
-            if reason == IngestDiscard {
+            if reason == IngestError {
+                // A fatal push can leave the final bounded AAC PES queued.
+                // Its format change will be reported only by finish().
+                assert!(matches!(
+                    next.push(|_, _| Err(sapflow_hls::IngestError::TrackConflict)),
+                    Err(crate::publish::PushError::Ingest(_))
+                ));
+            } else if reason == IngestDiscard {
                 // A mid-stream WHIP mark belongs to the current writer only.
                 next.loss_notice().mark_current_incomplete(reason);
             } else {

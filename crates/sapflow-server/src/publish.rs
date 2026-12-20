@@ -869,7 +869,9 @@ impl Publication {
         let applied = match result {
             Ok(applied) => applied,
             Err(error) => {
-                session.mark_recording_incomplete(self.generation, IncompleteReason::IngestError);
+                // The terminal drain can still open a recording for
+                // media buffered before this rejected input.
+                session.transport_loss(self.generation, IncompleteReason::IngestError);
                 return Err(PushError::Ingest(error));
             }
         };
