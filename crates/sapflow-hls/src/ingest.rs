@@ -2250,6 +2250,11 @@ impl TsIngest {
 
     fn displace_oldest(&mut self) -> usize {
         let (at, data) = self.early_audio.pop_front().expect("retained prefix");
+        // Only the retained pre-gap packets need a precise successor.
+        // Once the last one is stale, later sound stands on its own.
+        if self.early_audio.is_empty() {
+            self.lead_needs_successor = false;
+        }
         self.startup_displaced.add(at, data.len());
         self.pending.media_loss = true;
         data.len()

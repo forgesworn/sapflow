@@ -1726,6 +1726,54 @@ fn concert_idr_alone_cannot_release_unverified_pre_gap_aac_at_eof() {
 }
 
 #[test]
+fn concert_complete_quarantine_eviction_never_blocks_verified_later_sound() {
+    let source = frames();
+    let replacement = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    // The IDR makes every old packet stale. Only the post-gap run is
+    // eligible, whether it ends at EOF, changes codec, or fills the budget.
+    for (count, changed) in [(20, false), (20, true), (48, false), (60, false)] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_audio(0, &v5_audio_block(3), NOW).expect("old prefix");
+        ts.transport_gap(NOW);
+        ts.on_video(200_000, Some(200_000), &source[0].2, NOW)
+            .expect("IDR");
+        assert!(ts.early_audio.is_empty());
+        if changed {
+            ts.on_video(230_000, Some(230_000), &replacement[0].2, NOW)
+                .expect("queued new codec");
+        }
+        ts.on_audio(200_000, &v5_audio_block(count), NOW)
+            .expect("post-gap AAC");
+        ts.finish(NOW).expect("seal");
+        assert_eq!(
+            ts.muxer().expect("new sound").audio_units(),
+            (count as u64, 0)
+        );
+        assert_eq!(ts.startup_displaced.packets, 3);
+    }
+}
+
+#[test]
+fn concert_partial_eviction_still_requires_verification_of_the_remaining_prefix() {
+    let source = frames();
+    for (next, kept, lost) in [(None, 0, 3), (Some(5760), 2, 2), (Some(5762), 1, 3)] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_audio(0, &v5_audio_block(3), NOW).expect("old prefix");
+        ts.transport_gap(NOW);
+        ts.on_video(93_840, Some(93_840), &source[0].2, NOW)
+            .expect("IDR");
+        assert_eq!(ts.early_audio.len(), 1);
+        assert!(ts.lead_needs_successor);
+        if let Some(at) = next {
+            ts.on_audio(at, &v5_audio_block(1), NOW).expect("next AAC");
+        }
+        ts.finish(NOW).expect("seal");
+        assert_eq!(ts.muxer().map_or((0, 0), Muxer::audio_units), (kept, 0));
+        assert_eq!(ts.startup_displaced.packets, lost);
+    }
+}
+
+#[test]
 fn concert_repeated_picture_loss_never_authorises_the_held_prefix() {
     let source = frames();
     let first = FIXTURE
