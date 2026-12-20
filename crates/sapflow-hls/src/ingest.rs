@@ -81,6 +81,13 @@ struct StartupVideo {
     now: SystemTime,
 }
 
+fn startup_au_bytes(au: &codec::AccessUnit) -> usize {
+    au.data
+        .capacity()
+        .saturating_add(au.sps.as_ref().map_or(0, Vec::capacity))
+        .saturating_add(au.pps.as_ref().map_or(0, Vec::capacity))
+}
+
 /// Why an ingest cannot carry on with the publisher's media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestError {
@@ -1737,7 +1744,23 @@ impl TsIngest {
                 break;
             }
             let frame = self.startup.pop_front().expect("checked replay head");
-            self.startup_bytes -= frame.au.data.capacity();
+            self.startup_bytes -= startup_au_bytes(&frame.au);
+            if self.breaks_concert_startup(frame.dts, &frame.au) {
+                // The AAC successor may have arrived after this IDR.
+                // Recover at replay time as well as at original receipt.
+                // The bounded suffix belongs to the new picture, not to
+                // the unpublished GOP we are about to release.
+                let suffix = std::mem::take(&mut self.startup);
+                self.recover_concert_startup(frame.now)?;
+                if frame.au.idr && self.concert_picture_deferred != Some(true) {
+                    for next in std::iter::once(frame).chain(suffix) {
+                        let update = self.startup_video(next.dts, next.pts, next.au, next.now)?;
+                        self.pending.merge(update);
+                    }
+                }
+                return Ok(());
+            }
+            let picture = !frame.au.data.is_empty();
             match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
@@ -1745,7 +1768,7 @@ impl TsIngest {
             if self.note_concert_break() {
                 return Ok(());
             }
-            self.startup_has_successor = true;
+            self.startup_has_successor |= picture;
         }
         if self.startup.is_empty() && self.startup_has_successor {
             self.startup_replaying = false;
@@ -1785,10 +1808,18 @@ impl TsIngest {
             // other AUs only update bounded parameters and await that IDR.
             self.restart_startup();
         }
-        let (sps, pps) = (
-            au.sps.as_ref().or(self.es.sps.as_ref()),
-            au.pps.as_ref().or(self.es.pps.as_ref()),
-        );
+        // During replay the current muxer's parameters still belong to
+        // the queue head. Charge future parameter sets to their own AUs
+        // and apply them in decode order, including parameter-only AUs.
+        let queued_sets = self.concert_audio && self.startup_replaying;
+        let (sps, pps) = if queued_sets {
+            (self.es.sps.as_ref(), self.es.pps.as_ref())
+        } else {
+            (
+                au.sps.as_ref().or(self.es.sps.as_ref()),
+                au.pps.as_ref().or(self.es.pps.as_ref()),
+            )
+        };
         let parameter_bytes = sps
             .map_or(0, Vec::capacity)
             .checked_add(pps.map_or(0, Vec::capacity));
@@ -1799,8 +1830,10 @@ impl TsIngest {
             self.es.pps = None;
             return Ok(Update::default());
         };
-        self.es.parameter_sets(au.sps.take(), au.pps.take());
-        if au.data.is_empty() {
+        if !queued_sets {
+            self.es.parameter_sets(au.sps.take(), au.pps.take());
+        }
+        if au.data.is_empty() && au.sps.is_none() && au.pps.is_none() {
             return Ok(Update::default());
         }
         if self.startup.is_empty() && (self.es.origin.is_none() || self.waiting_keyframe) {
@@ -1827,7 +1860,7 @@ impl TsIngest {
             } else {
                 false
             };
-        let bytes = self.startup_bytes.checked_add(au.data.capacity());
+        let bytes = self.startup_bytes.checked_add(startup_au_bytes(&au));
         if span_exceeded
             || self.startup.len() >= self.startup_limits.aus
             || bytes
@@ -1839,9 +1872,7 @@ impl TsIngest {
             self.recover_or_interrupt_startup(now)?;
             if au.idr
                 && self.startup_limits.aus != 0
-                && au
-                    .data
-                    .capacity()
+                && startup_au_bytes(&au)
                     .checked_add(parameter_bytes)
                     .is_some_and(|n| n <= self.startup_limits.bytes)
             {
@@ -1862,7 +1893,7 @@ impl TsIngest {
     #[cfg(test)]
     fn release_startup_video(&mut self) -> Result<(), IngestError> {
         while let Some(frame) = self.startup.pop_front() {
-            self.startup_bytes -= frame.au.data.capacity();
+            self.startup_bytes -= startup_au_bytes(&frame.au);
             match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
@@ -1889,7 +1920,7 @@ impl TsIngest {
             self.startup_replaying = true;
             self.startup_has_successor = false;
             self.startup_now = Some(frame.now);
-            self.startup_bytes -= frame.au.data.capacity();
+            self.startup_bytes -= startup_au_bytes(&frame.au);
             match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
@@ -2124,11 +2155,7 @@ impl TsIngest {
         let dts = self.clock.unwrap(dts_raw);
         let pts = dts + signed_delta(pts_raw, dts_raw);
         let au = codec::access_unit(data);
-        if self.can_recover_concert_startup()
-            && let Some((origin, m)) = self.es.origin.zip(self.es.muxer())
-            && (m.concert_startup_break(dts.saturating_sub(origin))
-                || self.changes_startup_video(&au, m))
-        {
+        if self.breaks_concert_startup(dts, &au) {
             // A jump or a new codec epoch would discard the incomplete
             // first segment. Move its sound onto its own clock first.
             self.recover_concert_startup(now)?;
@@ -2360,7 +2387,15 @@ impl TsIngest {
             })
     }
 
-    fn changes_startup_video(&self, au: &codec::AccessUnit, muxer: &Muxer) -> bool {
+    fn breaks_concert_startup(&self, dts: i64, au: &codec::AccessUnit) -> bool {
+        if !self.can_recover_concert_startup() {
+            return false;
+        }
+        let muxer = self.es.muxer().expect("unpublished mixed programme");
+        let origin = self.es.origin.expect("unpublished mixed programme");
+        if muxer.concert_startup_break(dts.saturating_sub(origin)) {
+            return true;
+        }
         // Match EsIngest::change_parameter_sets. The IDR may repeat
         // neither, one or both parameter sets supplied by earlier AUs.
         let (Some(current), Some(sps), Some(pps)) = (
@@ -2374,11 +2409,16 @@ impl TsIngest {
     }
 
     fn quarantine_concert_lead(&mut self) {
-        if self.can_recover_concert_startup()
-            && self.es.muxer().is_some_and(|m| m.audio_units().1 == 0)
+        if self.concert_audio
+            && self.es.origin.is_some()
+            && !self.early_audio.is_empty()
+            && self
+                .es
+                .muxer()
+                .is_some_and(|m| m.can_recover_concert_startup() && m.audio_units().1 == 0)
         {
-            // Only pre-IDR AAC exists. Revoke the picture, but quarantine
-            // these complete AUs until the first post-gap timestamp.
+            // A second failure can revoke an intervening IDR. It must
+            // never act as proof of continuity for the original lead.
             self.detach_concert_startup();
         }
         // Both a transport notification and an internal PES failure can

@@ -1726,6 +1726,122 @@ fn concert_idr_alone_cannot_release_unverified_pre_gap_aac_at_eof() {
 }
 
 #[test]
+fn concert_repeated_picture_loss_never_authorises_the_held_prefix() {
+    let source = frames();
+    let first = FIXTURE
+        .chunks_exact(TS_SIZE)
+        .position(|p| p[2] == 0 && p[1] & 0x1f == 1 && p[1] & 0x40 != 0)
+        .expect("first video PES");
+    for internal_loss in [true, false] {
+        for (successor, kept, lost) in
+            [(None, 0, 3), (Some(100_000), 13, 0), (Some(101_920), 10, 3)]
+        {
+            let mut ts = declared().with_concert_audio(true);
+            ts.on_audio(94_240, &v5_audio_block(3), NOW)
+                .expect("prefix");
+            ts.transport_gap(NOW);
+            ts.on_video(100_000, Some(100_000), &source[0].2, NOW)
+                .expect("IDR");
+            assert!(ts.lead_needs_successor);
+            if internal_loss {
+                ts.push(&FIXTURE[..(first + 1) * TS_SIZE], NOW)
+                    .expect("first packet");
+                ts.push(&FIXTURE[(first + 2) * TS_SIZE..(first + 3) * TS_SIZE], NOW)
+                    .expect("second loss");
+            } else {
+                ts.transport_gap(NOW);
+            }
+            assert!(ts.lead_needs_successor && ts.prelude.is_none());
+            if let Some(at) = successor {
+                ts.on_audio(at, &v5_audio_block(10), NOW).expect("AAC");
+            }
+            assert!(ts.finish(NOW).expect("seal").media_loss);
+            let retained = ts.muxer().map_or((0, 0), Muxer::audio_units);
+            assert_eq!(retained, (kept, 0));
+            assert_eq!(ts.startup_displaced.packets, lost);
+        }
+    }
+}
+
+#[test]
+fn concert_configuration_change_queued_before_the_first_post_gap_aac_preserves_sound() {
+    let source = frames();
+    let replacement = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    for (count, separate) in [(17, false), (25, true), (25, false)] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_audio(94_240, &v5_audio_block(3), NOW)
+            .expect("prefix");
+        ts.transport_gap(NOW);
+        ts.on_video(100_000, Some(100_000), &source[0].2, NOW)
+            .expect("first IDR");
+        let first = ts.es.sps.clone();
+        if separate {
+            let mut idr = codec::access_unit(&replacement[0].2);
+            let sets = codec::AccessUnit {
+                sps: idr.sps.take(),
+                pps: idr.pps.take(),
+                ..Default::default()
+            };
+            ts.startup_video(127_000, 127_000, sets, NOW)
+                .expect("queued sets");
+            ts.startup_video(130_000, 130_000, idr, NOW)
+                .expect("bare IDR");
+        } else {
+            ts.on_video(130_000, Some(130_000), &replacement[0].2, NOW)
+                .expect("new IDR");
+        }
+        ts.on_video(133_000, Some(133_000), &replacement[1].2, NOW)
+            .expect("new successor");
+        assert!(ts.lead_needs_successor);
+        assert_eq!(ts.es.sps, first, "the old IDR keeps its own parameters");
+        assert_eq!(
+            ts.startup_bytes,
+            ts.startup
+                .iter()
+                .map(|f| {
+                    f.au.data.capacity()
+                        + f.au.sps.as_ref().map_or(0, Vec::capacity)
+                        + f.au.pps.as_ref().map_or(0, Vec::capacity)
+                })
+                .sum::<usize>()
+        );
+        assert!(retained(&ts) <= ts.startup_limits.bytes);
+        ts.on_audio(100_000, &v5_audio_block(count), NOW)
+            .expect("verified successor");
+        ts.finish(NOW).expect("seal");
+        let m = ts.muxer().expect("AAC");
+        assert_eq!(m.audio_units(), (count as u64 + 3, 0));
+        assert_eq!(ts.startup_displaced.packets, 0);
+        if count == 25 {
+            assert_ne!(ts.es.sps, first);
+            assert_eq!(m.tracks(), TrackSet::AudioVideo);
+        }
+    }
+}
+
+#[test]
+fn concert_future_parameter_capacity_cannot_bypass_startup_memory_limits() {
+    let source = frames();
+    for over in [0, 1] {
+        let mut ts = declared().with_concert_audio(true);
+        ts.on_video(0, Some(0), &source[0].2, NOW).expect("IDR");
+        ts.on_audio(0, &v5_audio_block(3), NOW).expect("AAC");
+        assert!(ts.startup_replaying);
+        ts.startup_limits.bytes = retained(&ts) + 128;
+        let sets = codec::AccessUnit {
+            sps: Some(Vec::with_capacity(128 + over)),
+            ..Default::default()
+        };
+        ts.startup_video(30_000, 30_000, sets, NOW)
+            .expect("future parameters");
+        assert!(retained(&ts) <= ts.startup_limits.bytes);
+        assert_eq!(ts.startup_bytes, if over == 0 { 128 } else { 0 });
+        ts.finish(NOW).expect("seal");
+        assert_eq!(ts.muxer().expect("AAC").audio_units(), (3, 0));
+    }
+}
+
+#[test]
 fn concert_recovers_unpublished_sound_when_a_new_idr_changes_video_config() {
     let source = frames();
     let replacement = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
