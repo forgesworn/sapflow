@@ -103,6 +103,18 @@ hot paths against a pinned FFmpeg 8.x release on identical generated H.264+AAC
 - **Done when:** the harness runs cleanly from a fresh checkout on macOS and
   Linux, commits scalar medians, p99 values, win counts and caveats to `docs/`,
   and ranks M2 to M5 targets by measured impact.
+- **Status (2026-12-20, done on Apple M4 Max and Linux Arm64):**
+  [remux-hotpath-bench.rs](../crates/sapflow-hls/examples/remux-hotpath-bench.rs)
+  and [bench-ffmpeg-remux.py](../scripts/bench-ffmpeg-remux.py) are in place,
+  with paired results recorded in
+  [ffmpeg-remux-benchmark-2026-12-20.md](ffmpeg-remux-benchmark-2026-12-20.md).
+  All outputs passed independent `ffmpeg -v error -xerror -f framemd5` decode
+  checks. Across M4 and Linux Arm64, `sapflow` won every SRT, RTMP and 10/50-stream
+  density pair on latency, CPU and RSS; isolated profiling ranked
+  `TsIngest`/`mpeg2ts` (`314.3` allocs/part, `76.17 us/part` on M4) and
+  `h264-reader` (`30.4` allocs/part, `11.30 us/part` on M4) ahead of
+  `fmp4-kit` (`2.0` allocs/part, `1.37 us/part`) and `adts-reader`
+  (`0.11 us/part`). Native Linux x86-64 confirmation remains open.
 
 ### M2: `fmp4-kit` demux / read side
 
