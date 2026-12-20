@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 NULL_TS = b"\x47\x1f\xff\x10" + bytes([255]) * 184
 CASES = ("clean", "music", "tail", "follow", "startup", "stall", "ending", "series", "random", "libsrt")
-PICTURE_LOSS = ("startup", "stall", "ending", "series", "overflow", "late")
+PICTURE_LOSS = ("startup", "stall", "ending", "series", "overflow", "late", "capacity")
 AUDIO = 257
 VIDEO = 256
 
@@ -135,6 +135,7 @@ class Trace:
             second = len(keys) - quarter - 1
             series = keys[quarter:quarter + 1] + keys[second:second + 2]
             for index in {"startup": keys[:3], "overflow": keys[:5], "stall": keys[3:6], "late": keys[3:8],
+                          "capacity": keys[3:8],
                           "ending": keys[-3:], "series": series}[case]:
                 require(all(pid == VIDEO and not packet[1] & 64
                             for pid, packet in ts_packets(self.payloads[index + 1])), "expected IDR interior")
@@ -206,7 +207,7 @@ def watch_hls(port, stop, updates):
             pass
 
 
-def capture_hls(folder, port):
+def capture_hls(folder, port, max_maps):
     playlist = hls_get(port, "stream.m3u8")
     require(playlist, "no held playlist")
     text = playlist.decode()
@@ -219,7 +220,7 @@ def capture_hls(folder, port):
             require(epochs, "missing HLS initialisation")
             epochs[-1].append(line)
     segments = sum(len(epoch) - 1 for epoch in epochs)
-    require(0 < len(epochs) <= 3 and 0 < segments <= 64, "unexpected generated epochs")
+    require(0 < len(epochs) <= max_maps and 0 < segments <= 64, "unexpected generated epochs")
     for i, names in enumerate(epochs):
         require(len(names) > 1, "empty codec epoch")
         directory = folder / f"epoch-{i}"
@@ -340,6 +341,10 @@ def run_trial(folder, case, seed, base, seconds, sources, debug, concert, apple,
            "SAPFLOW_HTTP_ADDR": f"{HOST}:{http}", "SAPFLOW_RECORDINGS": str(folder / "rec")}
     if concert:
         env["SAPFLOW_TS_CONCERT_AUDIO"] = "1"
+    if case == "capacity":
+        # The first fallback consumes one of two rolls. A new picture
+        # must wait until both wall and media clocks restore that credit.
+        env.update(SAPFLOW_RECORDING_ROLL_BURST="2", SAPFLOW_RECORDING_ROLL_REFILL="5")
     if apple:
         env["SAPFLOW_SEGMENT_COUNT"] = "64"
     with contextlib.ExitStack() as stack:
@@ -446,7 +451,7 @@ def run_trial(folder, case, seed, base, seconds, sources, debug, concert, apple,
         relay(1)
         stop(impairment, signal.SIGINT)
         if apple:
-            metadata = capture_hls(folder, http)
+            metadata = capture_hls(folder, http, 9 if random_loss and concert else 3)
             metadata["max_playlist_pause_ms"] = max((round((b - a) * 1000) for a, b in zip(first_live, first_live[1:])), default=0)
             if player:
                 require(playback is not None, "playlist never started")
@@ -461,7 +466,7 @@ def run_trial(folder, case, seed, base, seconds, sources, debug, concert, apple,
         stop(listener, signal.SIGINT)
         require(all(child.returncode == 0 for child in (sender, listener, impairment)), "transport subprocess failed")
     require(len(trace.sent) == len(trace.payloads), f"{len(trace.payloads) - len(trace.sent)} payloads absent before impairment")
-    result, received = analyse(folder, trace, latency, seed, reference, distinct)
+    result, received = analyse(folder, trace, latency, seed, reference, distinct, concert)
     result["audio_rate"] = rate
     if apple:
         epochs = []
@@ -489,9 +494,12 @@ def run_trial(folder, case, seed, base, seconds, sources, debug, concert, apple,
     return result
 
 
-def analyse(folder, trace, latency, seed, reference, distinct):
+def analyse(folder, trace, latency, seed, reference, distinct, concert):
     outputs = [folder / "receiver.ts"] if reference else list((folder / "rec/live/event-audio").glob("*.mp4"))
-    require(1 <= len(outputs) <= 3, "unexpected recording file count")
+    # The diagnostic random-loss case can exercise repeated handovers.
+    # At most eight charged rolls fit in the default one-minute burst.
+    max_files = 9 if concert and trace.case == "random" else 3
+    require(1 <= len(outputs) <= max_files, "unexpected recording file count")
     received, counts_by_file = [], []
     errors = 0
     for path in sorted(outputs):
@@ -536,7 +544,7 @@ def analyse(folder, trace, latency, seed, reference, distinct):
         require(matched and (reference or received == [source_hashes[i] for i in sorted(matched)]),
                 "unrecognised or reordered Sapflow audio")
         if trace.case in PICTURE_LOSS:
-            require(not affected and len(absent) == (5 if trace.case in ("overflow", "late") else 3) and absent == trace.blocked, "faults were not video only")
+            require(not affected and len(absent) == (5 if trace.case in ("overflow", "late", "capacity") else 3) and absent == trace.blocked, "faults were not video only")
     missing = set(range(len(units))) - matched
     log = (folder / "receiver.log").read_text(errors="replace")
     stats = {k: int(v) for k, v in re.findall(r"\b(received|dropped|belated|lost|retransmitted)=(\d+)", log)}
@@ -554,7 +562,7 @@ def analyse(folder, trace, latency, seed, reference, distinct):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", nargs="+", choices=(*CASES, "overflow", "late"), default=list(CASES))
+    parser.add_argument("--case", nargs="+", choices=(*CASES, "overflow", "late", "capacity"), default=list(CASES))
     parser.add_argument("--port-base", type=int, default=31600)
     parser.add_argument("--seconds", type=int, choices=range(6, 61), default=30, metavar="6..60")
     parser.add_argument("--seed", type=int, choices=range(1, 101), default=3, metavar="1..100")
@@ -567,11 +575,13 @@ def main():
     parser.add_argument("--player", action="store_true", help="measure live muted AVPlayer progression on loopback")
     parser.add_argument("--apple", action="store_true", help="decode stereo HLS fragments with AVFoundation on macOS")
     args = parser.parse_args()
-    require(30500 < args.port_base <= 65000 and len(args.case) <= len(CASES) + 2, "invalid port block or case count")
+    require(30500 < args.port_base <= 65000 and len(args.case) <= len(CASES) + 3, "invalid port block or case count")
     require("overflow" not in args.case or (args.concert and args.seconds >= 8 and not args.compare),
             "overflow requires --concert and at least 8 seconds on a single build")
     require("late" not in args.case or (args.concert and args.seconds >= 11 and not args.compare),
             "late requires --concert and at least 11 seconds on a single build")
+    require("capacity" not in args.case or (args.concert and args.seconds >= 15 and not args.compare),
+            "capacity requires --concert and at least 15 seconds on a single build")
     args.player |= args.player_h2
     require(not args.player or (args.apple and args.seconds >= 8), "player requires --apple and at least 8 seconds")
     require(not args.apple or set(args.case) <= {"music", *PICTURE_LOSS, "random"}, "choose stereo Sapflow cases")
@@ -605,13 +615,18 @@ def qualify(args, apple, ios):
                         limit = 0
                     if limit is not None:
                         require(result["missing_aac"] <= limit, "too much intact AAC lost with the picture")
+                    if case == "capacity":
+                        files = result["recordings"]
+                        require(len(files) == 3 and files[1] * 1024 >= 5 * 48_000,
+                                "unexpected picture return before recording credit recovered")
                     if apple and case != "random" and args.concert:
                         hls = result["hls"]
                         require(hls["target_s"] >= 4 and hls["discontinuities"] == hls["maps"] - 1,
                                 "unexpected concert timeline")
                         epochs = hls.get("epochs", [hls])
                         expected_video = {"startup": [False, True], "overflow": [False, True],
-                                          "late": [True, False, True]}.get(case, [True])
+                                          "late": [True, False, True],
+                                          "capacity": [True, False, True]}.get(case, [True])
                         require([e["pictures"] > 0 for e in epochs] == expected_video,
                                 "unexpected track changes during concert recovery")
                         if args.player_h2:

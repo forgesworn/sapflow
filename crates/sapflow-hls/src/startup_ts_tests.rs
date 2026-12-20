@@ -1679,3 +1679,152 @@ fn concert_master_uses_only_measured_video_until_real_promotion() {
         .expect("promote");
     assert_eq!(m.variant_bandwidth(), m.bandwidth());
 }
+
+#[test]
+fn concert_promotion_keeps_its_clock_across_an_early_gap_or_missing_second_picture() {
+    let idr = &frames()[0].2;
+    for offset in [0, 2, 5] {
+        for transport in [true, false] {
+            let mut ts = declared().with_concert_audio(true);
+            ts.on_audio(0, &v5_audio_block(60), NOW).expect("prelude");
+            let at = (60 - offset) * 1920;
+            ts.on_video(at, Some(at), idr, NOW).expect("initial IDR");
+            ts.on_audio(60 * 1920, &v5_audio_block(1), NOW)
+                .expect("AAC");
+            assert!(ts.startup_replaying);
+            assert_eq!(ts.es.origin, Some(at as i64));
+            assert_eq!(ts.muxer().expect("mixed").tracks(), TrackSet::AudioVideo);
+            if transport {
+                ts.transport_gap(NOW);
+            }
+            ts.on_audio(61 * 1920, &v5_audio_block(100), NOW)
+                .expect("more AAC");
+            assert!(ts.waiting_keyframe);
+            ts.finish(NOW).expect("seal mixed");
+            let m = ts.muxer().expect("live programme");
+            assert_eq!(
+                m.audio_units(),
+                (161, 0),
+                "offset {offset} transport {transport}"
+            );
+            assert_eq!(ts.startup_displaced.packets, 0);
+            crate::playlist::RuleCheck::default()
+                .check(&crate::playlist::media(m, "p"))
+                .expect("valid hold");
+        }
+    }
+}
+
+#[test]
+fn concert_resume_and_clock_reset_reuse_existing_programme_without_losing_complete_aac() {
+    let mut first = declared().with_concert_audio(true);
+    first
+        .on_audio(0, &v5_audio_block(60), NOW)
+        .expect("prelude");
+    first.finish(NOW).expect("seal");
+    let old = first.take_muxer().expect("first connection");
+    let mut ts = TsIngest::resume(MuxerConfig::default(), old).with_concert_audio(true);
+    ts.es
+        .declare_tracks(TrackSet::AudioVideo, NOW)
+        .expect("PMT");
+    ts.on_audio(800_000, &v5_audio_block(70), NOW)
+        .expect("reconnected AAC");
+    ts.on_audio(100, &v5_audio_block(20), NOW)
+        .expect("reset clock");
+    ts.on_audio(100 + 20 * 1920, &v6_resource_adts(0), NOW)
+        .expect("skip empty ADTS");
+    ts.finish(NOW).expect("seal second connection");
+    let m = ts.muxer().expect("existing AAC");
+    assert_eq!(m.audio_units(), (150, 0));
+    assert_eq!(m.current_initialization_id(), 0);
+    assert!(m.breaks() >= 2);
+    crate::playlist::RuleCheck::default()
+        .check(&crate::playlist::media(m, "p"))
+        .expect("valid discontinuities");
+}
+
+#[test]
+fn concert_repeated_outage_defers_video_until_stable_and_capacity_returns() {
+    let idr = &frames()[0].2;
+    let audio = v5_audio_block(1);
+    let mut ts = declared().with_concert_audio(true);
+    ts.on_audio(0, &v5_audio_block(60), NOW).expect("AAC");
+    let mut index = 60u64;
+    for n in 0..2 {
+        let at = index * 1920;
+        ts.on_video(at, Some(at), idr, NOW).expect("IDR");
+        ts.on_audio(at, &audio, NOW).expect("promote");
+        index += 1;
+        assert_eq!(ts.muxer().expect("AV").tracks(), TrackSet::AudioVideo);
+        ts.transport_gap(NOW);
+        for _ in 0..50 {
+            ts.on_audio(index * 1920, &audio, NOW)
+                .expect("AAC during hold");
+            index += 1;
+        }
+        index += 5;
+        ts.on_audio(index * 1920, &audio, NOW)
+            .expect("damaged audio");
+        index += 1;
+        assert_eq!(ts.muxer().expect("fallback").tracks(), TrackSet::AudioOnly);
+        assert_eq!(ts.concert_resume_after.is_some(), n == 1);
+        for _ in 0..50 {
+            ts.on_audio(index * 1920, &audio, NOW).expect("steady AAC");
+            index += 1;
+        }
+    }
+    ts.transport_gap(NOW);
+    let until = ts.concert_resume_after.expect("repeat");
+    let mut blocked = false;
+    ts.defer_concert_picture(true);
+    while index * 1920 < until as u64 + 90_000 {
+        if index.is_multiple_of(20) {
+            ts.defer_concert_picture(index * 1920 >= until as u64);
+            ts.on_video(index * 1920, Some(index * 1920), idr, NOW)
+                .expect("deferred IDR");
+            blocked |= index * 1920 >= until as u64;
+        }
+        ts.on_audio(index * 1920, &audio, NOW)
+            .expect("AAC continues");
+        index += 1;
+        assert_eq!(ts.muxer().expect("fallback").tracks(), TrackSet::AudioOnly);
+    }
+    assert!(blocked);
+    ts.defer_concert_picture(false);
+    ts.on_video(index * 1920, Some(index * 1920), idr, NOW)
+        .expect("settled IDR");
+    ts.on_audio(index * 1920, &audio, NOW)
+        .expect("resume video");
+    ts.finish(NOW).expect("finish");
+    let m = ts.muxer().expect("recovered");
+    assert_eq!(m.tracks(), TrackSet::AudioVideo);
+    assert_eq!(m.audio_units(), (index + 1 - 10, 0));
+    crate::playlist::RuleCheck::default()
+        .check(&crate::playlist::media(m, "p"))
+        .expect("valid transition");
+}
+
+#[test]
+fn concert_resume_after_mixed_programme_can_serve_aac_without_another_idr() {
+    let mut first = TsIngest::new(MuxerConfig::default()).with_concert_audio(true);
+    first.push(FIXTURE, NOW).expect("first programme");
+    first.finish(NOW).expect("first EOF");
+    let old = first.take_muxer().expect("existing presentation");
+    assert_eq!(old.tracks(), TrackSet::AudioVideo);
+    let sealed = old.audio_units().0;
+    let epoch = old.current_initialization_id();
+    let mut next = TsIngest::resume(MuxerConfig::default(), old).with_concert_audio(true);
+    next.es
+        .declare_tracks(TrackSet::AudioVideo, NOW)
+        .expect("mixed PMT");
+    next.on_audio(0, &v5_audio_block(80), NOW)
+        .expect("AAC after reconnect");
+    next.finish(NOW).expect("second EOF");
+    let m = next.muxer().expect("programme");
+    assert_eq!(m.tracks(), TrackSet::AudioOnly);
+    assert_eq!(m.current_initialization_id(), epoch + 1);
+    assert_eq!(m.audio_units(), (sealed + 80, 0));
+    crate::playlist::RuleCheck::default()
+        .check(&crate::playlist::media(m, "p"))
+        .expect("valid reconnected playlist");
+}

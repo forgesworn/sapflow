@@ -181,8 +181,16 @@ impl RollBudget {
         }
     }
 
+    /// A concert promotion needs a roll to return to video and, where
+    /// capacity permits, another to keep recording a renewed AAC fallback.
+    /// Project both clocks without spending or banking extra tokens.
+    pub fn allows_concert_picture(&self, media: Duration) -> bool {
+        let needed = self.limit.burst.min(2);
+        needed == 0
+            || (!self.out && (self.tokens >= needed || self.clone().available(media) >= needed))
+    }
+
     /// The rolls available at media time `media`, after refilling.
-    #[cfg(test)]
     fn available(&mut self, media: Duration) -> u32 {
         self.refill(media);
         if self.out { 0 } else { self.tokens }
@@ -263,6 +271,30 @@ mod tests {
             self.clock.set(at);
             self.b.may_resume(at)
         }
+    }
+
+    #[test]
+    fn concert_promotion_waits_for_both_clocks_and_reserves_a_fallback() {
+        let mut b = Paced::new(RollLimit::default());
+        for i in 0..7 {
+            assert_eq!(b.epoch(s(i), true), Roll::Record);
+        }
+        assert!(!b.b.allows_concert_picture(s(120)), "media alone");
+        b.clock.set(s(60));
+        assert!(!b.b.allows_concert_picture(s(59)), "wall alone");
+        assert!(b.b.allows_concert_picture(s(60)));
+        assert_eq!(b.b.tokens, 1, "a projection never credits the bucket");
+        assert_eq!(b.epoch(s(60), true), Roll::Record);
+        assert_eq!(b.epoch(s(60), true), Roll::Record);
+        assert!(!b.b.allows_concert_picture(s(60)));
+        assert!(
+            Paced::new(RollLimit {
+                burst: 0,
+                ..RollLimit::default()
+            })
+            .b
+            .allows_concert_picture(s(0))
+        );
     }
 
     #[test]

@@ -282,6 +282,18 @@ initialisation, a discontinuity and a separate recording file. An
 extended outage may therefore produce A/V, audio-only, then A/V files.
 Retain all files and use a player that handles track changes.
 
+During an audio-only run, the server keeps a bounded 160 ms lookahead
+to associate interleaved AAC with a returning picture. If a second
+mid-show fallback occurs within two minutes, the server waits for ten
+seconds without a transport or audio gap before trying video again.
+Repeated loss can therefore leave the programme in audio-only mode.
+When recording is enabled the server also checks the actual roll budget
+before restoring video. It needs credit for the return and, for a burst
+of two or more, another fallback. Refill requires elapsed media and
+wall time. The default burst is eight rolls with one regained per minute.
+This check preserves the configured limits. It cannot recover an
+already interrupted recording.
+
 A longer target can increase whole-segment latency and the bytes needed
 in the live window and retention pool. Byte and admission caps still
 apply. Test the player and budget at the intended bitrate. Neither mode
@@ -302,7 +314,7 @@ the Swift compiler. Use separate free port ranges for concurrent checks.
 ```sh
 python3 scripts/qualify-srt-audio.py --seconds 8 --case clean tail follow
 python3 scripts/qualify-srt-audio.py --concert --apple --seconds 8 --case music startup stall ending
-python3 scripts/qualify-srt-audio.py --concert --apple --player-h2 --seconds 15 --case startup late overflow --stereo-kbps 192
+python3 scripts/qualify-srt-audio.py --concert --apple --player-h2 --seconds 15 --case startup late overflow capacity --stereo-kbps 192
 python3 scripts/qualify-srt-audio.py --concert --apple --player-h2 --seconds 60 --case series
 python3 scripts/qualify-srt-audio.py --concert --seconds 30 --case random libsrt
 ```
@@ -310,6 +322,9 @@ python3 scripts/qualify-srt-audio.py --concert --seconds 30 --case random libsrt
 The generated stereo chirps identify each AAC payload in order. The
 series loses one IDR, then two consecutive IDRs, at 192 kbit/s AAC.
 The overflow and late cases damage five initial or mid-show IDRs.
+The capacity case repeats the mid-show loss with a two-roll burst and
+five-second refill. It requires continuous audio while the next video
+epoch waits for recording credit.
 The random test is diagnostic because retransmission timing and actual
 wire loss can differ between runs. The tail control loses the final
 SRT data packet, which can escape loss detection until another data

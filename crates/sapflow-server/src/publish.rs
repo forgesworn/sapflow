@@ -818,6 +818,16 @@ impl Publication {
         }
         let mut discarded = false;
         let result = self.stream.apply(|source, now| {
+            if let Source::Ts(ts) = source
+                && session.recorder_factory.is_some()
+                && let Some(muxer) = ts.muxer().filter(|m| m.video().is_none())
+            {
+                ts.defer_concert_picture(
+                    !session
+                        .rolls
+                        .allows_concert_picture(muxer.published_media()),
+                );
+            }
             let before = source.dropped_packets();
             let result = f(source, now);
             discarded = source.dropped_packets() != before;
