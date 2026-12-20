@@ -280,6 +280,38 @@ fn a_one_picture_rtmp_resume_with_one_aac_unit_keeps_the_whole_packet() {
 }
 
 #[test]
+fn rtmp_44100_reconnect_starts_after_the_last_sample_even_in_a_separate_tail_part() {
+    let cfg = MuxerConfig::default();
+    let asc = [0x12, 0x10];
+    // At 54 pictures the final music spills beyond the 234 ms part
+    // target. One more picture opens a new part that can hold it all.
+    for (pictures, last_tracks) in [(54, TrackSet::AudioOnly), (55, TrackSet::AudioVideo)] {
+        let mut first = FlvIngest::new(cfg);
+        setup(&mut first, &asc);
+        send(&mut first, pictures, 87, 0);
+        let update = first.finish(NOW);
+        assert!(update.segment && !update.media_loss);
+        assert_eq!(first.take_aac_receipts(), Some(87));
+        let muxer = first.take_muxer().expect("retained muxer");
+        assert_eq!(
+            muxer.part_tracks(muxer.next_part_id() - 1),
+            Some(last_tracks)
+        );
+        let mut next = FlvIngest::resume(cfg, muxer);
+        setup(&mut next, &asc);
+        send(&mut next, 60, 87, 0);
+        assert!(!next.finish(NOW).media_loss);
+        assert_eq!(next.take_aac_receipts(), Some(87));
+        let audio = packets(&next, AUDIO_TRACK);
+        assert_eq!(audio.len(), 174);
+        // 88,023 + 1,024 ends at 181,728.57 ticks on the picture clock.
+        assert_eq!(audio[86], (88_023, 1024, 86));
+        assert_eq!(audio[87].0, 89_047, "after {pictures} pictures");
+        assert_eq!(audio[87].2, 0);
+    }
+}
+
+#[test]
 fn rtmp_reconnect_keeps_the_first_sample_at_a_fractional_audio_boundary() {
     let mut first = FlvIngest::new(MuxerConfig::default());
     let asc = [0x12, 0x10]; // 44.1 kHz stereo

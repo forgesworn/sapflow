@@ -2488,12 +2488,17 @@ impl Muxer {
         let (Some(part), Some(segment)) = (self.part.as_ref(), self.next_segment.as_ref()) else {
             return Ok((cur.dts, true));
         };
-        let audio_end = self.audio.and_then(|audio| {
-            let rate = i128::from(audio.sample_rate());
-            let (&(at, _), last) = part.audio_times.last().zip(part.audio.last())?;
-            let ticks = (i128::from(last.duration) * i128::from(VIDEO_TIMESCALE) + rate - 1) / rate;
-            i64::try_from(i128::from(at) + ticks).ok()
-        });
+        // Round the absolute end only once. Adding a rounded duration
+        // to a floored start can end a separate 44.1 kHz tail part one
+        // tick early and overlap the next connection by one AAC sample.
+        let audio_end =
+            part.audio_times
+                .last()
+                .zip(part.audio.last())
+                .and_then(|(&(_, base), last)| {
+                    let end = base.checked_add(u64::from(last.duration))?;
+                    self.audio_ticks_up(i64::try_from(end).ok()?)
+                });
         let frame = self.last_frame_ticks.filter(|t| *t > 0).unwrap_or_else(|| {
             self.video
                 .as_ref()
@@ -2514,7 +2519,7 @@ impl Muxer {
                     && !lost
                     && cur.cts == 0
                     && self.presented_end.is_none_or(|p| p <= cur.dts)
-                    && end.abs_diff(placed) <= 1
+                    && end == placed
                     && end > cur.dts.saturating_sub(90) =>
             {
                 end.max(cur.dts + 1)
