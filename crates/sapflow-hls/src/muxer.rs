@@ -1292,7 +1292,7 @@ impl Muxer {
         next_dts: Option<i64>,
         now: SystemTime,
     ) -> Result<Update, MuxError> {
-        let mut update = self.interrupt_run(next_dts, now);
+        let mut update = self.interrupt_run(next_dts, now, None);
         if audio != self.audio || video.is_none() {
             // Carried samples are of the old audio configuration, and late
             // audio will not come as such.
@@ -2015,7 +2015,7 @@ impl Muxer {
                 if (continuous_clock || (self.concert_audio && next.dts >= end))
                     && self.audio().is_some() =>
             {
-                self.flush_held(cur, now, true)?
+                self.flush_held(cur, now, true, None)?
             }
             _ => (end, false),
         };
@@ -2112,12 +2112,43 @@ impl Muxer {
     /// on a clock that carries on, see [`Muxer::reconfigure_with_audio_at`].
     pub fn interrupt(&mut self, now: SystemTime) -> Update {
         self.buffers = PayloadBuffers::default();
-        self.interrupt_run(None, now)
+        self.interrupt_run(None, now, None)
+    }
+
+    /// A mixed RTMP disconnect. The last AAC unit has a known end but
+    /// the last picture has no successor to give it a duration. Repeating
+    /// the previous interval (possibly a skipped picture) can otherwise
+    /// insert a hole in the next connection's continuous audio.
+    pub(crate) fn finish_with_aac(&mut self, now: SystemTime) -> Update {
+        let boundary = self.pending_audio.as_ref().and_then(|sample| {
+            // A fragment carries one base time and sample durations. If
+            // the source jumped inside this part the last wire timestamp
+            // can be ahead of that stored clock. Keep the existing break.
+            if let Some(part) = &self.part
+                && let Some(&(_, start)) = part.audio_times.first()
+            {
+                let placed = part
+                    .audio
+                    .iter()
+                    .try_fold(start, |at, unit| at.checked_add(u64::from(unit.duration)))?;
+                if i64::try_from(placed).ok()? != sample.dts {
+                    return None;
+                }
+            }
+            self.audio_ticks_up(sample.dts.checked_add(sample.samples)?)
+        });
+        self.buffers = PayloadBuffers::default();
+        self.interrupt_run(None, now, boundary)
     }
 
     /// [`Muxer::interrupt`], or with `next_dts` a cut on a continuing clock
     /// ([`Muxer::reconfigure_with_audio_at`]).
-    fn interrupt_run(&mut self, next_dts: Option<i64>, now: SystemTime) -> Update {
+    fn interrupt_run(
+        &mut self,
+        next_dts: Option<i64>,
+        now: SystemTime,
+        aac_boundary: Option<i64>,
+    ) -> Update {
         let held = std::mem::take(&mut self.hold_gap);
         if self.fragment_refused {
             self.concert_pause = false;
@@ -2185,7 +2216,8 @@ impl Muxer {
             };
         }
         self.open_at_keyframe = true;
-        let (end, lost) = match self.flush_held(cur, now, held && next_dts.is_none()) {
+        let (end, lost) = match self.flush_held(cur, now, held && next_dts.is_none(), aac_boundary)
+        {
             Ok(flushed) => flushed,
             Err(_) => return self.interrupt_refused(now),
         };
@@ -2446,6 +2478,7 @@ impl Muxer {
         cur: Pending,
         now: SystemTime,
         transport_hold: bool,
+        aac_boundary: Option<i64>,
     ) -> Result<(i64, bool), MuxError> {
         let Some(timing) = self.timing else {
             return Ok((cur.dts, true));
@@ -2470,7 +2503,24 @@ impl Muxer {
                     (f64::from(VIDEO_TIMESCALE) / fps).round() as i64
                 })
         });
-        let wanted = audio_end.map_or(cur.dts + frame, |a| a.max(cur.dts + frame));
+        // A terminal RTMP picture can end at the sealed AAC boundary.
+        // Keep every real DTS/PTS, including reordering, and never treat
+        // missing or stopped audio as a continuous tail. RTMP rounds each
+        // timestamp to milliseconds, so a tie may be just under 1 ms
+        // before the picture. It still needs one positive video tick.
+        let wanted = match (aac_boundary, audio_end) {
+            (Some(end), Some(placed))
+                if !transport_hold
+                    && !lost
+                    && cur.cts == 0
+                    && self.presented_end.is_none_or(|p| p <= cur.dts)
+                    && end.abs_diff(placed) <= 1
+                    && end > cur.dts.saturating_sub(90) =>
+            {
+                end.max(cur.dts + 1)
+            }
+            _ => audio_end.map_or(cur.dts + frame, |a| a.max(cur.dts + frame)),
+        };
         let part_limit = part.start_dts + timing.target;
         let segment_limit = self.target.map_or(i64::MAX, |t| {
             segment.start_dts.saturating_add(t.limit_ticks())

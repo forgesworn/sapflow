@@ -288,7 +288,18 @@ impl FlvIngest {
             return Update::default();
         };
         let (sealed, staged) = muxer.audio_units();
-        let update = muxer.interrupt(now);
+        // Only a recognised 1024-sample LC stream whose entire offered
+        // prefix is accounted for can supply the terminal picture boundary.
+        let update = if self.mixed_lc
+            && self.lead.is_empty()
+            && self
+                .offered
+                .is_some_and(|n| sealed.checked_add(staged as u64) == Some(n))
+        {
+            muxer.finish_with_aac(now)
+        } else {
+            muxer.interrupt(now)
+        };
         // A break waiting for an IDR can strand the final held packet.
         // Only a known, single unsealed suffix may be retried. A hole,
         // unknown count, earlier loss or later sealed packet stays unsafe.

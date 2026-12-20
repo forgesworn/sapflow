@@ -131,6 +131,155 @@ fn mixed_rtmp_retains_the_complete_aac_tail_once() {
 }
 
 #[test]
+fn mixed_rtmp_reconnect_does_not_repeat_a_skipped_picture_interval_on_the_aac_clock() {
+    // 48 kHz studio clock, 1088 samples of codec lead, 30 fps video.
+    // Each reconnect starts wire time at the next queued AAC unit. The
+    // IDR uses a composition offset to preserve its real presentation.
+    let audio = |k: u32| (k * 1024 + 24) / 48;
+    let video = |n: u32| (n * 1000 + 15) / 30 + 23;
+    let cfg = MuxerConfig::default();
+    for skip in [true, false] {
+        let mut ing = FlvIngest::new(cfg);
+        for (first, last, start, end) in [(1, 60, 2, 96), (62, 181, 97, 283), (183, 240, 284, 376)]
+        {
+            if first != 1 {
+                ing = FlvIngest::resume(cfg, ing.take_muxer().expect("held muxer"));
+            }
+            setup(&mut ing, &[0x11, 0x90]);
+            let mut tags = Vec::new();
+            for n in first..=last {
+                if skip && n == 180 {
+                    continue;
+                }
+                let ms = video(n) - audio(start);
+                let nal = if (n - first) % 30 == 0 { 0x65 } else { 0x41 };
+                let mut tag = vec![0x17, 1, 0, 0, 0, 0, 0, 0, 2, nal, n as u8];
+                // Studio sends the first two pictures before the AAC.
+                if n == first {
+                    tag[2..5].copy_from_slice(&ms.to_be_bytes()[1..]);
+                    ing.video(0, &tag, NOW).expect("IDR");
+                } else if n == first + 1 {
+                    ing.video(ms, &tag, NOW).expect("second picture");
+                } else {
+                    tags.push((ms, true, tag));
+                }
+            }
+            for k in start..=end {
+                tags.push((audio(k) - audio(start), false, vec![0xaf, 1, k as u8]));
+            }
+            tags.sort_by_key(|tag| tag.0);
+            for (ms, picture, tag) in tags {
+                if picture {
+                    ing.video(ms, &tag, NOW)
+                } else {
+                    ing.audio_at(ms, &tag, NOW)
+                }
+                .expect("interleaved tag");
+            }
+            let update = ing.finish(NOW);
+            assert!(update.segment && !update.media_loss);
+            assert_eq!(ing.take_aac_receipts(), Some(u64::from(end - start + 1)));
+        }
+        let sound = packets(&ing, AUDIO_TRACK);
+        assert_eq!(sound.len(), 375);
+        for (index, &(_, _, marker)) in sound.iter().enumerate() {
+            assert_eq!(marker, (index + 2) as u8);
+        }
+        let step = sound
+            .windows(2)
+            .map(|pair| pair[1].0.abs_diff(pair[0].0 + 1024))
+            .max();
+        let offset = sound
+            .iter()
+            .enumerate()
+            .map(|(n, packet)| packet.0.abs_diff(sound[0].0 + n as u64 * 1024))
+            .max();
+        // Each absolute millisecond clock rounds 1024 samples to 1008
+        // or 1056. The two independently rounded origins each end 16
+        // samples early. Preserve their actual tags and join exactly.
+        assert_eq!((step, offset), (Some(32), Some(48)), "skip {skip}");
+        for n in [95, 282] {
+            assert_eq!(sound[n].0, sound[n - 1].0 + 1024);
+        }
+        let pictures = packets(&ing, VIDEO_TRACK);
+        let cut = pictures
+            .iter()
+            .position(|v| v.2 == 181)
+            .expect("last picture");
+        let (at, duration, _) = pictures[cut];
+        assert_eq!(at - pictures[cut - 1].0, if skip { 5940 } else { 2970 });
+        assert_eq!(at + u64::from(duration), pictures[cut + 1].0);
+        assert_eq!(pictures[cut + 1].0, sound[282].0 * 90 / 48);
+    }
+}
+
+#[test]
+fn terminal_rtmp_audio_only_sets_an_unknown_picture_duration_when_it_reaches_that_picture() {
+    // The 94th unit starts at 1984 ms and ends at 2005 1/3 ms. The
+    // picture before the final IDR was at 1967 ms. Decode the very short
+    // last part too and enforce the playlist rules for each run.
+    for (audio, last_ms, cts, flags, expected) in [
+        (94, 2000, 0, 0x90, 480),
+        (94, 2006, 0, 0x90, 1),        // the next AAC stamp rounds to 2006 ms
+        (93, 2000, 0, 0x90, 33 * 90),  // actual audio gap
+        (94, 2000, 12, 0x90, 33 * 90), // composition delay
+        (94, 2000, 0, 0x94, 33 * 90),  // unrecognised frame length
+    ] {
+        let mut ing = FlvIngest::new(MuxerConfig::default());
+        setup(&mut ing, &[0x11, flags]);
+        send(&mut ing, 60, audio, 0);
+        ing.video(last_ms, &[0x17, 1, 0, 0, cts, 0, 0, 0, 2, 0x65, 60], NOW)
+            .expect("last picture");
+        assert!(!ing.finish(NOW).media_loss);
+        assert_eq!(ing.take_aac_receipts(), Some(u64::from(audio)));
+        assert_eq!(packets(&ing, AUDIO_TRACK).len(), audio as usize);
+        let video = packets(&ing, VIDEO_TRACK);
+        assert_eq!(video.len(), 61);
+        assert_eq!(video[60], (u64::from(last_ms) * 90, expected, 60));
+    }
+}
+
+#[test]
+fn a_wire_gap_inside_the_last_part_cannot_drive_the_video_cut() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    setup(&mut ing, &[0x11, 0x90]);
+    send(&mut ing, 60, 90, 0);
+    // Leave an 86 ms step instead of the next 21 ms. The held audio
+    // packet is present but its source stamp is ahead of the part clock.
+    ing.audio_at(1984, &[0xaf, 1, 90], NOW).expect("late AAC");
+    ing.video(1990, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 60], NOW)
+        .expect("last picture");
+    assert!(!ing.finish(NOW).media_loss);
+    let sound = packets(&ing, AUDIO_TRACK);
+    assert_eq!(sound.len(), 91);
+    assert!(sound[90].0 < 1984 * 48);
+    let video = packets(&ing, VIDEO_TRACK);
+    assert_eq!(video[60], (1990 * 90, 23 * 90, 60));
+}
+
+#[test]
+fn a_one_picture_rtmp_resume_with_one_aac_unit_keeps_the_whole_packet() {
+    let cfg = MuxerConfig::default();
+    let mut ing = FlvIngest::new(cfg);
+    setup(&mut ing, &[0x11, 0x90]);
+    send(&mut ing, 60, 95, 0);
+    assert!(!ing.finish(NOW).media_loss);
+    for _ in 0..3 {
+        ing = FlvIngest::resume(cfg, ing.take_muxer().expect("held muxer"));
+        setup(&mut ing, &[0x11, 0x90]);
+        send(&mut ing, 1, 1, 0);
+        assert!(!ing.finish(NOW).media_loss);
+        assert_eq!(ing.take_aac_receipts(), Some(1));
+    }
+    let sound = packets(&ing, AUDIO_TRACK);
+    assert_eq!(sound.len(), 98);
+    assert!(sound[94..].windows(2).all(|p| p[1].0 == p[0].0 + 1024));
+    let video = packets(&ing, VIDEO_TRACK);
+    assert_eq!(video.len(), 63);
+    assert!(video[60..].iter().all(|v| v.1 == 1920));
+}
+
+#[test]
 fn rtmp_reconnect_keeps_the_first_sample_at_a_fractional_audio_boundary() {
     let mut first = FlvIngest::new(MuxerConfig::default());
     let asc = [0x12, 0x10]; // 44.1 kHz stereo

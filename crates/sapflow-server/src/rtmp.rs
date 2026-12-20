@@ -939,13 +939,13 @@ mod tests {
         let mut received = Vec::new();
         // The cut uses the last retained track end of the first run.
         // A/V starts with 2005 ms plus the final 1024/48000 s AAC frame.
-        // Audio-only uses 47 exact frames. Restored video leads the end
-        // at 140 + 1967 + 34 ms, including its final picture duration.
+        // Audio-only uses 47 exact frames. The last restored picture at
+        // 140 + 1967 ms ends with its AAC at 2112 ms + 1024/48000 s.
         // A change of track layout starts a fresh file, without a cut at 0.
         for (body, (count, cut, duration)) in completions.iter().zip([
             (310, 2026, "4.053"),
             (94, 1003, "2.005"),
-            (315, 2141, "4.167"),
+            (315, 2133, "4.16"),
         ]) {
             assert_eq!(body["segmentDuration"], duration);
             assert_eq!(
