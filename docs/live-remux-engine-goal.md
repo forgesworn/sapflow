@@ -131,6 +131,19 @@ so writer-only callers keep their minimal footprint.
   generated FFmpeg fMP4 fixtures identically to `mp4-atom`, passes 20-minute
   fuzzing cleanly, `mp4-atom` is removed from `studio-stream` normal
   dependencies, and paired benchmarks show no CPU or allocation regression.
+- **Status (2026-12-20, done):** `fmp4-kit` (`feat/fmp4-demux` `e5e06a3`) adds
+  bounded, zero-copy `fmp4_kit::read` (`no_std`, `#![forbid(unsafe_code)]`, zero
+  third-party dependencies), verified across 34 builds on 13 targets. `sapflow-hls`
+  syncs `read.rs` via `scripts/sync-fmp4-kit.py` and passes field-for-field and
+  byte-for-byte differential tests against `mp4-atom` on Sapflow and FFmpeg 8.0.1
+  H.264+AAC/Opus fMP4 streams. Both `fmp4_kit_init` (`103,995,662` execs in
+  `1,201 s`) and `fmp4_kit_fragment` (`121,531,757` execs in `1,201 s`) passed clean
+  under ASan with overflow checks. `sapflow-studio` (`feat/fmp4-kit-demux`
+  `905c702`) replaces `mp4-atom` in `studio-stream` (`listen.rs`) using a local
+  path dependency until the `fmp4-kit` branch is pushed and tagged. Paired
+  benchmarks in [fmp4-kit.md](fmp4-kit.md) show `0.0` heap allocations per parse
+  on Linux Arm64 (`12`–`27` for `mp4-atom`) and `24/24` M4 Max wins
+  (`5.83×`–`803.16×` faster).
 
 ### M3: `mpegts-kit` (replacing `mpeg2ts`)
 

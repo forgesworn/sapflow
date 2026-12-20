@@ -2,7 +2,7 @@
 //! a recording header the same length when the final duration becomes known.
 use super::{
     Error, Track,
-    write::{Buffer, Output},
+    write::{Cursor, reserve_slice},
 };
 
 /// Movie ticks per second for edited output, exact at 48 kHz and 90 kHz.
@@ -37,11 +37,29 @@ pub struct Aac {
 impl Aac {
     /// AAC-LC at 7350 to 64000 Hz, mono or stereo.
     pub fn new(rate: u32, channels: u8) -> Result<Self, Error> {
-        if rate > 64000 || !(1..=2).contains(&channels) {
+        if !(1..=2).contains(&channels) {
             return Err(Error::Config);
         }
-        let index = RATES.iter().position(|&r| r == rate).ok_or(Error::Config)?;
-        Self::from_indexed(2, index as u8, channels)
+        let index = match rate {
+            64000 => 2,
+            48000 => 3,
+            44100 => 4,
+            32000 => 5,
+            24000 => 6,
+            22050 => 7,
+            16000 => 8,
+            12000 => 9,
+            11025 => 10,
+            8000 => 11,
+            7350 => 12,
+            _ => return Err(Error::Config),
+        };
+        Ok(Self {
+            rate,
+            channels,
+            object_type: 2,
+            index,
+        })
     }
 
     /// Pass through the fields of a two-byte AudioSpecificConfig.
@@ -63,10 +81,12 @@ impl Aac {
     }
 
     /// Exact media clock for this sampling frequency index.
+    #[inline]
     pub fn sample_rate(self) -> u32 {
         self.rate
     }
 
+    #[inline]
     fn config(self) -> u16 {
         (u16::from(self.object_type) << 11)
             | (u16::from(self.index) << 7)
@@ -119,6 +139,225 @@ struct Stream<'a> {
     duration: u64,
 }
 
+const fn copy_at<const N: usize>(buf: &mut [u8; N], at: usize, src: &[u8]) {
+    let mut i = 0;
+    while i < src.len() {
+        buf[at + i] = src[i];
+        i += 1;
+    }
+}
+
+#[inline]
+const fn put_u16<const N: usize>(buf: &mut [u8; N], at: usize, v: u16) {
+    copy_at(buf, at, &v.to_be_bytes());
+}
+
+#[inline]
+const fn put_u32<const N: usize>(buf: &mut [u8; N], at: usize, v: u32) {
+    copy_at(buf, at, &v.to_be_bytes());
+}
+
+#[inline]
+const fn put_u64<const N: usize>(buf: &mut [u8; N], at: usize, v: u64) {
+    copy_at(buf, at, &v.to_be_bytes());
+}
+
+#[inline]
+const fn put_atom<const N: usize>(buf: &mut [u8; N], at: usize, kind: &[u8; 4], size: u32) {
+    put_u32(buf, at, size);
+    copy_at(buf, at + 4, kind);
+}
+
+const IDENTITY: [u8; 36] = {
+    let mut b = [0u8; 36];
+    put_u32(&mut b, 0, 1 << 16);
+    put_u32(&mut b, 16, 1 << 16);
+    put_u32(&mut b, 32, 1 << 30);
+    b
+};
+
+const FTYP_MOOV_MVHD: [u8; 156] = {
+    let mut b = [0u8; 156];
+    put_atom(&mut b, 0, b"ftyp", 28);
+    copy_at(&mut b, 8, b"iso5");
+    put_u32(&mut b, 12, 1);
+    copy_at(&mut b, 16, b"iso5iso6mp41");
+    put_atom(&mut b, 28, b"moov", 0);
+    put_atom(&mut b, 36, b"mvhd", 120);
+    put_u32(&mut b, 44, 1 << 24);
+    put_u32(&mut b, 76, 1 << 16);
+    put_u16(&mut b, 80, 1 << 8);
+    copy_at(&mut b, 92, &IDENTITY);
+    b
+};
+
+// trak(8) + tkhd(104) + mdia(8) + mdhd(44) + hdlr(45) + minf(8) + dinf(36) + stbl(8) + stsd(16)
+const TRAK_PREFIX_VIDEO: [u8; 277] = {
+    let mut b = [0u8; 277];
+    put_atom(&mut b, 0, b"trak", 0);
+    put_atom(&mut b, 8, b"tkhd", 104);
+    put_u32(&mut b, 16, (1 << 24) | 7);
+    put_u32(&mut b, 36, Track::Video as u32);
+    copy_at(&mut b, 68, &IDENTITY);
+    put_atom(&mut b, 112, b"mdia", 0);
+    put_atom(&mut b, 120, b"mdhd", 44);
+    put_u32(&mut b, 128, 1 << 24);
+    put_u32(&mut b, 148, 90_000);
+    put_u32(&mut b, 160, 0x55c4_0000); // und
+    put_atom(&mut b, 164, b"hdlr", 45);
+    copy_at(&mut b, 180, b"vide");
+    copy_at(&mut b, 196, b"VideoHandler\0");
+    put_atom(&mut b, 209, b"minf", 0);
+    put_atom(&mut b, 217, b"dinf", 36);
+    put_atom(&mut b, 225, b"dref", 28);
+    put_u32(&mut b, 237, 1);
+    put_atom(&mut b, 241, b"url ", 12);
+    put_u32(&mut b, 249, 1); // self-contained
+    put_atom(&mut b, 253, b"stbl", 0);
+    put_atom(&mut b, 261, b"stsd", 0);
+    put_u32(&mut b, 273, 1);
+    b
+};
+
+const TRAK_PREFIX_AUDIO: [u8; 277] = {
+    let mut b = [0u8; 277];
+    put_atom(&mut b, 0, b"trak", 0);
+    put_atom(&mut b, 8, b"tkhd", 104);
+    put_u32(&mut b, 16, (1 << 24) | 7);
+    put_u32(&mut b, 36, Track::Audio as u32);
+    put_u32(&mut b, 60, 1); // layer and alternate group
+    put_u32(&mut b, 64, 0x0100_0000); // volume and reserved
+    copy_at(&mut b, 68, &IDENTITY);
+    put_atom(&mut b, 112, b"mdia", 0);
+    put_atom(&mut b, 120, b"mdhd", 44);
+    put_u32(&mut b, 128, 1 << 24);
+    put_u32(&mut b, 160, 0x55c4_0000); // und
+    put_atom(&mut b, 164, b"hdlr", 45);
+    copy_at(&mut b, 180, b"soun");
+    copy_at(&mut b, 196, b"SoundHandler\0");
+    put_atom(&mut b, 209, b"minf", 0);
+    put_atom(&mut b, 217, b"dinf", 36);
+    put_atom(&mut b, 225, b"dref", 28);
+    put_u32(&mut b, 237, 1);
+    put_atom(&mut b, 241, b"url ", 12);
+    put_u32(&mut b, 249, 1); // self-contained
+    put_atom(&mut b, 253, b"stbl", 0);
+    put_atom(&mut b, 261, b"stsd", 0);
+    put_u32(&mut b, 273, 1);
+    b
+};
+
+// stts(16) + stsc(16) + stsz(20) + stco(16) + vmhd(20)
+const VIDEO_TAIL: [u8; 88] = {
+    let mut b = [0u8; 88];
+    put_atom(&mut b, 0, b"stts", 16);
+    put_atom(&mut b, 16, b"stsc", 16);
+    put_atom(&mut b, 32, b"stsz", 20);
+    put_atom(&mut b, 52, b"stco", 16);
+    put_atom(&mut b, 68, b"vmhd", 20);
+    put_u32(&mut b, 76, 1);
+    b
+};
+
+// stts(16) + stsc(16) + stsz(20) + stco(16) + smhd(16)
+const AUDIO_TAIL: [u8; 84] = {
+    let mut b = [0u8; 84];
+    put_atom(&mut b, 0, b"stts", 16);
+    put_atom(&mut b, 16, b"stsc", 16);
+    put_atom(&mut b, 32, b"stsz", 20);
+    put_atom(&mut b, 52, b"stco", 16);
+    put_atom(&mut b, 68, b"smhd", 16);
+    b
+};
+
+// stts(16) + stsc(16) + stsz(20) + stco(16) + sgpd(26) + smhd(16)
+const AUDIO_ROLL_TAIL: [u8; 110] = {
+    let mut b = [0u8; 110];
+    put_atom(&mut b, 0, b"stts", 16);
+    put_atom(&mut b, 16, b"stsc", 16);
+    put_atom(&mut b, 32, b"stsz", 20);
+    put_atom(&mut b, 52, b"stco", 16);
+    put_atom(&mut b, 68, b"sgpd", 26);
+    put_u32(&mut b, 76, 1 << 24);
+    copy_at(&mut b, 80, b"roll");
+    put_u32(&mut b, 84, 2);
+    put_u32(&mut b, 88, 1);
+    put_u16(&mut b, 92, u16::MAX); // roll distance -1
+    put_atom(&mut b, 94, b"smhd", 16);
+    b
+};
+
+// avc1(86) + avcC prefix(16)
+const AVC1_PREFIX: [u8; 102] = {
+    let mut b = [0u8; 102];
+    put_atom(&mut b, 0, b"avc1", 0);
+    put_u64(&mut b, 8, 1); // data reference
+    put_u32(&mut b, 36, 72 << 16);
+    put_u32(&mut b, 40, 72 << 16);
+    put_u16(&mut b, 48, 1);
+    put_u16(&mut b, 82, 24);
+    put_u16(&mut b, 84, u16::MAX);
+    put_atom(&mut b, 86, b"avcC", 0);
+    b[94] = 1;
+    b[98] = 0xff;
+    b[99] = 0xe1;
+    b
+};
+
+const MP4A_ESDS: [u8; 75] = {
+    let mut b = [0u8; 75];
+    put_atom(&mut b, 0, b"mp4a", 75);
+    put_u64(&mut b, 8, 1);
+    put_u16(&mut b, 26, 16);
+    put_atom(&mut b, 36, b"esds", 39);
+    copy_at(&mut b, 48, &[3, 25]); // ES descriptor
+    put_u16(&mut b, 50, Track::Audio as u16);
+    copy_at(&mut b, 52, &[0, 4, 17, 0x40, 0x15]); // MPEG-4 audio
+    copy_at(&mut b, 68, &[5, 2]);
+    copy_at(&mut b, 72, &[6, 1, 2]); // predefined SL configuration
+    b
+};
+
+const OPUS_DOPS: [u8; 55] = {
+    let mut b = [0u8; 55];
+    put_atom(&mut b, 0, b"Opus", 55);
+    put_u64(&mut b, 8, 1); // data reference
+    put_u16(&mut b, 26, 16);
+    put_u32(&mut b, 32, 48_000 << 16);
+    put_atom(&mut b, 36, b"dOps", 19);
+    put_u32(&mut b, 48, 48_000);
+    b
+};
+
+const TREX_TEMPLATE: [u8; 32] = {
+    let mut b = [0u8; 32];
+    put_atom(&mut b, 0, b"trex", 32);
+    put_u32(&mut b, 16, 1);
+    b
+};
+
+const ELST_ONE: [u8; 44] = {
+    let mut b = [0u8; 44];
+    put_atom(&mut b, 0, b"edts", 44);
+    put_atom(&mut b, 8, b"elst", 36);
+    put_u32(&mut b, 16, 1 << 24);
+    put_u32(&mut b, 20, 1);
+    put_u32(&mut b, 40, 1 << 16);
+    b
+};
+
+const ELST_TWO: [u8; 64] = {
+    let mut b = [0u8; 64];
+    put_atom(&mut b, 0, b"edts", 64);
+    put_atom(&mut b, 8, b"elst", 56);
+    put_u32(&mut b, 16, 1 << 24);
+    put_u32(&mut b, 20, 2);
+    put_u64(&mut b, 32, u64::MAX); // -1 marks an empty edit.
+    put_u32(&mut b, 40, 1 << 16);
+    put_u32(&mut b, 60, 1 << 16);
+    b
+};
+
 impl<'a> Stream<'a> {
     fn new(codec: Codec<'a>, edit: Option<Edit>) -> Result<Self, Error> {
         let duration = if let Some(e) = edit {
@@ -136,6 +375,7 @@ impl<'a> Stream<'a> {
         })
     }
 
+    #[inline]
     fn id(&self) -> Track {
         match self.codec {
             Codec::Video(_) => Track::Video,
@@ -143,10 +383,12 @@ impl<'a> Stream<'a> {
         }
     }
 
+    #[inline]
     fn roll(&self) -> bool {
         self.id() == Track::Audio && self.edit.is_some()
     }
 
+    #[inline]
     fn entry_len(&self) -> u32 {
         match self.codec {
             Codec::Video(v) => 86 + 19 + v.sps.len() as u32 + v.pps.len() as u32,
@@ -155,18 +397,7 @@ impl<'a> Stream<'a> {
         }
     }
 
-    fn stbl_len(&self) -> u32 {
-        8 + 16 + self.entry_len() + 16 + 16 + 20 + 16 + if self.roll() { 26 } else { 0 }
-    }
-
-    fn minf_len(&self) -> u32 {
-        8 + 36 + self.stbl_len() + if self.id() == Track::Video { 20 } else { 16 }
-    }
-
-    fn mdia_len(&self) -> u32 {
-        8 + 44 + 45 + self.minf_len()
-    }
-
+    #[inline]
     fn edts_len(&self) -> u32 {
         match self.edit {
             None => 0,
@@ -175,165 +406,97 @@ impl<'a> Stream<'a> {
         }
     }
 
+    #[inline]
     fn trak_len(&self) -> u32 {
-        8 + 104 + self.mdia_len() + self.edts_len()
+        let stbl = 8 + 16 + self.entry_len() + 68 + if self.roll() { 26 } else { 0 };
+        let minf = 8 + 36 + stbl + if self.id() == Track::Video { 20 } else { 16 };
+        let mdia = 8 + 44 + 45 + minf;
+        8 + 104 + mdia + self.edts_len()
     }
 
-    fn write(&self, out: &mut impl Output) {
-        let (width, height, timescale) = match self.codec {
-            Codec::Video(v) => (v.width, v.height, 90_000),
-            Codec::Audio(a) => (0, 0, a.rate),
-            Codec::Opus(_) => (0, 0, 48_000),
-        };
+    fn write(&self, out: &mut Cursor<'_>) {
         let video = self.id() == Track::Video;
-        out.atom(b"trak", self.trak_len());
-        time_header(out, b"tkhd", 104, 7);
-        out.u32(self.id() as u32);
-        out.u32(0);
-        out.u64(self.duration);
-        out.u64(0);
-        out.u32(if video { 0 } else { 1 }); // layer and alternate group
-        out.u32(if video { 0 } else { 0x0100_0000 }); // volume and reserved
-        identity(out);
-        out.u32(u32::from(width) << 16);
-        out.u32(u32::from(height) << 16);
+        let roll = self.roll();
+        let entry_len = self.entry_len();
+        let stbl_len = 8 + 16 + entry_len + 68 + if roll { 26 } else { 0 };
+        let minf_len = 8 + 36 + stbl_len + if video { 20 } else { 16 };
+        let mdia_len = 8 + 44 + 45 + minf_len;
+        let trak_len = 8 + 104 + mdia_len + self.edts_len();
 
-        out.atom(b"mdia", self.mdia_len());
-        time_header(out, b"mdhd", 44, 0);
-        out.u32(timescale);
-        out.u64(0); // The fragments supply the complete media duration.
-        out.u32(0x55c4_0000); // und
-        out.atom(b"hdlr", 45);
-        out.u64(0);
-        out.put(if video { b"vide" } else { b"soun" });
-        out.put(&[0; 12]);
-        out.put(if video {
-            b"VideoHandler\0"
+        let prefix = out.take_array::<277>();
+        *prefix = if video {
+            TRAK_PREFIX_VIDEO
         } else {
-            b"SoundHandler\0"
-        });
-        out.atom(b"minf", self.minf_len());
-        out.atom(b"dinf", 36);
-        out.atom(b"dref", 28);
-        out.u32(0);
-        out.u32(1);
-        out.atom(b"url ", 12);
-        out.u32(1); // self-contained
-        self.sample_table(out);
-        if video {
-            out.atom(b"vmhd", 20);
-            out.u32(1);
-            out.u64(0);
-        } else {
-            out.atom(b"smhd", 16);
-            out.u64(0);
+            TRAK_PREFIX_AUDIO
+        };
+        put_u32(prefix, 0, trak_len);
+        put_u64(prefix, 44, self.duration);
+        put_u32(prefix, 112, mdia_len);
+        put_u32(prefix, 209, minf_len);
+        put_u32(prefix, 253, stbl_len);
+        put_u32(prefix, 261, 16 + entry_len);
+
+        match self.codec {
+            Codec::Video(v) => {
+                put_u32(prefix, 104, u32::from(v.width) << 16);
+                put_u32(prefix, 108, u32::from(v.height) << 16);
+
+                let avc = out.take_array::<102>();
+                *avc = AVC1_PREFIX;
+                put_u32(avc, 0, entry_len);
+                put_u16(avc, 32, v.width);
+                put_u16(avc, 34, v.height);
+                put_u32(avc, 86, entry_len - 86);
+                avc[95] = v.sps[1];
+                avc[96] = v.sps[2];
+                avc[97] = v.sps[3];
+                put_u16(avc, 100, v.sps.len() as u16);
+                out.put(v.sps);
+
+                let pps_head = out.take_array::<3>();
+                pps_head[0] = 1;
+                put_u16(pps_head, 1, v.pps.len() as u16);
+                out.put(v.pps);
+
+                out.put_array(&VIDEO_TAIL);
+            }
+            Codec::Opus(channels) => {
+                put_u32(prefix, 148, 48_000);
+                let b = out.take_array::<55>();
+                *b = OPUS_DOPS;
+                put_u16(b, 24, u16::from(channels));
+                b[45] = channels;
+                out.put_array(&AUDIO_TAIL);
+            }
+            Codec::Audio(a) => {
+                put_u32(prefix, 148, a.rate);
+                let b = out.take_array::<75>();
+                *b = MP4A_ESDS;
+                put_u16(b, 24, u16::from(a.channels));
+                put_u32(b, 32, a.rate.min(u32::from(u16::MAX)) << 16);
+                put_u16(b, 70, a.config());
+                if roll {
+                    out.put_array(&AUDIO_ROLL_TAIL);
+                } else {
+                    out.put_array(&AUDIO_TAIL);
+                }
+            }
         }
 
         if let Some(edit) = self.edit {
-            out.atom(b"edts", self.edts_len());
-            out.atom(b"elst", self.edts_len() - 8);
-            out.u32(1 << 24);
-            out.u32(if edit.delay == 0 { 1 } else { 2 });
-            if edit.delay != 0 {
-                out.u64(edit.delay);
-                out.u64(u64::MAX); // -1 marks an empty edit.
-                out.u32(1 << 16);
-            }
-            out.u64(edit.duration);
-            out.u64(edit.media_time);
-            out.u32(1 << 16);
-        }
-    }
-
-    fn sample_table(&self, out: &mut impl Output) {
-        out.atom(b"stbl", self.stbl_len());
-        out.atom(b"stsd", 16 + self.entry_len());
-        out.u32(0);
-        out.u32(1);
-        match self.codec {
-            Codec::Video(v) => {
-                out.atom(b"avc1", self.entry_len());
-                out.u64(1); // data reference
-                out.put(&[0; 16]);
-                out.u16(v.width);
-                out.u16(v.height);
-                out.u32(72 << 16);
-                out.u32(72 << 16);
-                out.u32(0);
-                out.u16(1);
-                out.put(&[0; 32]); // no compressor name
-                out.u16(24);
-                out.u16(u16::MAX);
-                out.atom(b"avcC", self.entry_len() - 86);
-                out.put(&[1, v.sps[1], v.sps[2], v.sps[3], 0xff, 0xe1]);
-                out.u16(v.sps.len() as u16);
-                out.put(v.sps);
-                out.put(&[1]);
-                out.u16(v.pps.len() as u16);
-                out.put(v.pps);
-            }
-            Codec::Opus(channels) => {
-                out.atom(b"Opus", self.entry_len());
-                out.u64(1); // data reference
-                out.u64(0);
-                out.u16(u16::from(channels));
-                out.u16(16);
-                out.u32(0);
-                out.u32(48_000 << 16);
-                out.atom(b"dOps", 19);
-                out.put(&[0, channels]);
-                out.u16(0); // no pre-skip
-                out.u32(48_000);
-                out.u16(0); // unity gain
-                out.put(&[0]); // channel mapping family zero
-            }
-            Codec::Audio(a) => {
-                out.atom(b"mp4a", self.entry_len());
-                out.u64(1);
-                out.u64(0);
-                out.u16(u16::from(a.channels));
-                out.u16(16);
-                out.u32(0);
-                out.u32(a.rate.min(u32::from(u16::MAX)) << 16);
-                out.atom(b"esds", 39);
-                out.u32(0);
-                out.put(&[3, 25]); // ES descriptor
-                out.u16(Track::Audio as u16);
-                out.put(&[0, 4, 17, 0x40, 0x15]); // MPEG-4 audio
-                out.put(&[0; 11]); // unspecified buffer and bit rates
-                out.put(&[5, 2]);
-                out.u16(a.config());
-                out.put(&[6, 1, 2]); // predefined SL configuration
+            if edit.delay == 0 {
+                let b = out.take_array::<44>();
+                *b = ELST_ONE;
+                put_u64(b, 24, edit.duration);
+                put_u64(b, 32, edit.media_time);
+            } else {
+                let b = out.take_array::<64>();
+                *b = ELST_TWO;
+                put_u64(b, 24, edit.delay);
+                put_u64(b, 44, edit.duration);
+                put_u64(b, 52, edit.media_time);
             }
         }
-        for name in [b"stts", b"stsc", b"stsz", b"stco"] {
-            let size = name == b"stsz";
-            out.atom(name, if size { 20 } else { 16 });
-            out.u64(0);
-            if size {
-                out.u32(0);
-            }
-        }
-        if self.roll() {
-            out.atom(b"sgpd", 26);
-            out.u32(1 << 24);
-            out.put(b"roll");
-            out.u32(2);
-            out.u32(1);
-            out.u16(u16::MAX); // roll distance -1
-        }
-    }
-}
-
-fn time_header(out: &mut impl Output, kind: &[u8; 4], length: u32, flags: u32) {
-    out.atom(kind, length);
-    out.u32((1 << 24) | flags);
-    out.put(&[0; 16]); // no creation or modification timestamp
-}
-
-fn identity(out: &mut impl Output) {
-    for n in [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30] {
-        out.u32(n);
     }
 }
 
@@ -430,11 +593,13 @@ impl<'a> Init<'a> {
         })
     }
 
+    #[inline]
     fn mvex_len(&self) -> u32 {
         8 + 32 * self.tracks.iter().flatten().count() as u32
             + if self.duration.is_some() { 20 } else { 0 }
     }
 
+    #[inline]
     fn moov_len(&self) -> u32 {
         // At most two tracks and two u16-sized parameter sets.
         8 + 120
@@ -448,67 +613,64 @@ impl<'a> Init<'a> {
     }
 
     /// Exact initialisation size in bytes.
+    #[inline]
     pub fn encoded_len(&self) -> usize {
         (28 + self.moov_len()) as usize
     }
 
     /// Emit into caller storage without allocation.
     pub fn write_into<'b>(&self, dst: &'b mut [u8]) -> Result<&'b [u8], Error> {
-        let mut out = Buffer::new(dst, self.encoded_len())?;
-        self.emit(&mut out);
-        Ok(out.finish())
+        let out = reserve_slice(dst, self.encoded_len())?;
+        self.emit_exact(out);
+        Ok(out)
     }
 
     /// Produce an owned initialisation segment with a single exact reservation.
     pub fn to_vec(&self) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
         let len = self.encoded_len();
+        let mut out = Vec::new();
         out.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
-        self.emit(&mut out);
-        debug_assert_eq!(out.len(), len);
+        out.resize(len, 0);
+        self.emit_exact(&mut out);
         Ok(out)
     }
 
-    fn emit(&self, out: &mut impl Output) {
-        out.atom(b"ftyp", 28);
-        out.put(b"iso5");
-        out.u32(1);
-        out.put(b"iso5iso6mp41");
-        out.atom(b"moov", self.moov_len());
-        time_header(out, b"mvhd", 120, 0);
-        out.u32(if self.edited { EDIT_TIMESCALE } else { 1000 });
-        out.u64(self.duration.unwrap_or(0));
-        out.u32(1 << 16);
-        out.u16(1 << 8);
-        out.put(&[0; 10]);
-        identity(out);
-        out.put(&[0; 24]);
-        out.u32(if self.tracks[1].is_some() { 3 } else { 2 });
+    fn emit_exact(&self, dst: &mut [u8]) {
+        let mut out = Cursor::new(dst);
+        let moov_len = self.moov_len();
+        let head = out.take_array::<156>();
+        *head = FTYP_MOOV_MVHD;
+        put_u32(head, 28, moov_len);
+        put_u32(head, 64, if self.edited { EDIT_TIMESCALE } else { 1000 });
+        put_u64(head, 68, self.duration.unwrap_or(0));
+        put_u32(head, 152, if self.tracks[1].is_some() { 3 } else { 2 });
+
         // Retain the established box order for both recording formats.
         if !self.edited {
-            self.mvex(out);
+            self.mvex(&mut out);
         }
         for stream in self.tracks.iter().flatten() {
-            stream.write(out);
+            stream.write(&mut out);
         }
         if self.edited {
-            self.mvex(out);
+            self.mvex(&mut out);
         }
+        out.finish();
     }
 
-    fn mvex(&self, out: &mut impl Output) {
-        out.atom(b"mvex", self.mvex_len());
+    fn mvex(&self, out: &mut Cursor<'_>) {
+        let head = out.take_array::<8>();
+        put_atom(head, 0, b"mvex", self.mvex_len());
         if let Some(duration) = self.duration {
-            out.atom(b"mehd", 20);
-            out.u32(1 << 24);
-            out.u64(duration);
+            let mehd = out.take_array::<20>();
+            put_atom(mehd, 0, b"mehd", 20);
+            put_u32(mehd, 8, 1 << 24);
+            put_u64(mehd, 12, duration);
         }
         for s in self.tracks.iter().flatten() {
-            out.atom(b"trex", 32);
-            out.u32(0);
-            out.u32(s.id() as u32);
-            out.u32(1);
-            out.put(&[0; 12]);
+            let trex = out.take_array::<32>();
+            *trex = TREX_TEMPLATE;
+            put_u32(trex, 12, s.id() as u32);
         }
     }
 }

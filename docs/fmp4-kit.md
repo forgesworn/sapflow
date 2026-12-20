@@ -164,3 +164,54 @@ at 8dc0232 used the same unbudgeted dispatch. Arm64 reduced time per part
 by 16.2% for variable sizes and 13.5% for fixed sizes. Variable p99 fell
 9.0%, while fixed p99 rose 6.2%. On x86-64, time per part fell 14.0%
 and 15.2% respectively. Variable p99 fell 2.8% and fixed p99 rose 4.3%.
+
+## Read-side parser and verification (`fmp4-kit::read`, 20 December 2026)
+
+`scripts/sync-fmp4-kit.py` now syncs upstream `fmp4-kit` (`feat/fmp4-demux`
+`e5e06a3`) including `read.rs`, a bounded, zero-copy `no_std` fMP4 parser with
+`#![forbid(unsafe_code)]`, zero third-party dependencies, and lint-denied
+panicking constructs (`unwrap`, `expect`, `panic!`, unchecked indexing) outside
+tests. It covers `ftyp`, `moov` (`mvhd`, `mvex`/`mehd`/`trex`,
+`trak`/`tkhd`/`mdia`/`mdhd`/`hdlr`/`minf`/`stbl`/`stsd` with `avcC`, `esds`,
+and `dOps`), and `moof` (`mfhd`, `traf`/`tfhd`/`tfdt`/`trun`) + `mdat` with
+`MAX_BOX_DEPTH = 8`, `MAX_BOXES_PER_CONTAINER = 128`, `MAX_INIT_BYTES = 256 KiB`,
+`MAX_FRAGMENT_BYTES = 64 MiB`, `MAX_TRACKS = 16`, `MAX_TRAFS = 16`,
+`MAX_TRUNS_PER_TRAF = 8`, and `MAX_SAMPLES_PER_TRUN = 65_536`.
+
+`crates/sapflow-hls/src/fmp4_read_tests.rs` verifies field-for-field and
+sample-byte parity against `mp4-atom` across all Sapflow init presentations,
+fragment/rebased modes, and FFmpeg 8.0.1 generated H.264+AAC and H.264+Opus
+fMP4 streams. Upstream `fmp4-kit` passes 34 builds across 13 targets (including
+bare-metal `thumbv7em-none-eabi` and `wasm32-unknown-unknown` in Node). An
+initial `fmp4_kit_init` fuzz campaign found an Opus `dOps` zero-channel case
+at execution 360,562; `e5e06a3` added RFC 7845 §5.1.1 `dOps` channel-count and
+channel-mapping validation plus `size = 0` init-window checks, archived
+`fuzz/regressions/fmp4_kit_init/dops-zero-channels`, and then completed clean
+20-minute (1,201 s) AddressSanitizer + overflow fuzz runs on both `fmp4_kit_init`
+(103,995,662 executions, 0 crashes) and `fmp4_kit_fragment` (121,531,757
+executions, 0 crashes).
+
+### Paired parse benchmark (`fmp4-kit::read` vs `mp4-atom`)
+
+Generated synthetic init and fragment fixtures checked for identical field walks
+and sample payload digests before timing (`crates/sapflow-hls/examples/fmp4-parse-bench.rs`,
+`--pairs 24` warm alternating A/B and B/A batches on Apple M4 Max, 16 CPUs,
+64 GiB RAM, Darwin 27.2.0, load averages `1.48 1.77 2.32`, binary SHA-256
+`e2950ea8`, Rust 1.94.1; Linux Arm64 2 vCPU / 3.82 GiB Docker container, kernel
+`7.0.14-linuxkit`, binary SHA-256 `afc689b9`, measuring net heap allocations
+over 2,000 parses via `LD_PRELOAD` `malloc`/`calloc`/`realloc` counters):
+
+| Workload | M4 `fmp4-kit` p50 (ns) | M4 `mp4-atom` p50 (ns) | M4 speedup | M4 wins | Linux allocs/parse (`kit` vs `mp4-atom`) | Linux bytes/parse (`kit` vs `mp4-atom`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `init_h264_aac` (1,146 B) | 180.71 | 2,170.26 | 12.01× | 24/24 | 0.0 vs 22.0 | 0 vs 7,778 |
+| `init_h264_opus` (1,146 B) | 170.28 | 2,154.07 | 12.65× | 24/24 | 0.0 vs 21.0 | 0 vs 7,770 |
+| `init_edited` (1,320 B) | 177.93 | 2,487.40 | 13.98× | 24/24 | 0.0 vs 27.0 | 0 vs 8,274 |
+| `frag_audio_only` (2,256 B) | 207.93 | 1,211.22 | 5.83× | 24/24 | 0.0 vs 12.0 | 0 vs 6,440 |
+| `frag_mixed_720p` (76,704 B) | 236.75 | 25,052.62 | 105.82× | 24/24 | 0.0 vs 20.0 | 0 vs 264,856 |
+| `frag_large_idr` (609,184 B) | 245.00 | 196,774.79 | 803.16× | 24/24 | 0.0 vs 23.0 | 0 vs 2,099,864 |
+
+Cold M4 single-call timings matched the same pattern (`875`–`5,459 ns` for
+`fmp4-kit::read` vs `5,667`–`225,833 ns` for `mp4-atom`), and Linux Arm64 timed
+runs (20 pairs) likewise gave `fmp4-kit::read` 20/20 wins on every workload
+(`1.03×`–`73.56×`). These synthetic micro-benchmarks omit disk/network I/O and
+video decoding.
