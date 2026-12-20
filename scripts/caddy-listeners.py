@@ -6,6 +6,8 @@ with caddy and ffmpeg (libx264, AAC) on PATH. --smoke uses three listeners.
 A gap means no advancing part was delivered for over five seconds, including
 the window edges. There is no player, decoding or physical network here.
 Server, proxy, generated RTMP publisher and clients share one machine.
+Extra single-size runs at 875, 1125 and 1250 locate saturation either
+side of the standard audiences with the same workload and thresholds.
 """
 import argparse
 import contextlib
@@ -29,6 +31,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 SIZES = (250, 750, 1000)
+DIAGNOSTIC_SIZES = (875, 1125, 1250)
 STREAM = "/live/event-listeners"
 ROLES = ("origin", "proxy", "publisher", "listeners")
 MIN_NOFILE = 4096
@@ -1080,7 +1083,7 @@ def run(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--listeners", type=int, choices=SIZES,
+    parser.add_argument("--listeners", type=int, choices=sorted(SIZES + DIAGNOSTIC_SIZES),
                         help="exercise just one audience for diagnosis")
     parser.add_argument("--seconds", type=int, default=60, help="10 to 120 measured seconds per audience")
     parser.add_argument("--sapflow", type=Path, default=ROOT / "target/release/sapflow")

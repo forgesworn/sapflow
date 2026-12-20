@@ -58,6 +58,22 @@ def full_sample_for(listeners, seconds, ramp):
     )
 
 
+class AudienceSizes(unittest.TestCase):
+    def test_diagnostics_are_opt_in_and_do_not_mask_a_failed_verdict(self):
+        self.assertEqual(script["SIZES"], (250, 750, 1000))
+        self.assertEqual(script["DIAGNOSTIC_SIZES"], (875, 1125, 1250))
+        for size in [None, *script["DIAGNOSTIC_SIZES"]]:
+            cases = []
+            def exercise(_args, _work, _template, listeners, seconds, ramp):
+                cases.append((listeners, seconds, ramp))
+                return dict(passed=True, reach_latency_verdict=dict(passed=False))
+            args = types.SimpleNamespace(smoke=False, listeners=size, seconds=60)
+            with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+                    script["run"].__globals__, run_size=exercise), contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(script["run"](args, Path(root)))
+            self.assertEqual(cases, [(n, 60, 10) for n in ([size] if size else script["SIZES"])])
+
+
 class ListenerChecks(unittest.TestCase):
     def test_delivery_requires_all_listeners_and_no_errors_single_field(self):
         report = script["report"]
