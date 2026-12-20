@@ -226,7 +226,7 @@ impl FlvIngest {
                     && let Some(muxer) = self.es.muxer_mut()
                 {
                     if !self.lead.is_empty() {
-                        muxer.prepend_rtmp_audio(t, &mut self.lead, now)?;
+                        muxer.prepend_startup_audio(t, &mut self.lead, now)?;
                         self.lead.clear();
                     }
                     // Audio can also arrive between the IDR and its successor.

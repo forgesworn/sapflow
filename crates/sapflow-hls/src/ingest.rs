@@ -1047,6 +1047,8 @@ impl EsIngest {
             .ok_or(IngestError::InvalidTimestamp)?;
         if t >= 0 {
             muxer.push_audio_slice(t, payload)?;
+        } else if t == -90 && muxer.audio() == Some(&config) {
+            muxer.push_rounded_lead_tail(payload)?;
         }
         Ok(())
     }
@@ -1180,6 +1182,10 @@ pub struct TsIngest {
     waiting_keyframe: bool,
     startup: VecDeque<StartupVideo>,
     startup_bytes: usize,
+    /// Whole, contiguous ADTS frames on this connection before a usable
+    /// IDR. The same byte and count limits apply as for delayed audio.
+    early_audio: VecDeque<(i64, Bytes)>,
+    preserve_lead: bool,
     startup_limits: StartupLimits,
     startup_error: Option<IngestError>,
     startup_replaying: bool,
@@ -1190,6 +1196,15 @@ pub struct TsIngest {
 }
 
 impl TsIngest {
+    /// Preserve a contiguous, bounded AAC lead on a new mixed programme.
+    /// This moves the first video decode time forward by the actual lead.
+    /// Legacy consumers keep the original first-picture timestamp contract.
+    #[must_use]
+    pub fn with_audio_lead(mut self) -> Self {
+        self.preserve_lead = true;
+        self
+    }
+
     /// Starts TS ingest with a shared encoded-backing budget.
     pub fn with_fragment_quota(
         cfg: MuxerConfig,
@@ -1233,6 +1248,7 @@ impl TsIngest {
     /// Removes and returns the muxer, for [`TsIngest::resume`] on a later
     /// connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {
+        self.early_audio.clear();
         self.es.take_muxer()
     }
 
@@ -1259,6 +1275,8 @@ impl TsIngest {
             waiting_keyframe: false,
             startup: VecDeque::new(),
             startup_bytes: 0,
+            early_audio: VecDeque::new(),
+            preserve_lead: false,
             startup_limits: StartupLimits::default(),
             startup_error: None,
             startup_replaying: false,
@@ -1377,6 +1395,7 @@ impl TsIngest {
             feed.continuity.clear();
             self.pes = Some(PesPacketReader::new(feed));
         }
+        self.early_audio.clear();
         self.waiting_keyframe = true;
         if let Some(muxer) = self.es.muxer_mut() {
             muxer.hold_next_gap();
@@ -1449,9 +1468,10 @@ impl TsIngest {
         };
         self.pending.media_loss |= self.dropped_packets() != 0;
         self.pending.media_loss |= self.startup_error.is_some();
-        self.pending.media_loss |= !self.startup.is_empty();
+        self.pending.media_loss |= !self.startup.is_empty() || !self.early_audio.is_empty();
         self.startup = VecDeque::new();
         self.startup_bytes = 0;
+        self.early_audio.clear();
         self.startup_replaying = false;
         self.startup_has_successor = false;
         self.startup_now = None;
@@ -1473,6 +1493,7 @@ impl TsIngest {
         }
         self.startup = VecDeque::new();
         self.startup_bytes = 0;
+        self.early_audio.clear();
         self.es.sps = None;
         self.es.pps = None;
         self.startup_error = Some(error.clone());
@@ -1487,6 +1508,7 @@ impl TsIngest {
         // Parameter replacement and its capacity bound are checked below.
         self.startup = VecDeque::new();
         self.startup_bytes = 0;
+        self.early_audio.clear();
         self.waiting_keyframe = true;
         self.pending.media_loss = true;
     }
@@ -1684,6 +1706,7 @@ impl TsIngest {
     fn release_failed_input(&mut self) {
         // Dropping the reader releases ALL private upstream PES Vecs at once,
         // including previously advertised bounded reservations on other PIDs.
+        self.early_audio.clear();
         self.pes = None;
         let mut input = self.input.lock().expect("input lock is private to ingest");
         input.buf = Vec::new();
@@ -1757,6 +1780,7 @@ impl TsIngest {
                         feed.boundaries.clear();
                         feed.pending_bytes = 0;
                         self.pes = Some(PesPacketReader::new(feed));
+                        self.early_audio.clear();
                         self.waiting_keyframe = true;
                         // Damage in the stream, not a clock jump: the
                         // muxer holds the last frame across the wait.
@@ -1776,6 +1800,7 @@ impl TsIngest {
                         continue;
                     }
                     // A malformed PES: its data is gone, the next one is fine.
+                    self.early_audio.clear();
                     if self.waiting_for_startup_audio() || self.startup_replaying {
                         self.discard_startup_catchup(now);
                     }
@@ -1849,6 +1874,81 @@ impl TsIngest {
         self.waiting_keyframe = false;
         let up = self.startup_video(dts, pts, au, now)?;
         self.pending.merge(up);
+        if !self.early_audio.is_empty() && self.es.origin.is_some() {
+            self.admit_early_audio(now)?;
+        }
+        Ok(())
+    }
+
+    fn queue_early_audio(&mut self, at: i64, config: AacConfig, payload: &[u8]) {
+        let rate = i64::from(config.sample_rate.max(1));
+        let ticks = i64::from(AAC_FRAME_SAMPLES) * 90_000;
+        let lo = ticks / rate;
+        let hi = (ticks + rate - 1) / rate;
+        if self
+            .early_audio
+            .back()
+            .is_some_and(|(prior, _)| !(lo..=hi).contains(&at.saturating_sub(*prior)))
+        {
+            self.pending.media_loss = true;
+            self.early_audio.clear();
+        }
+        if payload.len() > STARTUP_AUDIO_BYTES {
+            self.pending.media_loss = true;
+            self.early_audio.clear();
+            return;
+        }
+        let mut bytes =
+            payload.len() + self.early_audio.iter().map(|(_, p)| p.len()).sum::<usize>();
+        while self.early_audio.len() >= STARTUP_AUDIO_FRAMES
+            || bytes > STARTUP_AUDIO_BYTES
+            || self
+                .early_audio
+                .front()
+                .is_some_and(|(first, _)| at.saturating_sub(*first) > STARTUP_AUDIO_TICKS)
+        {
+            self.pending.media_loss = true;
+            bytes -= self
+                .early_audio
+                .pop_front()
+                .expect("retained prefix")
+                .1
+                .len();
+        }
+        self.early_audio
+            .push_back((at, Bytes::copy_from_slice(payload)));
+    }
+
+    fn admit_early_audio(&mut self, now: SystemTime) -> Result<(), IngestError> {
+        if let (Some(origin), Some(muxer)) = (self.es.origin, self.es.muxer_mut()) {
+            // Only the prefix preceding the picture changes its start.
+            // Later packets in the same PES can extend past the lead window.
+            let split = self.early_audio.partition_point(|(at, _)| *at < origin);
+            let later = self.early_audio.split_off(split);
+            if !self.early_audio.is_empty() {
+                muxer.prepend_startup_audio(origin, &mut self.early_audio, now)?;
+            }
+            if !later.is_empty() {
+                muxer.prepare_startup_audio(now);
+                for (at, data) in later {
+                    let relative = at
+                        .checked_sub(origin)
+                        .ok_or(IngestError::InvalidTimestamp)?;
+                    if relative > STARTUP_AUDIO_TICKS {
+                        self.pending.media_loss = true;
+                        break;
+                    }
+                    muxer.push_audio(relative, data)?;
+                }
+            }
+            if !muxer.has_content() && !self.startup_replaying {
+                self.startup_replaying = true;
+                self.startup_has_successor = false;
+                self.startup_now = Some(now);
+            }
+            self.pending.media_loss |= !self.early_audio.is_empty();
+            self.early_audio.clear();
+        }
         Ok(())
     }
 
@@ -1901,8 +2001,40 @@ impl TsIngest {
                         self.discard_startup_catchup(now);
                     }
                 }
-                self.pending
-                    .merge(self.es.audio_at(timestamp, config, payload, now)?);
+                // A bounded PES can arrive before the IDR, or the first
+                // packet may start just ahead of an IDR held for its AAC
+                // configuration. Preserve either order on the same clock.
+                if self.preserve_lead
+                    && self.es.declared == Some(TrackSet::AudioVideo)
+                    && self.es.origin.is_none()
+                {
+                    if self.es.known_audio().is_some_and(|old| old != config) {
+                        self.early_audio.clear();
+                        self.pending.media_loss = true;
+                    }
+                    self.es.audio_at(timestamp, config, &[], now)?;
+                    self.queue_early_audio(timestamp, config, payload);
+                } else if self.preserve_lead
+                    && self.startup_replaying
+                    && self.es.origin.is_some_and(|origin| timestamp < origin)
+                {
+                    // A full second of held video leaves no prefix budget.
+                    // Report that packet rather than losing the entire GOP
+                    // when the bounded catch-up audio reaches the last AU.
+                    if self.startup.back().is_some_and(|frame| {
+                        frame.dts.saturating_sub(timestamp) > STARTUP_AUDIO_TICKS
+                    }) {
+                        self.pending.media_loss = true;
+                    } else if self.es.known_audio() != Some(config) {
+                        return Err(IngestError::InvalidAudio);
+                    } else {
+                        self.queue_early_audio(timestamp, config, payload);
+                        self.admit_early_audio(now)?;
+                    }
+                } else {
+                    self.pending
+                        .merge(self.es.audio_at(timestamp, config, payload, now)?);
+                }
                 if self.startup_replaying {
                     // The real successor AAC timestamp finalises its preceding
                     // frame. Replay immediately before checking the remaining

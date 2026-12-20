@@ -1503,11 +1503,11 @@ impl Muxer {
         }
     }
 
-    /// RTMP interleaves by wire order. A short contiguous AAC run received
+    /// RTMP and TS interleave by wire order. A short contiguous AAC run received
     /// before the first IDR may start before, at or *after* that picture.
     /// Only the duration preceding it shifts video. Discard distant stamps
     /// and leave room for a picture inside the first part.
-    pub(crate) fn prepend_rtmp_audio(
+    pub(crate) fn prepend_startup_audio(
         &mut self,
         idr: i64,
         lead: &mut VecDeque<(i64, Bytes)>,
@@ -1541,9 +1541,9 @@ impl Muxer {
             || duration_to_ticks(self.cfg.part_min, VIDEO_TIMESCALE),
             |timing| timing.cut,
         );
-        let available = cut
-            .saturating_sub(self.last_frame_ticks.unwrap_or(3000))
-            .clamp(0, MAX_SKEW);
+        // No frame interval from this connection exists yet. A stall just
+        // before the previous disconnect must not consume the new lead.
+        let available = cut.saturating_sub(3000).clamp(0, MAX_SKEW);
         let skip = lead
             .iter()
             .take_while(|(at, _)| idr.saturating_sub(*at) > available)
@@ -1585,6 +1585,53 @@ impl Muxer {
         }
         self.offset = next;
         self.pending_video.as_mut().expect("initial IDR").dts = next;
+        Ok(())
+    }
+
+    /// An IDR rounded up to the next millisecond can precede an AAC
+    /// packet rounded down on the wire. Only continue an already admitted
+    /// prefix inside this open part, exactly one quantised frame later.
+    pub(crate) fn push_rounded_lead_tail(&mut self, payload: &[u8]) -> Result<(), MuxError> {
+        let (Some(video), Some(part), Some(prev), Some(config)) = (
+            &self.pending_video,
+            &self.part,
+            &self.pending_audio,
+            self.audio(),
+        ) else {
+            return Ok(());
+        };
+        let rate = config.sample_rate;
+        let Some(at) = self.offset.checked_sub(90) else {
+            return Ok(());
+        };
+        if rate == 0
+            || !video.sync
+            || video.dts != self.offset
+            || part.start_dts > at
+            || !part.video.is_empty()
+            || at < 0
+        {
+            return Ok(());
+        }
+        let step = AAC_FRAME * 1000 / i64::from(rate) * 90;
+        let Some(last) = at.checked_sub(step).filter(|&t| t >= part.start_dts) else {
+            return Ok(());
+        };
+        if last
+            .checked_mul(i64::from(rate))
+            .ok_or(MuxError::Timestamp)?
+            / i64::from(VIDEO_TIMESCALE)
+            != prev.dts
+        {
+            return Ok(());
+        }
+        let bytes = payload
+            .len()
+            .checked_add(video.data.len())
+            .ok_or(MuxError::SegmentTooLarge)?;
+        self.check_audio_admission(0, bytes)?;
+        let data = self.copy_sample(payload);
+        self.stage_admitted_audio(at, rate, AAC_FRAME, data);
         Ok(())
     }
 
@@ -3957,14 +4004,14 @@ pub(crate) mod tests {
             m.next_segment.as_mut().expect("segment").bytes = MAX_SEGMENT_BYTES - spare;
             let before = m.internal_state();
             assert!(matches!(
-                m.prepend_rtmp_audio(33 * 90, &mut lead, now),
+                m.prepend_startup_audio(33 * 90, &mut lead, now),
                 Err(MuxError::SegmentTooLarge)
             ));
             assert_eq!(before, m.internal_state());
             assert_eq!(lead, original);
         }
         m.next_segment.as_mut().expect("segment").bytes = MAX_SEGMENT_BYTES - 3;
-        m.prepend_rtmp_audio(33 * 90, &mut lead, now)
+        m.prepend_startup_audio(33 * 90, &mut lead, now)
             .expect("exact capacity");
         assert!(lead.is_empty());
         assert_eq!(m.audio_units(), (0, 2));

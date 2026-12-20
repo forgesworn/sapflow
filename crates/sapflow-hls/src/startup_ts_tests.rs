@@ -621,6 +621,10 @@ fn v5_parameter_capacity_budget_releases_and_recovers() {
 }
 
 fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
+    fragment_samples_with_lead(ts, track_id, 0)
+}
+
+fn fragment_samples_with_lead(ts: &TsIngest, track_id: u32, lead: u64) -> Vec<(u64, Vec<u8>)> {
     let muxer = ts.muxer().expect("known A/V muxer");
     let mut samples = Vec::new();
     for id in 0..muxer.next_part_id() {
@@ -661,8 +665,14 @@ fn v5_fragment_samples(ts: &TsIngest, track_id: u32) -> Vec<(u64, Vec<u8>)> {
                 let bytes = entry.size.expect("actual payload length") as usize;
                 if track_id == 2 {
                     let ticks = at * 90_000 / 48_000;
+                    let first = if id == 0 && lead != 0 {
+                        assert_eq!(start, lead, "exact video start following the audio lead");
+                        0
+                    } else {
+                        start
+                    };
                     assert!(
-                        ticks >= start && ticks < end,
+                        ticks >= first && ticks < end,
                         "audio must belong to its actual video part, part={id} audio={ticks} video={start}..{end}"
                     );
                 }
@@ -1068,4 +1078,100 @@ fn v6_hard_aac_frame_refusal_runs_with_bytes_and_span_below_limits() {
     ts.on_audio(source[0].0 as u64, &wire, NOW)
         .expect("frame overflow discards before copying");
     v6_audio_refusal_keeps_input_open(&mut ts);
+}
+
+#[test]
+fn aac_before_the_first_video_pes_survives_in_wire_order() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let mut ts = declared().with_audio_lead();
+    let audio = v5_audio_block(60);
+    let decoded = codec::adts_frames(&audio);
+    let first = v5_audio_block(16);
+    ts.on_audio((base - 1920) as u64, &first, NOW)
+        .expect("AAC first");
+    assert!(ts.muxer().is_none());
+    for (index, (dts, pts, data)) in source.iter().take(31).enumerate() {
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("video");
+        if index == 6 {
+            ts.on_audio((base + 15 * 1920) as u64, &audio[first.len()..], NOW)
+                .expect("remaining AAC");
+        }
+    }
+    let actual = fragment_samples_with_lead(&ts, 2, 1920);
+    assert_eq!(actual.len(), 48);
+    assert!(!ts.pending.media_loss);
+    for (index, (time, bytes)) in actual.iter().enumerate() {
+        assert_eq!(*time, index as u64 * 1024);
+        assert_eq!(bytes, decoded[index].1);
+    }
+    assert_eq!(v5_fragment_samples(&ts, 1)[0].0, 1920);
+}
+
+#[test]
+fn first_aac_is_not_lost_when_the_pes_completes_after_the_idr() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let mut ts = declared().with_audio_lead();
+    for (dts, pts, data) in source.iter().take(12) {
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("delayed AAC");
+    }
+    let audio = v5_audio_block(60);
+    ts.on_audio((base - 1920) as u64, &audio, NOW)
+        .expect("complete PES");
+    for (dts, pts, data) in source.iter().skip(12).take(19) {
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("remaining video");
+    }
+    let actual = fragment_samples_with_lead(&ts, 2, 1920);
+    let expected: Vec<_> = codec::adts_frames(&audio)
+        .into_iter()
+        .take(48)
+        .enumerate()
+        .map(|(index, (_, p))| (index as u64 * 1024, p.to_vec()))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(v5_fragment_samples(&ts, 1)[0].0, 1920);
+    assert!(!ts.pending.media_loss);
+}
+
+#[test]
+fn bounded_audio_first_startup_reports_overflow_and_abandoned_prefixes() {
+    let mut ts = declared().with_audio_lead();
+    let audio = v5_audio_block(60);
+    ts.on_audio(0, &audio, NOW).expect("AAC without pictures");
+    assert!(ts.pending.media_loss);
+    assert_eq!(ts.early_audio.len(), 47);
+    ts.transport_gap(NOW);
+    assert!(ts.early_audio.is_empty());
+    let mut ts = declared().with_audio_lead();
+    ts.on_audio(0, &v5_audio_block(3), NOW).expect("AAC prefix");
+    assert!(ts.finish(NOW).expect("terminal").media_loss);
+    assert!(ts.early_audio.is_empty());
+}
+
+#[test]
+fn full_gop_before_aac_keeps_all_in_window_audio_and_reports_missing_lead() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let mut ts = declared().with_audio_lead();
+    for (dts, pts, data) in source.iter().take(31) {
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("video");
+    }
+    let audio = v5_audio_block(60);
+    ts.on_audio((base - 1920) as u64, &audio, NOW)
+        .expect("late AAC");
+    assert!(ts.pending.media_loss);
+    assert_eq!(v5_fragment_samples(&ts, 1).len(), 30);
+    let expected: Vec<_> = codec::adts_frames(&audio)
+        .into_iter()
+        .skip(1)
+        .take(47)
+        .enumerate()
+        .map(|(index, (_, p))| (index as u64 * 1024, p.to_vec()))
+        .collect();
+    assert_eq!(v5_fragment_samples(&ts, 2), expected);
 }

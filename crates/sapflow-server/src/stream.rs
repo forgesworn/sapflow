@@ -113,7 +113,9 @@ impl Source {
     fn new(kind: SourceKind, cfg: MuxerConfig, budget: &Budget) -> Self {
         let (live, kept) = (budget.fragments.clone(), budget.retained.clone());
         match kind {
-            SourceKind::Ts => Self::Ts(Box::new(TsIngest::with_fragment_budget(cfg, live, kept))),
+            SourceKind::Ts => Self::Ts(Box::new(
+                TsIngest::with_fragment_budget(cfg, live, kept).with_audio_lead(),
+            )),
             SourceKind::Flv => {
                 Self::Flv(Box::new(FlvIngest::with_fragment_budget(cfg, live, kept)))
             }
@@ -125,7 +127,9 @@ impl Source {
     fn resume(kind: SourceKind, cfg: MuxerConfig, muxer: Option<Muxer>, budget: &Budget) -> Self {
         match (kind, muxer) {
             (_, None) => Self::new(kind, cfg, budget),
-            (SourceKind::Ts, Some(m)) => Self::Ts(Box::new(TsIngest::resume(cfg, m))),
+            (SourceKind::Ts, Some(m)) => {
+                Self::Ts(Box::new(TsIngest::resume(cfg, m).with_audio_lead()))
+            }
             (SourceKind::Flv, Some(m)) => Self::Flv(Box::new(FlvIngest::resume(cfg, m))),
             (SourceKind::Es, Some(m)) => Self::Es(Box::new(EsIngest::resume(cfg, m))),
         }

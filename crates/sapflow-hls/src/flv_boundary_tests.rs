@@ -588,3 +588,65 @@ fn interrupt_after_a_non_idr_break_clears_only_the_unsealable_tail() {
     assert_eq!(audio[93].2, 93);
     assert_eq!(audio[94].2, 0);
 }
+
+#[test]
+fn rtmp_lead_ignores_previous_publishers_last_picture_stall() {
+    let cfg = MuxerConfig::default();
+    let mut ing = FlvIngest::new(cfg);
+    setup(&mut ing, &[0x11, 0x90]);
+    send(&mut ing, 60, 94, 0);
+    ing.video(2167, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 60], NOW)
+        .expect("valid test publisher");
+    ing.muxer_mut()
+        .expect("valid test publisher")
+        .interrupt(NOW);
+    let count = packets(&ing, AUDIO_TRACK).len();
+    let mut retry = FlvIngest::resume(cfg, ing.take_muxer().expect("valid test publisher"));
+    setup(&mut retry, &[0x11, 0x90]);
+    send(&mut retry, 60, 95, 21);
+    retry
+        .muxer_mut()
+        .expect("valid test publisher")
+        .interrupt(NOW);
+    let result = packets(&retry, AUDIO_TRACK);
+    assert_eq!(result[count].2, 0);
+    assert_eq!(result.len(), count + 95);
+}
+
+#[test]
+fn rtmp_lead_keeps_the_last_packet_when_idr_rounds_up_on_the_wire() {
+    for (asc, step) in [([0x11, 0x90], 21), ([0x12, 0x10], 23)] {
+        for legacy in [true, false] {
+            let mut ing = FlvIngest::new(MuxerConfig::default());
+            setup(&mut ing, &asc);
+            ing.audio_at(0, &[0xaf, 1, 0], NOW)
+                .expect("valid test publisher");
+            ing.video(step + 1, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+                .expect("valid test publisher");
+            if legacy {
+                ing.audio(step, &[0xaf, 1, 1])
+                    .expect("valid test publisher");
+            } else {
+                ing.audio_at(step, &[0xaf, 1, 1], NOW)
+                    .expect("valid test publisher");
+            }
+            for i in 1..61 {
+                let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
+                ing.video(
+                    step + 1 + (i * 1000 + 15) / 30,
+                    &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, nal, i as u8],
+                    NOW,
+                )
+                .expect("video");
+            }
+            assert!(
+                !ing.muxer_mut()
+                    .expect("valid test publisher")
+                    .interrupt(NOW)
+                    .media_loss
+            );
+            let result = packets(&ing, AUDIO_TRACK);
+            assert_eq!(result.iter().map(|p| p.2).collect::<Vec<_>>(), [0, 1]);
+        }
+    }
+}
