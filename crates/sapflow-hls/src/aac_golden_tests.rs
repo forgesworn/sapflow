@@ -3,8 +3,8 @@
 //! Each scenario hashes every byte sapflow serves or records for it: init
 //! segments, parts, segments and playlists. The digests were taken from the
 //! code at 945cb21 (crates 0.2.0-rc.1), before any Opus change, so a
-//! difference here means AAC output changed. The one exception is `epochs`,
-//! retaken when the live window began keeping three target durations. The
+//! difference here means AAC output changed. Intentional updates for
+//! terminal media and the live window are documented below. The
 //! scenarios cover the unmetered and fragment-quota constructors, TS,
 //! elementary video-led and audio-only input, codec epochs over reconnects,
 //! and every init builder.
@@ -274,6 +274,44 @@ fn headers() -> String {
 }
 
 #[test]
+fn testsrc_ends_with_two_complete_independent_aac_units() {
+    use mp4_atom::Decode;
+    let mut ingest = TsIngest::new(MuxerConfig::default());
+    for chunk in include_bytes!("../tests/fixtures/testsrc-3s.ts").chunks(1316) {
+        ingest.push(chunk, NOW).expect("generated TS");
+    }
+    assert!(!ingest.finish(NOW).expect("finish").media_loss);
+    let m = ingest.muxer().expect("muxer");
+    let mut origin = None;
+    let mut end = Duration::ZERO;
+    for id in 0..m.next_part_id() {
+        let PartLookup::Found(part) = m.part(id) else {
+            panic!("missing part");
+        };
+        let (_, edge) = fmp4::rebase_part_for_file_timed(&part.data, Some(48_000), &mut origin)
+            .expect("recordable part");
+        assert!(edge > end);
+        end = edge;
+        if id + 2 == m.next_part_id() {
+            assert_eq!(end, Duration::from_millis(3032));
+        }
+        if id + 1 == m.next_part_id() {
+            assert_eq!(m.part_tracks(id), Some(TrackSet::AudioOnly));
+            assert!(part.independent);
+            let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("tail fragment");
+            let track = &moof.traf[0];
+            assert_eq!(track.tfhd.track_id, AUDIO_TRACK);
+            assert_eq!(
+                track.tfdt.as_ref().expect("base").base_media_decode_time,
+                145_536
+            );
+            assert_eq!(track.trun[0].samples.len(), 2);
+        }
+    }
+    assert_eq!(end, Duration::from_nanos(3_074_666_666));
+}
+
+#[test]
 fn aac_output_is_byte_identical_to_0_2_0_rc_1() {
     let actual = [
         (
@@ -311,13 +349,16 @@ fn aac_output_is_byte_identical_to_0_2_0_rc_1() {
     // Changed where an interrupt ends a video-led run, and only there: the
     // terminal interrupt of `finish` (testsrc-3s, transport-loss-6s and
     // testsrc-3s-quota) and each reconnect of `epochs` now write the held
-    // video frame, with the frame before it's duration or until the end of
+    // video frame, with the preceding frame's duration or until the end of
     // the audio received, and the held AAC frame, where they were dropped.
     // Audio-only runs, and runs never interrupted, are byte-identical.
     let expected = [
+        // Both testsrc-3s paths cut the final picture at 3.032 s so the
+        // straddling AAC unit starts the independent tail. All packets
+        // and their timestamps are unchanged, as is the recording end.
         (
             "testsrc-3s",
-            "01e66b558f2eecdb6d17d21e7d6d899b5494b4786cea151620f98ed96e16ada7",
+            "e1458b691c59374118f753a7b828aa961e1357020d148f7fe2d196712261e575",
         ),
         (
             "transport-loss-6s",
@@ -341,7 +382,7 @@ fn aac_output_is_byte_identical_to_0_2_0_rc_1() {
         ),
         (
             "testsrc-3s-quota",
-            "01e66b558f2eecdb6d17d21e7d6d899b5494b4786cea151620f98ed96e16ada7",
+            "e1458b691c59374118f753a7b828aa961e1357020d148f7fe2d196712261e575",
         ),
         (
             "audio-48k-mono-quota",

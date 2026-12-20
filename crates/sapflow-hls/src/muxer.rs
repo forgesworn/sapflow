@@ -554,6 +554,18 @@ impl OpenPart {
             independent: false,
         }
     }
+
+    /// A fragment stores one audio decode time followed by durations.
+    /// After a gap later wire stamps need not equal the stored clock.
+    fn audio_end(&self, range: std::ops::Range<usize>) -> Option<u64> {
+        if range.is_empty() {
+            return None;
+        }
+        let base = self.audio_times.get(range.start)?.1;
+        self.audio.get(range)?.iter().try_fold(base, |at, sample| {
+            at.checked_add(u64::from(sample.duration))
+        })
+    }
 }
 
 /// Audio decode time is an exact count of samples: 1024 per AAC-LC frame, or
@@ -2125,12 +2137,9 @@ impl Muxer {
             // the source jumped inside this part the last wire timestamp
             // can be ahead of that stored clock. Keep the existing break.
             if let Some(part) = &self.part
-                && let Some(&(_, start)) = part.audio_times.first()
+                && !part.audio.is_empty()
             {
-                let placed = part
-                    .audio
-                    .iter()
-                    .try_fold(start, |at, unit| at.checked_add(u64::from(unit.duration)))?;
+                let placed = part.audio_end(0..part.audio.len())?;
                 if i64::try_from(placed).ok()? != sample.dts {
                     return None;
                 }
@@ -2491,14 +2500,9 @@ impl Muxer {
         // Round the absolute end only once. Adding a rounded duration
         // to a floored start can end a separate 44.1 kHz tail part one
         // tick early and overlap the next connection by one AAC sample.
-        let audio_end =
-            part.audio_times
-                .last()
-                .zip(part.audio.last())
-                .and_then(|(&(_, base), last)| {
-                    let end = base.checked_add(u64::from(last.duration))?;
-                    self.audio_ticks_up(i64::try_from(end).ok()?)
-                });
+        let stored_end = |range| self.audio_ticks_up(i64::try_from(part.audio_end(range)?).ok()?);
+        let units = part.audio.len();
+        let audio_end = stored_end(0..units);
         let frame = self.last_frame_ticks.filter(|t| *t > 0).unwrap_or_else(|| {
             self.video
                 .as_ref()
@@ -2530,43 +2534,56 @@ impl Muxer {
         let segment_limit = self.target.map_or(i64::MAX, |t| {
             segment.start_dts.saturating_add(t.limit_ticks())
         });
-        let mut end = wanted.min(part_limit).min(segment_limit);
+        let limit = part_limit.min(segment_limit);
+        let mut end = wanted.min(limit);
         if end <= cur.dts {
             return Ok((cur.dts, true));
         }
-        // Audio past a full part goes in one short final part of its own,
-        // which RFC 8216bis 4.4.4.9 allows the last part of a segment to be.
-        let tail = audio_end.filter(|&a| {
-            a > end && end == part_limit && a <= segment_limit && a - end <= timing.target
-        });
-        let retain_aac =
-            transport_hold && self.audio().is_some() && audio_end.is_some_and(|a| a > end);
-        // Prefer the last real AAC boundary inside the picture's legal
-        // part window. An AAC unit straddling the very end would otherwise
-        // overlap a reconnect rebased to the video end. If the last
-        // picture leaves no room to cut earlier, omit that one unit.
-        let mut omit = None;
-        if retain_aac
-            && let Some(index) = part
-                .audio_times
-                .partition_point(|&(at, _)| at < end)
-                .checked_sub(1)
+        // Decide membership separately from the rounded video cut.
+        // A late wire stamp inside this part can follow the video end
+        // while its entire encoded sample still fits. A new part has
+        // its own base time, so measure each candidate run separately.
+        let mut split = part.audio_times.partition_point(|&(at, _)| at < limit);
+        let retain_aac = transport_hold && self.audio().is_some();
+        let tail_end = |from: usize, start| {
+            if part.audio_times.get(from)?.0 < start {
+                return None;
+            }
+            stored_end(from..units)
+                .filter(|&to| to > start && to <= segment_limit && to - start <= timing.target)
+        };
+        // A straddling unit can itself be the whole tail. Leave it
+        // for that part if the picture can end on its real boundary.
+        // Never shorten an interior part below the 85% cut.
+        if let Some(index) = split.checked_sub(1)
+            && stored_end(0..split).is_some_and(|to| to > end)
         {
             let (at, base) = part.audio_times[index];
-            let samples = base.saturating_add(u64::from(part.audio[index].duration));
-            if at > cur.dts && (end == segment_limit || at - part.start_dts >= timing.cut) {
-                end = at;
-            } else if i64::try_from(samples)
-                .ok()
-                .and_then(|n| self.audio_ticks_up(n))
-                .is_none_or(|to| to > end)
-                && (index + 1 == part.audio.len() || end == segment_limit)
+            if at > cur.dts
+                && at < end
+                && at - part.start_dts >= timing.cut
+                && end < segment_limit
+                && (retain_aac || tail_end(index, at).is_some())
             {
-                omit = Some(index);
-                lost = true;
+                // A damaged tail may stop before even its first unit.
+                // The preceding unit must still end before the resume.
+                end = if retain_aac {
+                    i64::try_from(base)
+                        .ok()
+                        .and_then(|n| self.audio_ticks_up(n))
+                        .unwrap_or(at)
+                } else {
+                    at
+                };
+                split = index;
+            } else if retain_aac || tail_end(split, end).is_none() {
+                // With no following part, retaining this unit in the
+                // picture part would overlap the next run's first unit.
+                split = index;
             }
         }
-        lost |= !retain_aac && tail.is_none() && audio_end.is_some_and(|a| a > end);
+        let can_append = split < units && end - part.start_dts >= timing.cut && end < segment_limit;
+        let tail = tail_end(split, end);
         let total = segment
             .bytes
             .checked_add(segment.audio_bytes)
@@ -2577,12 +2594,6 @@ impl Muxer {
         if let Some(segment) = self.next_segment.as_mut() {
             segment.bytes += cur.data.len();
         }
-        if let Some(index) = omit
-            && let Some(part) = self.part.as_mut()
-        {
-            part.audio.remove(index);
-            part.audio_times.remove(index);
-        }
         let frame = Frame {
             dts: cur.dts,
             next_dts: end,
@@ -2590,16 +2601,16 @@ impl Muxer {
             sync: cur.sync,
             data: cur.data,
         };
-        self.place_video(frame, true)?;
-        if retain_aac {
-            let end = self.seal_aac_tail(end, segment_limit, timing)?;
-            lost |= self.part.as_ref().is_some_and(|p| !p.audio.is_empty());
-            return Ok((end, lost));
+        self.place_video_with_audio(frame, true, Some(split))?;
+        if can_append {
+            if retain_aac {
+                end = self.seal_aac_tail(end, segment_limit, timing)?;
+            } else if let Some(tail) = tail {
+                self.rotate_prefix(tail, tail, units - split)?;
+                end = tail;
+            }
         }
-        if let Some(tail) = tail {
-            self.rotate_part(tail, tail)?;
-            return Ok((tail, lost));
-        }
+        lost |= self.part.as_ref().is_some_and(|p| !p.audio.is_empty());
         Ok((end, lost))
     }
 
@@ -2632,11 +2643,15 @@ impl Muxer {
             let Some(&(at, mut next)) = part.audio_times.first() else {
                 break;
             };
-            if at < end || at - end > maximum_lead {
+            let rounded_start = i64::try_from(next)
+                .ok()
+                .and_then(|n| self.audio_ticks_up(n));
+            if (at < end && rounded_start != Some(end)) || at - end > maximum_lead {
                 break;
             }
             let deadline = end.saturating_add(timing.target).min(limit);
             let mut cut = end;
+            let mut count = 0;
             for (index, (&(_, base), sample)) in
                 part.audio_times.iter().zip(&part.audio).enumerate()
             {
@@ -2644,23 +2659,22 @@ impl Muxer {
                     break;
                 }
                 next = base.saturating_add(u64::from(sample.duration));
-                let boundary = match part.audio_times.get(index + 1) {
-                    Some(&(at, following)) if following == next => Some(at),
-                    _ => i64::try_from(next)
-                        .ok()
-                        .and_then(|n| self.audio_ticks_up(n)),
-                };
+                // The next wire timestamp is rounded down. The next
+                // unit might not seal, so close after this exact sample.
+                let boundary = i64::try_from(next)
+                    .ok()
+                    .and_then(|n| self.audio_ticks_up(n));
                 let Some(at) = boundary.filter(|&at| at > cut && at <= deadline) else {
                     break;
                 };
                 cut = at;
+                count = index + 1;
             }
             if cut == end {
                 break;
             }
             let last = cut - end < timing.cut;
-            self.part.as_mut().expect("AAC tail").independent = true;
-            self.rotate_part(cut, cut)?;
+            self.rotate_prefix(cut, cut, count)?;
             end = cut;
             if last {
                 break;
@@ -2923,6 +2937,15 @@ impl Muxer {
     /// the part run long exceeds `PART-TARGET`, and closing the part before
     /// the frame leaves it under 85%.
     fn place_video(&mut self, f: Frame, ends_segment: bool) -> Result<bool, MuxError> {
+        self.place_video_with_audio(f, ends_segment, None)
+    }
+
+    fn place_video_with_audio(
+        &mut self,
+        f: Frame,
+        ends_segment: bool,
+        audio_count: Option<usize>,
+    ) -> Result<bool, MuxError> {
         let (Some(t), Some(part)) = (self.timing, self.part.as_mut()) else {
             return Ok(false);
         };
@@ -2954,7 +2977,11 @@ impl Muxer {
             data: f.data,
         });
         if ends_segment || duration < full || end - start >= t.cut {
-            self.rotate_part(end, f.next_dts)?;
+            if let Some(count) = audio_count {
+                self.rotate_prefix(end, f.next_dts, count)?;
+            } else {
+                self.rotate_part(end, f.next_dts)?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -3788,20 +3815,41 @@ impl Muxer {
     /// (later than `end_dts` only after a clamped frame). Audio that starts
     /// at or after the end moves to the next part.
     fn rotate_part(&mut self, end_dts: i64, next_start: i64) -> Result<(), MuxError> {
+        let Some(part) = self.part.as_ref() else {
+            return Ok(());
+        };
+        let split = part
+            .audio_times
+            .iter()
+            .position(|&(at, _)| at >= end_dts)
+            .unwrap_or(part.audio.len());
+        self.rotate_prefix(end_dts, next_start, split)
+    }
+
+    /// Seal an exact audio prefix. The next timestamp can round down
+    /// inside this cut even though it belongs to the following part.
+    fn rotate_prefix(
+        &mut self,
+        end_dts: i64,
+        next_start: i64,
+        split: usize,
+    ) -> Result<(), MuxError> {
         let Some(mut part) = self.part.take() else {
             return Ok(());
         };
+        if part.video.is_empty() {
+            if split == 0 {
+                self.part = Some(part);
+                return Err(MuxError::InvalidTracks);
+            }
+            part.independent = true;
+        }
         if let Some(late) = self.late_audio.as_mut()
             && part.start_dts >= late.keyframe
         {
             // The new run's first part: late audio has no later place.
             late.closed = true;
         }
-        let split = part
-            .audio_times
-            .iter()
-            .position(|&(at, _)| at >= end_dts)
-            .unwrap_or(part.audio.len());
         // What is kept past the window is charged to the retention pool,
         // not the live budget, so it cannot refuse this part.
         let (data, charge) = fmp4::encode_part_charged(
@@ -6395,6 +6443,124 @@ pub(crate) mod tests {
                 resume_input_pts - cut.pts_90khz as i64,
                 VIDEO_TIMESCALE
             )),
+        );
+    }
+
+    #[test]
+    fn terminal_transport_cut_never_leaves_a_short_picture_part_inside_a_segment() {
+        let now = SystemTime::UNIX_EPOCH;
+        for (at, keep) in [(312_990, 1), (313_005, 0)] {
+            let mut m = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
+            for i in 0..=103 {
+                m.push_video(
+                    i * 3000,
+                    i * 3000,
+                    i == 0 || i == 30,
+                    Bytes::from_static(b"v"),
+                    now,
+                )
+                .expect("video");
+            }
+            assert_eq!(m.part.as_ref().expect("open").start_dts, 306_000);
+            // At the segment deadline the first AU either fits exactly
+            // or exceeds the available space. The next one never fits.
+            for pts in [at, at + 1920] {
+                m.push_audio(pts, Bytes::from_static(b"aac")).expect("AAC");
+            }
+            m.hold_next_gap();
+            let update = m.interrupt(now);
+            assert!(update.segment && update.media_loss);
+            assert_eq!(m.audio_units(), (keep, 0));
+            crate::playlist::RuleCheck::default()
+                .check(&crate::playlist::media(&m, "p"))
+                .expect("no short interior picture part");
+            let segment = m.segment(LEADING_GAPS + 1).expect("held segment");
+            assert_eq!(ticks_of(segment.duration), 224_910);
+            let last = segment.parts.last().expect("held part");
+            assert!(track_run(last, VIDEO_TRACK).is_some());
+        }
+    }
+
+    #[test]
+    fn a_single_tick_of_audio_beyond_the_part_limit_has_a_recordable_tail() {
+        let now = SystemTime::UNIX_EPOCH;
+        let config = AacConfig {
+            sample_rate: 44_100,
+            sample_rate_index: 4,
+            ..aac()
+        };
+        let cfg = MuxerConfig {
+            part_min: Duration::from_millis(196),
+            ..MuxerConfig::default()
+        };
+        let mut m = Muxer::new(cfg, video(), Some(config));
+        // Learn a 229 ms target and switch to 30 fps at the second IDR.
+        for i in 0..54 {
+            let dts = if i < 30 { i * 2940 } else { i * 3000 };
+            m.push_video(dts, dts, i == 0 || i == 30, Bytes::from_static(b"v"), now)
+                .expect("video");
+        }
+        let limit = m.part.as_ref().expect("open").start_dts + m.timing.expect("timing").target;
+        assert_eq!(limit, 164_610);
+        let pts = m.audio_ticks_up(79_635).expect("AAC timestamp");
+        m.push_audio(pts, Bytes::from_static(b"aac")).expect("AAC");
+        let update = m.finish_with_aac(now);
+        assert!(update.segment && !update.media_loss);
+        let segment = m.segment(LEADING_GAPS + 1).expect("sealed segment");
+        assert_eq!(ticks_of(segment.duration) + 90_000, 164_611);
+        let tail = segment.parts.last().expect("real AAC tail");
+        assert!(tail.independent);
+        assert_eq!(m.part_tracks(tail.id), Some(TrackSet::AudioOnly));
+        let (base, length, _) = track_run(tail, AUDIO_TRACK).expect("AAC");
+        assert_eq!((base, length), (79_635, 1024));
+        fmp4::rebase_part_for_file_timed(&tail.data, Some(44_100), &mut None)
+            .expect("recordable tail");
+    }
+
+    #[test]
+    fn a_damaged_44100_tail_resumes_after_the_last_complete_sample() {
+        let now = SystemTime::UNIX_EPOCH;
+        let config = AacConfig {
+            sample_rate: 44_100,
+            sample_rate_index: 4,
+            ..aac()
+        };
+        let mut m = Muxer::new(MuxerConfig::default(), video(), Some(config));
+        for i in 0..54 {
+            m.push_video(
+                i * 3000,
+                i * 3000,
+                i == 0 || i == 30,
+                Bytes::from_static(b"v"),
+                now,
+            )
+            .expect("video");
+        }
+        // The ninth complete unit ends at 181728.57 ticks. The next
+        // timestamp is known, but the following unit is not continuous.
+        for sample in (79_831..=89_047).step_by(1024).chain([91_095]) {
+            let pts = m.audio_ticks_up(sample).expect("AAC timestamp");
+            m.push_audio(pts, Bytes::from_static(b"aac")).expect("AAC");
+        }
+        m.hold_next_gap();
+        let update = m.interrupt(now);
+        assert!(update.segment && update.media_loss);
+        assert_eq!(m.audio_units(), (9, 0));
+        let segment = m.segment(LEADING_GAPS + 1).expect("held segment");
+        let tail = segment.parts.last().expect("AAC tail");
+        let (base, length, _) = track_run(tail, AUDIO_TRACK).expect("audio");
+        assert_eq!(base + length, 89_047);
+        assert!(tail.independent);
+        assert_eq!(ticks_of(segment.duration) + 90_000, 181_729);
+        m.push_video(0, 0, true, Bytes::from_static(b"v"), now)
+            .expect("resume");
+        m.push_audio(0, Bytes::from_static(b"aac"))
+            .expect("resumed AAC");
+        assert!(!m.interrupt(now).media_loss);
+        let segment = m.segment(LEADING_GAPS + 2).expect("resumed segment");
+        assert_eq!(
+            track_run(&segment.parts[0], AUDIO_TRACK).expect("AAC").0,
+            89_047
         );
     }
 

@@ -59,12 +59,23 @@ fn packets(ing: &FlvIngest, track: u32) -> Vec<(u64, u32, u8)> {
         .check(&crate::playlist::media(m, "mixed"))
         .expect("valid closed playlist");
     let mut packets = Vec::new();
+    let mut origin = None;
     for id in 0..m.next_part_id() {
         let crate::PartLookup::Found(part) = m.part(id) else {
             panic!("missing part")
         };
         let wire = &part.data;
+        crate::fmp4::rebase_part_for_file_timed(
+            wire,
+            m.audio().map(|audio| audio.sample_rate),
+            &mut origin,
+        )
+        .expect("every published part must be recordable");
         let moof = mp4_atom::Moof::decode(&mut wire.as_ref()).expect("actual fragment");
+        assert!(!moof.traf.is_empty(), "empty fragment in part {id}");
+        if m.part_tracks(id) == Some(TrackSet::AudioOnly) {
+            assert!(part.independent, "dependent audio tail in part {id}");
+        }
         for traf in moof.traf.iter().filter(|t| t.tfhd.track_id == track) {
             let mut at = traf
                 .tfdt
@@ -241,20 +252,83 @@ fn terminal_rtmp_audio_only_sets_an_unknown_picture_duration_when_it_reaches_tha
 
 #[test]
 fn a_wire_gap_inside_the_last_part_cannot_drive_the_video_cut() {
-    let mut ing = FlvIngest::new(MuxerConfig::default());
-    setup(&mut ing, &[0x11, 0x90]);
-    send(&mut ing, 60, 90, 0);
-    // Leave an 86 ms step instead of the next 21 ms. The held audio
-    // packet is present but its source stamp is ahead of the part clock.
-    ing.audio_at(1984, &[0xaf, 1, 90], NOW).expect("late AAC");
-    ing.video(1990, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 60], NOW)
-        .expect("last picture");
-    assert!(!ing.finish(NOW).media_loss);
-    let sound = packets(&ing, AUDIO_TRACK);
-    assert_eq!(sound.len(), 91);
-    assert!(sound[90].0 < 1984 * 48);
-    let video = packets(&ing, VIDEO_TRACK);
-    assert_eq!(video[60], (1990 * 90, 23 * 90, 60));
+    for late in [1984, 2000, 2020] {
+        let mut ing = FlvIngest::new(MuxerConfig::default());
+        setup(&mut ing, &[0x11, 0x90]);
+        send(&mut ing, 60, 90, 0);
+        // The late packet is present but its wire stamp is ahead of the
+        // part clock. It must neither stretch the video nor create a tail.
+        ing.audio_at(late, &[0xaf, 1, 90], NOW).expect("late AAC");
+        ing.video(1990, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 60], NOW)
+            .expect("last picture");
+        assert!(!ing.finish(NOW).media_loss);
+        let sound = packets(&ing, AUDIO_TRACK);
+        assert_eq!(sound.len(), 91);
+        assert_eq!(sound[90], (92_128, 1024, 90));
+        let video = packets(&ing, VIDEO_TRACK);
+        assert_eq!(video[60], (1990 * 90, 23 * 90, 60), "{late} ms");
+    }
+}
+
+#[test]
+fn rtmp_aac_crossing_the_part_target_makes_a_recordable_tail() {
+    // The last open part runs from 144000 to at most 165060 ticks.
+    // Even a single tick of spill needs a real sample in the final part.
+    for (asc, units, split) in [
+        ([0x11, 0x90], 86, 85),
+        ([0x12, 0x10], 79, 78),
+        ([0x12, 0x10], 80, 79),
+        ([0x12, 0x10], 87, 79),
+    ] {
+        let cfg = MuxerConfig::default();
+        let mut first = FlvIngest::new(cfg);
+        setup(&mut first, &asc);
+        send(&mut first, 54, units, 0);
+        let update = first.finish(NOW);
+        assert!(update.segment && !update.media_loss);
+        assert_eq!(first.take_aac_receipts(), Some(u64::from(units)));
+        let audio = packets(&first, AUDIO_TRACK);
+        assert_eq!(audio.len(), units as usize);
+        for (i, &(_, _, marker)) in audio.iter().enumerate() {
+            assert_eq!(i, usize::from(marker));
+        }
+        let video = packets(&first, VIDEO_TRACK);
+        assert_eq!(video.len(), 54);
+        let muxer = first.take_muxer().expect("muxer");
+        let rate = u64::from(muxer.audio().expect("AAC").sample_rate);
+        let end = audio.last().expect("last unit").0 + 1024;
+        let tail = muxer.next_part_id() - 1;
+        assert_eq!(muxer.part_tracks(tail), Some(TrackSet::AudioOnly));
+        let cut = audio[split].0 * 90_000 / rate;
+        assert_eq!(video[53].0 + u64::from(video[53].1), cut);
+        let mut next = FlvIngest::resume(cfg, muxer);
+        setup(&mut next, &asc);
+        send(&mut next, 60, 87, 0);
+        assert!(!next.finish(NOW).media_loss);
+        assert_eq!(packets(&next, AUDIO_TRACK)[units as usize].0, end);
+    }
+}
+
+#[test]
+fn an_oversized_audio_suffix_cannot_overlap_the_next_recording() {
+    let cfg = MuxerConfig::default();
+    let asc = [0x12, 0x10];
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &asc);
+    send(&mut first, 54, 100, 0);
+    let update = first.finish(NOW);
+    assert!(update.segment && update.media_loss);
+    let audio = packets(&first, AUDIO_TRACK);
+    let last = audio.last().expect("sealed prefix");
+    let mut next = FlvIngest::resume(cfg, first.take_muxer().expect("muxer"));
+    setup(&mut next, &asc);
+    send(&mut next, 60, 87, 0);
+    assert!(!next.finish(NOW).media_loss);
+    let resumed = packets(&next, AUDIO_TRACK)[audio.len()].0;
+    assert!(
+        resumed >= last.0 + u64::from(last.1),
+        "{resumed} follows {last:?}"
+    );
 }
 
 #[test]
