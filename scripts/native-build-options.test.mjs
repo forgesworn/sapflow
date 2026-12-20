@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,realpathSync,lstatSync,symlinkSync,renameSync,existsSync,readdirSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,realpathSync,lstatSync,symlinkSync,renameSync,existsSync,readdirSync,utimesSync,chmodSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {parseNativeBuildOptions,validateNativeOutputRoot,reserveNativeOutputRoot} from './native-build-options.mjs';
@@ -80,4 +82,55 @@ test('path created after parsing is refused without deleting its contents',t=>{
   const root=fixture(t),options=parseNativeBuildOptions(root,['android','--output-root='+fresh(root)]);
   mkdirSync(options.outputRoot);writeFileSync(join(options.outputRoot,'sentinel'),'other owner');
   assert.throws(()=>reserveNativeOutputRoot(root,options.outputRoot),/fresh/);assert.equal(readFileSync(join(options.outputRoot,'sentinel'),'utf8'),'other owner');
+});
+
+const archive=(...args)=>execFileSync('python3',
+  ['-B',fileURLToPath(new URL('./native-archive.py',import.meta.url)),...args],{stdio:'pipe'});
+
+test('XCFramework slice order is stable before SwiftPM verification',t=>{
+  const sdk=join(fixture(t),'Test.xcframework'),metadata=join(sdk,'Info.plist');
+  mkdirSync(sdk);
+  const slice=id=>`<dict><key>LibraryIdentifier</key><string>${id}</string></dict>`;
+  const write=ids=>writeFileSync(metadata,`<plist version="1.0"><dict><key>AvailableLibraries</key><array>${ids.map(slice).join('')}</array></dict></plist>`);
+  write(['macos-arm64','ios-arm64']);archive('xcframework',sdk);
+  const first=readFileSync(metadata,'utf8');
+  assert.ok(first.indexOf('ios-arm64')<first.indexOf('macos-arm64'));
+  write(['ios-arm64','macos-arm64']);archive('xcframework',sdk);
+  assert.equal(readFileSync(metadata,'utf8'),first);
+  write(['ios-arm64','ios-arm64']);assert.throws(()=>archive('xcframework',sdk));
+});
+
+test('SDK ZIP and nested AAR ignore file times, host modes and creation order',t=>{
+  const root=fixture(t);
+  for(const n of [1,2]) {
+    const base=join(root,String(n)),aar=join(base,'aar'),sdk=join(base,'android');
+    mkdirSync(aar,{recursive:true});mkdirSync(sdk);
+    const names=['classes.jar','lib.so','AndroidManifest.xml'];
+    for(const name of n===1?names:names.reverse()) {
+      const file=join(aar,name);
+      writeFileSync(file,'fixture '+name);
+      chmodSync(file,n===1?0o644:0o600);
+      utimesSync(file,1_000_000_000*n,1_000_000_000*n);
+    }
+    archive('aar',aar,join(sdk,'test.aar'));
+    archive('sdk',sdk,join(base,'test.zip'));
+  }
+  for(const relative of ['android/test.aar','test.zip']) {
+    assert.deepEqual(readFileSync(join(root,'1',relative)),readFileSync(join(root,'2',relative)));
+  }
+  const sdk=join(root,'1','test.zip'),aar=join(root,'1','android','test.aar');
+  const entries=path=>execFileSync('unzip',['-Z1',path],{encoding:'utf8'}).trim().split('\n');
+  assert.deepEqual(entries(sdk),['android/','android/test.aar']);
+  assert.deepEqual(entries(aar),['AndroidManifest.xml','classes.jar','lib.so']);
+  assert.deepEqual(execFileSync('unzip',['-p',sdk,'android/test.aar']),readFileSync(aar));
+});
+
+test('native archive refuses symlinks, nested outputs and existing files',t=>{
+  const root=fixture(t),sdk=join(root,'apple'),output=join(root,'release.zip');
+  mkdirSync(sdk);writeFileSync(output,'preserve');
+  assert.throws(()=>archive('sdk',sdk,output));
+  assert.equal(readFileSync(output,'utf8'),'preserve');
+  assert.throws(()=>archive('sdk',sdk,join(sdk,'recursive.zip')));
+  symlinkSync(output,join(sdk,'link'));
+  assert.throws(()=>archive('sdk',sdk,join(root,'outside.zip')));
 });

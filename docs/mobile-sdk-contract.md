@@ -6,6 +6,42 @@ sample queues and drives a generation-fenced publishing lifecycle. It performs
 no network, file, billing, codec or background-thread operations. This is an
 implementation boundary for B0/B1/B3, not completion of those milestones.
 
+## Build and verify the native SDK archives
+
+Use Apple Silicon with Xcode, an iOS simulator runtime, ARM64 Rust targets
+for macOS, iOS and the simulator, and both requested Android Rust targets.
+The paired consumer check also needs Python 3, Node, Kotlin, JDK 21, the
+Android NDK, Android SDK 35, build tools 35.0.0 and the default Android 35
+ARM64 system image. Set `JAVA_HOME`, `ANDROID_HOME` and `ANDROID_NDK_HOME`
+for the installed tools. The following commands use the toolchains exercised
+on the Mac build host.
+
+```sh
+node --test scripts/native-build-options.test.mjs
+RUSTUP_TOOLCHAIN=stable node scripts/build-native.mjs apple
+RUSTUP_TOOLCHAIN=1.94.1 node scripts/build-native.mjs android --abis=arm64-v8a,x86_64
+shasum -a 256 target/native-packages/sapflow-{apple,android-arm64-v8a-x86_64}-*.zip
+```
+
+Each build checks an installed host consumer. Compare the digest with
+`verification.json` in the corresponding generated directory. For a second
+assembly, rerun both builds with the same sources, target cache, compiler
+versions and packaging tools. Compare both ZIP digests with the first pass.
+The SDK ZIPs and the nested Android AAR store entries in sorted order with
+fixed permissions and timestamps. The builder orders XCFramework slices by
+identifier before testing the Swift package. Repeatability assumes the same member
+bytes and compression implementation. Compiler or binary changes can
+change the archive digest.
+
+To exercise the actual ZIP contents, unpack the exact Apple and Android
+archives into a single fresh directory and run
+`python3 -B scripts/check-concert-mobile.py --packages <directory>`.
+This checks Swift and Kotlin AAC timing, programme recording checkpoints and
+buffer ownership on disposable ARM64 iOS and Android runtimes. The Android
+x86_64 libraries in this package still need separate execution testing.
+Physical phones, capture devices, signing and distribution require separate
+qualification.
+
 ## Native encoded input
 
 `media::H264Config::new(sps, pps)` accepts a single bounded raw SPS/PPS pair,
