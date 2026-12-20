@@ -249,12 +249,10 @@ pub struct Session {
     outage_deadline: Option<Instant>,
     /// The generation whose transport reported an orderly, lossless close.
     clean_close: Option<u64>,
-    /// The `unpublish` owed to the app by the generation that sent `publish`,
-    /// with that publication's callbacks. Whoever ends the publication first
-    /// takes it, its `Publication` or a stop, so it is sent once. After a
-    /// takeover it stays the replaced generation's until the new one
-    /// publishes.
-    unpublish: Option<(u64, Callbacks)>,
+    /// The last ready connection's callback scope. An attached takeover
+    /// keeps the stage live. Until the successor publishes, the predecessor's
+    /// scope is still owed one `unpublish` when that stage goes quiet.
+    unpublish: Option<Callbacks>,
 }
 
 impl Session {
@@ -366,17 +364,18 @@ impl Session {
         self.outage_deadline = None;
     }
 
-    /// `generation` sent `publish`, so it owes the app an `unpublish`.
-    pub fn owe_unpublish(&mut self, generation: u64, callbacks: Callbacks) {
-        self.unpublish = Some((generation, callbacks));
+    /// Called under the same ownership check as the accepted media.
+    pub fn publish(&mut self, path: &StreamPath, callbacks: &Callbacks) {
+        callbacks.send(path, sapflow_core::StreamEvent::Publish);
+        self.unpublish = Some(callbacks.clone());
     }
 
-    /// The `unpublish` `generation` owes, if nothing has sent it yet. A newer
-    /// generation that has published since owns the stage instead.
-    pub fn take_unpublish(&mut self, generation: u64) -> Option<Callbacks> {
-        match &self.unpublish {
-            Some((owner, _)) if *owner == generation => self.unpublish.take().map(|(_, c)| c),
-            _ => None,
+    /// Only the registry may end the current publication, after checking
+    /// ownership under map -> session. Enqueue before terminal parsing can
+    /// roll the recording or a new claim can publish. No callback IO here.
+    fn unpublish(&mut self, path: &StreamPath) {
+        if let Some(callbacks) = self.unpublish.take() {
+            callbacks.send(path, sapflow_core::StreamEvent::Unpublish);
         }
     }
 }
@@ -1554,6 +1553,7 @@ impl Registry {
         if session.generation != generation || !session.attached {
             return false;
         }
+        session.unpublish(&stream.path);
         session.attached = false;
         stream.finish_connection(&mut session);
         session.publication_permit = None;
@@ -1568,8 +1568,8 @@ impl Registry {
     }
 
     /// Retire one accepted publisher under map -> session -> media order.
-    /// Already-ended exact ownership can still send its captured Unpublish;
-    /// stale ownership must not emit callbacks or mutate a successor's grace.
+    /// A repeated or stale retirement cannot emit callbacks or mutate a
+    /// successor's grace.
     #[cfg(test)]
     pub fn retire(
         &self,
@@ -1605,6 +1605,7 @@ impl Registry {
         if absent && !closed {
             return (Retirement::Stale, None);
         }
+        session.unpublish(&stream.path);
         if !session.attached || closed {
             session.attached = false;
             session.publication_permit = None;
@@ -1665,6 +1666,7 @@ impl Registry {
         if session.generation != generation || stream.lock().closed {
             return false;
         }
+        session.unpublish(&stream.path);
         session.attached = false;
         stream.finish_connection(&mut session);
         session.publication_permit = None;
@@ -1718,9 +1720,7 @@ impl Registry {
                 } else {
                     stopped.held += 1;
                 }
-                if let Some((_, callbacks)) = session.unpublish.take() {
-                    callbacks.send(&stream.path, sapflow_core::StreamEvent::Unpublish);
-                }
+                session.unpublish(&stream.path);
                 if live {
                     // The terminal drain can start a codec epoch and roll the
                     // recording to a new, unmarked file: mark that one too (a

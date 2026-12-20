@@ -866,8 +866,7 @@ impl Publication {
                 ready_ms = self.connected.elapsed().as_millis() as u64,
                 "stream ready"
             );
-            self.callbacks.send(&self.stream.path, StreamEvent::Publish);
-            session.owe_unpublish(self.generation, self.callbacks.clone());
+            session.publish(&self.stream.path, &self.callbacks);
         }
         // A new init segment: the old recording ends here (its file is
         // finished and reported once its late audio is settled) and a new
@@ -905,6 +904,12 @@ impl Publication {
     fn report_health(&mut self) {
         let interval = self.app.config.health_interval;
         if interval.is_zero() || !self.published || self.last_health.elapsed() < interval {
+            return;
+        }
+        // Ingest released the session. A stop or takeover may already have
+        // queued its lifecycle event. Serialise this report with it too.
+        let session = self.stream.session();
+        if !self.owns(&session) {
             return;
         }
         let since_last = self.last_health.elapsed();
@@ -974,12 +979,6 @@ impl Publication {
                 tracing::info!(path = %self.stream.path.as_path(), "replaced publisher closed");
             }
             return None;
-        }
-        // Unless a stop has sent it already (Registry::stop_all). Taken
-        // first, so the session lock is not held while it is queued.
-        let owed = self.stream.session().take_unpublish(self.generation);
-        if let Some(callbacks) = owed {
-            callbacks.send(&self.stream.path, StreamEvent::Unpublish);
         }
         // The last complete AAC PES can create the first servable part only
         // at EOF. Registry decides whether to hold after draining it.
@@ -1109,6 +1108,13 @@ pub(crate) mod loss_tests {
             {
                 crate::srt::feed(publication, bytes).expect("generated fixture feed");
             }
+        }
+        pub(super) fn expect_callback(&mut self, event: &str) {
+            let item = self.callbacks.try_recv().expect("already queued callback");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            assert_eq!(body["event"], event);
+            assert_eq!(body["sessionId"], self.scope.key().session_id.as_str());
+            assert_eq!(body["connectionEpoch"], self.scope.connection_epoch());
         }
         pub async fn completion(&mut self, state: &str) -> serde_json::Value {
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1381,8 +1387,16 @@ pub(crate) mod loss_tests {
     #[tokio::test]
     async fn a_new_connection_takes_over_and_the_old_one_stays_quiet() {
         let mut fixture = Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("sole App")
+            .config
+            .health_interval = Duration::from_secs(10);
         let mut old = fixture.begin();
         Fixture::feed(&mut old);
+        fixture.expect_callback("publish");
+        old.last_health -= Duration::from_secs(11);
+        old.report_health();
+        fixture.expect_callback("health");
         // A second connection with the same authority, before the first has
         // timed out, as when an encoder changes network.
         let mut new = fixture.begin();
@@ -1390,24 +1404,60 @@ pub(crate) mod loss_tests {
             crate::srt::feed(&mut old, &[0x47; 188]).map_err(|e| e.contains("newer connection")),
             Err(true)
         ));
-        let events = |fixture: &mut Fixture| {
-            let mut names = Vec::new();
-            while let Ok(item) = fixture.callbacks.try_recv() {
-                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
-                names.push(body["event"].as_str().unwrap_or_default().to_owned());
-            }
-            names
-        };
-        let before = events(&mut fixture);
+        // The same report, due after the ingest lock passed to a new
+        // generation, must no longer speak for the stage.
+        old.last_health -= Duration::from_secs(11);
+        old.report_health();
         drop(old);
-        assert!(
-            !events(&mut fixture).contains(&"unpublish".to_owned()),
-            "the replaced connection sent unpublish (before: {before:?})"
-        );
+        assert!(fixture.callbacks.is_empty(), "takeover stays live");
         Fixture::feed(&mut new);
+        fixture.expect_callback("publish");
         assert!(new.stream.session().owns_connection(new.generation));
         new.end();
+        fixture.expect_callback("unpublish");
         fixture.completion("finalised").await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_takeover_ends_the_last_ready_scope_once_even_when_held() {
+        for terminate in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut old = fixture.begin();
+            Fixture::feed(&mut old);
+            fixture.expect_callback("publish");
+            let middle = fixture.begin();
+            let mut quiet = fixture.begin();
+            quiet.grace = Duration::from_secs(60);
+            quiet.callbacks = fixture.app.callbacks.scoped(fixture_scope("a", 1, 1, 3));
+            assert!(!quiet.published);
+            assert!(fixture.callbacks.is_empty());
+            let stream = quiet.stream.clone();
+            let generation = quiet.generation;
+            let late = if terminate {
+                assert!(fixture.app.streams.terminate(&stream, generation));
+                Some(quiet)
+            } else {
+                quiet.end();
+                assert_eq!(stream.session().owner(), (generation, false));
+                assert!(fixture.app.streams.get("event-a").is_some());
+                None
+            };
+            fixture.expect_callback("unpublish");
+            drop(late);
+            drop(middle);
+            drop(old);
+            let stopped = fixture.app.streams.stop_all();
+            assert_eq!(stopped.live, 0);
+            assert_eq!(stopped.held, usize::from(!terminate));
+            let item = tokio::time::timeout(Duration::from_secs(3), fixture.callbacks.recv())
+                .await
+                .expect("bounded writer")
+                .expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            assert_eq!(body["event"], "recordSegmentComplete");
+            assert_eq!(body["recordingState"], "finalised");
+            assert!(fixture.callbacks.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1925,7 +1975,11 @@ mod publication_capacity_tests {
             Publication::begin(&fixture.app, &request("other"), SourceKind::Flv, from),
             Err(Refusal::PublisherLimit)
         ));
-        new.end();
+        fixture.expect_callback("publish");
+        let progress = new.rtmp_progress().expect("inherited receipt");
+        assert_eq!(progress.1, 64);
+        assert_eq!(new.end_rtmp(true), Some(progress));
+        fixture.expect_callback("unpublish");
         assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
         let completion = fixture.completion("incomplete").await;
         assert_eq!(completion["recordingReason"], "end-of-input-loss");
