@@ -305,6 +305,25 @@ impl Session {
         ));
     }
 
+    /// Ends the active publish with its final sealed AAC prefix. Call this
+    /// only for the authenticated owner after terminal ingest has drained.
+    /// A refusal, a client close or a repeated stop cannot produce a receipt.
+    pub fn stop_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        let State::Publishing(id) = self.state else {
+            return;
+        };
+        self.state = State::Done;
+        self.on_status(
+            id,
+            "status",
+            "NetStream.Publish.Notify",
+            &format!(
+                "Stopped publishing. SF1:{:032x}:{aac_units}",
+                u128::from_be_bytes(epoch)
+            ),
+        );
+    }
+
     fn accept_with_description(&mut self, description: &str) {
         let State::Pending(id) = self.state else {
             return;
@@ -846,6 +865,49 @@ pub(crate) mod tests {
         refused.refuse_publish("NetStream.Publish.Denied", "refused");
         refused.accept_publish_with_progress(epoch, 1);
         assert!(!refused.take_output().windows(4).any(|b| b == b"SF1:"));
+    }
+
+    #[test]
+    fn stop_receipt_only_once_on_the_exact_published_message_stream() {
+        let mut client = Client::new();
+        let mut sess = Session::new();
+        client.replies(&sess.take_output());
+        for command in [
+            connect("live/"),
+            vec![s("createStream"), n(2.0), Value::Null],
+            vec![s("createStream"), n(3.0), Value::Null],
+        ] {
+            sess.feed(&client.command(0, &command)).expect("setup");
+            assert!(all(&mut sess).is_empty());
+        }
+        client.replies(&sess.take_output());
+        let publish = [s("publish"), n(4.0), Value::Null, s("event-a"), s("live")];
+        sess.feed(&client.command(2, &publish)).expect("publish");
+        assert!(matches!(sess.poll(), Ok(Some(Event::Publish { .. }))));
+
+        let epoch = 0x123456789abcdef0_u128.to_be_bytes();
+        sess.stop_publish_with_progress(epoch, 1);
+        assert!(sess.take_output().is_empty(), "pending, no admission");
+        sess.accept_publish_with_progress(epoch, 1);
+        client.replies(&sess.take_output());
+        sess.stop_publish_with_progress(epoch, u64::MAX);
+        sess.stop_publish_with_progress(epoch, 1);
+        let replies = client.replies(&sess.take_output());
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].stream_id, 2);
+        let status = commands(&replies);
+        assert_eq!(status[0][0], s("onStatus"));
+        assert_eq!(status[0][3].get("level"), Some(&s("status")));
+        assert_eq!(
+            status[0][3].get("code"),
+            Some(&s("NetStream.Publish.Notify"))
+        );
+        assert_eq!(
+            status[0][3].get("description"),
+            Some(&s(
+                "Stopped publishing. SF1:0000000000000000123456789abcdef0:18446744073709551615"
+            ))
+        );
     }
 
     #[test]

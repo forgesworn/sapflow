@@ -761,6 +761,16 @@ impl Publication {
         self.stream.session().rtmp_progress(self.generation)
     }
 
+    /// Retire under the same registry lock as stop_all before checking who
+    /// ended this connection. A push that raced the stop can have failed as
+    /// superseded even though this owner is due the final receipt.
+    pub(crate) fn end_rtmp(self) -> Option<([u8; 16], u64)> {
+        let stream = self.stream.clone();
+        let generation = self.generation;
+        self.end();
+        stream.session().stopped_rtmp_progress(generation)
+    }
+
     /// Feeds media. An error means the publisher should be dropped.
     pub fn push(
         &mut self,
@@ -1100,7 +1110,7 @@ pub(crate) mod loss_tests {
     }
 
     #[tokio::test]
-    async fn error_after_epoch_mutation_preserves_only_the_prior_recording_prefix() {
+    async fn error_after_epoch_mutation_preserves_the_prior_prefix_and_rolls_the_retry() {
         let mut fixture = Fixture::new();
         let mut old = fixture.begin();
         Fixture::feed(&mut old);
@@ -1127,6 +1137,7 @@ pub(crate) mod loss_tests {
             );
         }
         let mut replacement = fixture.begin_kind(SourceKind::Flv);
+        let (identity, _) = replacement.rtmp_progress().expect("new RTMP epoch");
         let mut restarted = false;
         assert!(
             replacement
@@ -1142,7 +1153,9 @@ pub(crate) mod loss_tests {
                         let ms = (u64::from(frame) * 1024 * 1000 / 44_100) as u32;
                         restarted |= flv.audio_at(ms, &sample, now)?.restarted;
                     }
-                    Err(sapflow_hls::IngestError::InvalidAudio)
+                    // A real in-batch configuration change is refused
+                    // after the new init and its media have been accepted.
+                    flv.audio_at(2787, &[0xaf, 0, 0x11, 0x90], now)
                 })
                 .is_err()
         );
@@ -1150,7 +1163,16 @@ pub(crate) mod loss_tests {
             restarted,
             "actual muxer changed before the later batch error"
         );
+        replacement.grace = Duration::from_secs(10);
         replacement.end();
+        assert!(
+            stream
+                .session()
+                .recorder
+                .as_ref()
+                .is_some_and(Recorder::is_accepting),
+            "failed batch cannot leave the old writer permanently closed on the new epoch"
+        );
         let body = fixture.completion("incomplete").await;
         let actual = std::fs::read(body["segmentPath"].as_str().expect("prefix path"))
             .expect("synced old prefix");
@@ -1158,7 +1180,32 @@ pub(crate) mod loss_tests {
             actual, expected,
             "new-epoch samples cannot enter the old-codec file"
         );
+        assert_eq!(body["recordingReason"], "ingest-error");
+        let mut retry = fixture.begin_kind(SourceKind::Flv);
+        assert_eq!(retry.rtmp_progress(), Some((identity, 120)));
+        retry
+            .push(|source, now| {
+                let Source::Flv(flv) = source else {
+                    unreachable!()
+                };
+                flv.declare_tracks(sapflow_hls::TrackSet::AudioOnly, now)
+            })
+            .expect("same layout");
+        retry
+            .push_rtmp_audio(0, &[0xaf, 0, 0x12, 0x10])
+            .expect("same ASC");
+        for frame in 0..24u32 {
+            retry
+                .push_rtmp_audio(frame * 1_024_000 / 44_100, &[0xaf, 1, 0x5b])
+                .expect("retry");
+        }
+        retry.end();
+        let newer = fixture.completion("incomplete").await;
+        assert_ne!(body["segmentPath"], newer["segmentPath"]);
+        assert_eq!(newer["recordingReason"], "ingest-error");
+        assert_eq!(super::terminal_tests::recording_samples(&newer), 120 + 24);
         assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 2);
     }
 
     #[tokio::test]
@@ -1859,9 +1906,11 @@ mod publication_capacity_tests {
         ));
         new.end();
         assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
-        fixture.completion("finalised").await;
-        assert_eq!(fixture.scope.observations.counts().recordings_finalised, 1);
-        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 0);
+        let completion = fixture.completion("incomplete").await;
+        assert_eq!(completion["recordingReason"], "end-of-input-loss");
+        assert_eq!(super::terminal_tests::recording_samples(&completion), 64);
+        assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 1);
     }
 }
 

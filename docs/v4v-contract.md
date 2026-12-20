@@ -70,6 +70,20 @@ content-type: application/json
   before recording or delivery. The epoch conveys no publishing authority.
   A publisher must treat a missing or malformed hint, a changed epoch or
   a count outside its own retained range as unknown continuation.
+- On graceful server shutdown, the currently admitted RTMP publisher may
+  also receive a final `onStatus` on its publishing message stream, with
+  level `status`, code `NetStream.Publish.Notify` and description
+  `Stopped publishing. SF1:<epoch>:<count>`. The server seals its last AAC
+  part first. The cumulative count includes the terminal drain and
+  excludes partial tags and bytes still in flight. It has the same
+  packaging-only meaning as the start count. A stopped live recording
+  remains incomplete. Replaced and revoked owners receive no final count.
+  Delivery is best effort within the stop deadline. The server sends FIN
+  and briefly drains input without ingesting it. A publisher should close
+  promptly and trust a final count only for its own matching stream and
+  epoch within its known sent range. A missing receipt leaves the final
+  prefix unknown. The next server starts a fresh epoch and retains no
+  continuation state.
 - A stage that admits can still be refused after the app's answer, by
   sapflow's own limits. That includes a new stage when sapflow's media
   memory would be too full for it (the streams' expected windows at 80% of
@@ -348,6 +362,11 @@ stream at once, with no grace:
 
 With recording off, no `recordSegmentComplete` follows.
 
+A final RTMP receipt shares the shutdown deadline. The server allows at
+most 350 ms for all publishers together. Each socket gets up to 250 ms
+for the status, FIN and draining at most 1 MiB of trailing input. The
+recording writers and callbacks continue in parallel.
+
 sapflow waits up to 7.5 s for its files and callbacks, then exits, inside
 Docker's default 10 s stop timeout. A file still being written or a callback
 still unanswered by then (one being retried while v4v is down, say, or a
@@ -504,6 +523,14 @@ reason, so the file before such a stretch can read another code (say
 `incomplete`. A resumed file can also lack its own epoch's first seconds,
 when the roll came back after those parts had left retention; its reason
 is still `epoch-rate`.
+
+Taking over a quiet RTMP publisher that has yet to close cleanly marks
+the recording incomplete with `end-of-input-loss` unless a prior reason
+applies. Its sealed AAC count can still be exact. A rejected batch may
+already have started a new codec epoch. In that case the writer keeps
+the old file separate and continues under the new initialisation, with
+the ingest failure reflected in recording state.
+
 Receivers must handle unknown future reason codes without rendering untrusted
 provider text. Failed or unsynchronised files still produce no completion. Do not infer an old file's topology from the latest live
 session, and do not equate a finalised epoch file with a complete-show replay.

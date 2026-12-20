@@ -161,9 +161,7 @@ impl Source {
         match self {
             Self::Ts(ts) if clean_close => ts.finish_after_clean_close(now),
             Self::Ts(ts) => ts.finish(now),
-            Self::Flv(flv) => Ok(flv
-                .muxer_mut()
-                .map_or_else(Update::default, |m| m.interrupt(now))),
+            Self::Flv(flv) => Ok(flv.finish(now)),
             Self::Es(es) => Ok(es
                 .muxer_mut()
                 .map_or_else(Update::default, |m| m.interrupt(now))),
@@ -220,6 +218,9 @@ pub struct Session {
     /// follow the session through reconnects and codec changes. On entropy
     /// failure or overflow, omit the optional hint for the entire stream.
     rtmp_progress: Option<([u8; 16], u64)>,
+    /// Set only by stop_all on a live owner after the terminal drain.
+    /// The registry is now closed, so this generation cannot advance.
+    stopped_live: bool,
     /// Credit belongs to this exact attached RTMP generation, not its TCP task.
     publication_permit: Option<PublicationPermit>,
     /// All completed parts below this floor belong to the previous connection.
@@ -274,6 +275,15 @@ impl Session {
     /// Only the current admitted owner may learn this stream's progress.
     pub(crate) fn rtmp_progress(&self, generation: u64) -> Option<([u8; 16], u64)> {
         if self.owns_connection(generation) && !self.revoked {
+            self.rtmp_progress
+        } else {
+            None
+        }
+    }
+
+    /// Available after retirement only if the server stopped this owner.
+    pub(crate) fn stopped_rtmp_progress(&self, generation: u64) -> Option<([u8; 16], u64)> {
+        if self.stopped_live && self.generation == generation && !self.revoked {
             self.rtmp_progress
         } else {
             None
@@ -460,6 +470,7 @@ impl LiveStream {
                 holder: None,
                 revoked: false,
                 rtmp_progress: Session::new_progress(kind),
+                stopped_live: false,
                 publication_permit,
                 fresh_part_floor: 0,
                 recorder: None,
@@ -578,8 +589,14 @@ impl LiveStream {
             return Err(IngestError::PresentationExpired);
         }
         let update = match f(&mut st.ingest, SystemTime::now()) {
-            Ok(update) => {
-                Self::note_epoch(&mut st);
+            Ok(mut update) => {
+                // A failed batch may have changed the immutable init
+                // before returning its restart flag. Recover the roll even
+                // if the caller reaches another push before draining.
+                if Self::note_epoch(&mut st) && !update.restarted {
+                    update.restarted = true;
+                    update.media_loss = true;
+                }
                 update
             }
             Err(error) => {
@@ -606,23 +623,28 @@ impl LiveStream {
     }
 
     /// Remembers the current epoch's tracks (and keeps the one before).
-    fn note_epoch(st: &mut State) {
+    /// Reports a transition from a previously known init, including one
+    /// whose ingest update was lost to a later error in the same batch.
+    fn note_epoch(st: &mut State) -> bool {
         let Some(m) = st.ingest.muxer() else {
-            return;
+            return false;
         };
         let id = m.current_initialization_id();
         let Some(tracks) = Tracks::with_audio(m.video().cloned(), m.audio_config().copied()) else {
-            return;
+            return false;
         };
-        match st.epoch_tracks.last_mut() {
-            Some((last, current)) if *last == id => *current = tracks,
-            _ => {
-                if st.epoch_tracks.len() >= 2 {
-                    st.epoch_tracks.remove(0);
-                }
-                st.epoch_tracks.push((id, tracks));
-            }
+        if let Some((last, current)) = st.epoch_tracks.last_mut()
+            && *last == id
+        {
+            *current = tracks;
+            return false;
         }
+        let changed = !st.epoch_tracks.is_empty();
+        if st.epoch_tracks.len() >= 2 {
+            st.epoch_tracks.remove(0);
+        }
+        st.epoch_tracks.push((id, tracks));
+        changed
     }
 
     fn render(st: &mut State) -> bool {
@@ -645,7 +667,7 @@ impl LiveStream {
     /// holds the session (and registry) lock. No successor can change source or
     /// recording policy before loss attribution, codec rollover and tail feed.
     fn finish_connection(&self, session: &mut Session) {
-        let result = {
+        let (result, changed) = {
             let mut state = self.lock();
             if state.closed {
                 return;
@@ -658,7 +680,7 @@ impl LiveStream {
             if let Source::Flv(flv) = &mut state.ingest {
                 session.accepted_rtmp_aac(flv.take_aac_receipts());
             }
-            Self::note_epoch(&mut state);
+            let changed = Self::note_epoch(&mut state);
             if !trimmed_before && state.ingest.trimmed_audio_tail() {
                 tracing::info!(
                     path = %self.path.as_path(),
@@ -668,7 +690,7 @@ impl LiveStream {
             // finish can seal an accepted prefix before returning a semantic
             // error. Its immutable media still needs rendering and feeding.
             Self::render(&mut state);
-            result
+            (result, changed)
         };
         let loss = match &result {
             Ok(update) => update.media_loss,
@@ -677,9 +699,16 @@ impl LiveStream {
         if loss {
             session.mark_recording_incomplete(session.generation, IncompleteReason::EndOfInput);
         }
-        let restarted = result.is_ok_and(|update| update.restarted);
+        let reported = result.is_ok_and(|update| update.restarted);
+        let restarted = changed || reported;
         let unrecorded = self.roll_recording(session, restarted);
         if restarted {
+            if !reported {
+                // Ingest failed after an epoch switch. The outgoing file
+                // already has its reason. Mark its successor independently.
+                session
+                    .mark_recording_incomplete(session.generation, IncompleteReason::IngestError);
+            }
             if unrecorded {
                 session.mark_recording_incomplete(
                     session.generation,
@@ -1103,6 +1132,9 @@ pub struct Registry {
     retained: Arc<sapflow_core::fragment::FragmentQuota>,
     /// Set by [`Registry::stop_all`] with the map locked: no claim after it.
     stopping: AtomicBool,
+    /// Wake idle RTMP sockets once every live stream has drained. The
+    /// watch carries no payload and doubles as a count of outstanding tasks.
+    rtmp_stop: watch::Sender<()>,
     /// How long a live publisher must have sent nothing before a takeover
     /// may replace it; zero takes over at once.
     takeover_silence: Duration,
@@ -1161,6 +1193,7 @@ impl Registry {
             fragments: Arc::new(sapflow_core::fragment::FragmentQuota::new(fragment_bytes)),
             retained: Arc::new(sapflow_core::fragment::FragmentQuota::new(retained_bytes)),
             stopping: AtomicBool::new(false),
+            rtmp_stop: watch::Sender::new(()),
             takeover_silence: Duration::ZERO,
             proven_silence: PROVEN_TAKEOVER_SILENCE,
         }
@@ -1350,7 +1383,24 @@ impl Registry {
             if session.attached {
                 // Preserve accepted terminal parser input and recorder loss
                 // attribution before replacing the source under this owner.
+                // An attached RTMP socket has not retired cleanly. Its
+                // eventual EOF notice will be stale after the generation
+                // changes. Mark both sides of a possible terminal roll.
+                let interrupted_rtmp =
+                    !session.closed_cleanly() && matches!(&stream.lock().ingest, Source::Flv(_));
+                if interrupted_rtmp {
+                    session.mark_recording_incomplete(
+                        session.generation,
+                        IncompleteReason::EndOfInput,
+                    );
+                }
                 stream.finish_connection(&mut session);
+                if interrupted_rtmp {
+                    session.mark_recording_incomplete(
+                        session.generation,
+                        IncompleteReason::EndOfInput,
+                    );
+                }
                 session.attached = false;
                 tracing::info!(path = %path.as_path(), "publisher replaced by a new connection");
             }
@@ -1585,6 +1635,16 @@ impl Registry {
         true
     }
 
+    /// Subscribe before claiming a stream so a stop cannot miss its socket.
+    pub(crate) fn rtmp_stop(&self) -> watch::Receiver<()> {
+        self.rtmp_stop.subscribe()
+    }
+
+    /// The caller bounds this wait within the shared shutdown deadline.
+    pub(crate) async fn rtmp_finished(&self) {
+        self.rtmp_stop.closed().await;
+    }
+
     /// sapflow is stopping: refuses every claim from now on and ends every
     /// stream at once, with no reconnect grace, under one map lock, so no
     /// publisher can claim a path in between.
@@ -1630,10 +1690,15 @@ impl Registry {
                     // nothing.
                     stream.finish_connection(&mut session);
                     session.mark_recording_incomplete(generation, IncompleteReason::ServerStopped);
+                    // No concurrent push between the final drain and end.
+                    session.attached = false;
+                    session.stopped_live = true;
                 }
             }
             Self::end(&mut map, &stream);
         }
+        drop(map);
+        self.rtmp_stop.send_replace(());
         stopped
     }
 
@@ -2001,6 +2066,7 @@ mod grace_tests {
             holder: None,
             revoked: false,
             rtmp_progress: None,
+            stopped_live: false,
             publication_permit: None,
             fresh_part_floor: 0,
             recorder: None,

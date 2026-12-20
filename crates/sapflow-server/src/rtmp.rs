@@ -40,6 +40,12 @@ use crate::stream::{Source, SourceKind};
 /// handshake and ask to publish.
 const SETUP: Duration = Duration::from_secs(10);
 
+/// One shared window for all stop replies. A peer that keeps sending
+/// cannot hold recording or callback shutdown open past this window.
+pub(crate) const STOP_WINDOW: Duration = Duration::from_millis(350);
+const STOP_IO: Duration = Duration::from_millis(250);
+const STOP_DRAIN_BYTES: u64 = 1024 * 1024;
+
 /// How a listener learns the publisher's address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Front {
@@ -233,23 +239,31 @@ async fn connection(
         publication: None,
     };
     let mut protocol_failed = false;
+    let mut write_failed = false;
+    let mut stop = None;
     let result = loop {
         let mut finished = false;
         let mut failed = None;
         loop {
             match rtmp.poll() {
-                Ok(Some(ev)) => match conn.event(&mut rtmp, ev).await {
-                    Ok(done) => {
-                        if done {
+                Ok(Some(ev)) => {
+                    // Subscribe before admission. A stop between the claim
+                    // and the first socket read must still wake this owner.
+                    if matches!(ev, Event::Publish { .. }) {
+                        stop = Some(app.streams.rtmp_stop());
+                    }
+                    match conn.event(&mut rtmp, ev).await {
+                        Ok(false) => {}
+                        Ok(true) => {
                             finished = true;
                             break;
                         }
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                },
+                }
                 Ok(None) => break,
                 Err(e) => {
                     failed = Some(End::Protocol(e.to_string()));
@@ -264,6 +278,7 @@ async fn connection(
         if !out.is_empty()
             && let Err(e) = sock.write_all(&out).await
         {
+            write_failed = true;
             break Err(End::Io(e));
         }
         if let Some(e) = failed {
@@ -277,7 +292,17 @@ async fn connection(
         } else {
             setup_until
         };
-        match read_some(&mut sock, &mut buf, deadline).await {
+        let read = read_some(&mut sock, &mut buf, deadline);
+        let received = if let Some(stop) = &mut stop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break Ok(()),
+                received = read => received,
+            }
+        } else {
+            read.await
+        };
+        match received {
             Ok(n) => {
                 if let Some(p) = &mut conn.publication
                     && let Err(e) = p.received(n)
@@ -302,10 +327,33 @@ async fn connection(
             // prefix as complete, including when this path resumes in grace.
             p.loss_notice()
                 .mark_incomplete(IncompleteReason::EndOfInput);
+        } else {
+            p.loss_notice().mark_clean_close();
         }
-        p.end();
+        if let Some((epoch, units)) = p.end_rtmp()
+            && !write_failed
+        {
+            rtmp.stop_publish_with_progress(epoch, units);
+            let reply = rtmp.take_output();
+            if !reply.is_empty() {
+                let _ = tokio::time::timeout(STOP_IO, send_stop(&mut sock, &reply, &mut buf)).await;
+            }
+        }
     }
     result
+}
+
+/// A close with unread TCP input can reset the connection before the
+/// publisher reads its receipt. Send FIN first, then discard a bounded
+/// amount of in-flight data while waiting for the peer's close. None of
+/// these bytes re-enter the parser or advance the reported count.
+async fn send_stop(sock: &mut TcpStream, reply: &[u8], buf: &mut [u8]) -> std::io::Result<()> {
+    sock.write_all(reply).await?;
+    sock.flush().await?;
+    sock.shutdown().await?;
+    let mut tail = sock.take(STOP_DRAIN_BYTES);
+    while tail.read(buf).await? != 0 {}
+    Ok(())
 }
 
 struct Conn<'a> {
@@ -416,11 +464,14 @@ mod tests {
     // The AMF string fits entirely in one announced 4096-byte chunk.
     // Session tests decode the full command and check its status fields.
     fn progress(wire: &[u8]) -> Option<([u8; 16], u64)> {
-        const PREFIX: &[u8] = b"Started publishing. SF1:";
-        let pos = wire.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+        receipt(wire, b"Started publishing. SF1:")
+    }
+
+    fn receipt(wire: &[u8], prefix: &[u8]) -> Option<([u8; 16], u64)> {
+        let pos = wire.windows(prefix.len()).position(|w| w == prefix)?;
         assert_eq!(wire[pos - 3], 2); // AMF0 short string
         let len = usize::from(u16::from_be_bytes([wire[pos - 2], wire[pos - 1]]));
-        let body = std::str::from_utf8(&wire[pos + PREFIX.len()..pos + len]).expect("ASCII");
+        let body = std::str::from_utf8(&wire[pos + prefix.len()..pos + len]).expect("ASCII");
         let (epoch, count) = body.split_once(':').expect("epoch and count");
         assert_eq!(epoch.len(), 32);
         let epoch = u128::from_str_radix(epoch, 16).expect("hex epoch");
@@ -483,6 +534,126 @@ mod tests {
             server,
             progress(&wire).expect("admitted publisher"),
         )
+    }
+
+    async fn stop_reply(mut socket: TcpStream) -> Vec<u8> {
+        let mut wire = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            (&mut socket).take(4096).read_to_end(&mut wire),
+        )
+        .await
+        .expect("bounded stop")
+        .expect("server FIN, no reset");
+        assert!(wire.len() < 4096);
+        wire
+    }
+
+    #[tokio::test]
+    async fn server_stop_seals_the_final_aac_part_and_wakes_an_idle_tcp_publisher() {
+        let mut fixture = crate::publish::loss_tests::Fixture::new();
+        let app = fixture.app.clone();
+        let (mut socket, mut publisher, server, (epoch, initial)) =
+            open_publisher(app.clone(), TrackSet::AudioOnly).await;
+        assert_eq!(initial, 0);
+        publisher.send_aac_config(&[0x11, 0x90]).expect("ASC");
+        const UNITS: u32 = 101;
+        for frame in 0..UNITS {
+            publisher
+                .send_aac(frame * 1024 / 48, &[0x5a; 64])
+                .expect("AAC");
+        }
+        // A pong is a barrier after every complete AAC message, even if
+        // the final partial tag reaches the parser in a later TCP read.
+        let mut wire = publisher.take_output();
+        ChunkWriter::default().write(&mut wire, 2, 4, 0, 0, &[0, 6, 1, 2, 3, 4]);
+        publisher
+            .send_aac(UNITS * 1024 / 48, &[0x5b; 64])
+            .expect("tail");
+        let tail = publisher.take_output();
+        wire.extend_from_slice(&tail[..tail.len() - 1]);
+        socket.write_all(&wire).await.expect("media and ping");
+        let mut pong = [0; 18];
+        tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut pong))
+            .await
+            .expect("bounded pong")
+            .expect("pong");
+        assert_eq!(&pong[12..], &[0, 7, 1, 2, 3, 4]);
+
+        let stream = app.streams.get("event-a").expect("live publisher");
+        let generation = stream.session().owner().0;
+        let (_, sealed) = stream
+            .session()
+            .rtmp_progress(generation)
+            .expect("live receipt");
+        assert!(
+            sealed > 0 && sealed < u64::from(UNITS),
+            "open tail at {sealed}"
+        );
+        let (outcome, body, reply) = tokio::join!(
+            crate::shutdown::stop(&app, &[], Duration::from_secs(2)),
+            fixture.completion("incomplete"),
+            stop_reply(socket),
+        );
+        assert_eq!(outcome.ended.live, 1);
+        assert!(outcome.in_time);
+        assert_eq!(body["recordingReason"], "server-stopped");
+        assert_eq!(
+            crate::publish::terminal_tests::recording_samples(&body),
+            UNITS as usize
+        );
+        assert_eq!(
+            receipt(&reply, b"Stopped publishing. SF1:"),
+            Some((epoch, u64::from(UNITS)))
+        );
+        server.await.expect("RTMP task").expect("server stop");
+    }
+
+    #[tokio::test]
+    async fn server_stop_does_not_send_a_receipt_to_superseded_or_revoked_sockets() {
+        for revoke in [false, true] {
+            let mut fixture = crate::publish::loss_tests::Fixture::new();
+            Arc::get_mut(&mut fixture.app)
+                .expect("only owner")
+                .config
+                .recordings = None;
+            let app = fixture.app.clone();
+            let (old, _, first, _) = open_publisher(app.clone(), TrackSet::AudioOnly).await;
+            let (current, _, second, progress) =
+                open_publisher(app.clone(), TrackSet::AudioOnly).await;
+            if revoke {
+                let stream = app.streams.get("event-a").expect("live");
+                let generation = stream.session().owner().0;
+                assert!(app.streams.revoke(&stream, generation));
+            }
+            let (outcome, stale, latest) = tokio::join!(
+                crate::shutdown::stop(&app, &[], Duration::from_secs(2)),
+                stop_reply(old),
+                stop_reply(current),
+            );
+            assert_eq!(outcome.ended.live, 1);
+            assert!(stale.is_empty(), "old socket");
+            assert_eq!(
+                receipt(&latest, b"Stopped publishing. SF1:"),
+                (!revoke).then_some(progress)
+            );
+            first.await.expect("stale task").expect("server stop");
+            second.await.expect("current task").expect("server stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_push_after_server_stop_does_not_lose_or_advance_the_final_receipt() {
+        let mut fixture = crate::publish::loss_tests::Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("only owner")
+            .config
+            .recordings = None;
+        let mut publisher = fixture.begin_kind(SourceKind::Flv);
+        let receipt = publisher.rtmp_progress().expect("owner");
+        assert_eq!(fixture.app.streams.stop_all().live, 1);
+        assert!(publisher.push_rtmp_audio(0, &[0xaf, 1, 8]).is_err());
+        assert_eq!(publisher.end_rtmp(), Some(receipt));
     }
 
     #[tokio::test]

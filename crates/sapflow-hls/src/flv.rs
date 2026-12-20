@@ -266,6 +266,28 @@ impl FlvIngest {
             .map_or_else(|| Bytes::copy_from_slice(body), |m| m.copy_sample(body))
     }
 
+    /// Terminal drain for this RTMP connection. Call before taking the
+    /// final receipt and moving the muxer into a new [`Self::resume`].
+    pub fn finish(&mut self, now: SystemTime) -> Update {
+        let Some(muxer) = self.es.muxer_mut() else {
+            return Update::default();
+        };
+        let (sealed, staged) = muxer.audio_units();
+        let update = muxer.interrupt(now);
+        // A break waiting for an IDR can strand the final held packet.
+        // Only a known, single unsealed suffix may be retried. A hole,
+        // unknown count, earlier loss or later sealed packet stays unsafe.
+        if update.media_loss
+            && staged == 1
+            && muxer.audio_units() == (sealed, 0)
+            && self.lead.is_empty()
+            && self.offered.and_then(|n| n.checked_sub(1)) == Some(sealed)
+        {
+            self.offered = Some(sealed);
+        }
+        update
+    }
+
     /// Newly sealed AAC access units, excluding configuration and any
     /// provisional tail. Drain after each successful tag and after the
     /// muxer's final interrupt, before taking it for the next connection.

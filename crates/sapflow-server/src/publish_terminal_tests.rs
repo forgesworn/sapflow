@@ -514,11 +514,28 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
         stream.lock().ingest.muxer().is_none(),
         "closed epoch releases its HLS cache"
     );
-    let body = completion(&mut fixture, "incomplete").await;
+    // The terminal error hid the restart update, but a full AAC sample
+    // already belongs to the new init. Both files finish independently.
+    let first = completion(&mut fixture, "incomplete").await;
+    let second = completion(&mut fixture, "incomplete").await;
+    assert_ne!(first["recordingId"], second["recordingId"]);
+    let (body, audio) = if first["recordingTracks"]["hasVideo"] == true {
+        (first, second)
+    } else {
+        (second, first)
+    };
     assert_eq!(
         body["recordingTracks"],
         serde_json::json!({"hasVideo": true, "hasAudio": true})
     );
+    assert_eq!(
+        audio["recordingTracks"],
+        serde_json::json!({"hasVideo": false, "hasAudio": true})
+    );
+    assert_eq!(recording_samples(&audio), 1);
+    assert_eq!(audio["recordingReason"], "ingest-error");
+    let lone = std::fs::read(audio["segmentPath"].as_str().expect("AAC file")).expect("synced AAC");
+    assert!(!lone.windows(4).any(|name| name == b"avc1"));
     let file =
         std::fs::read(body["segmentPath"].as_str().expect("old file")).expect("synced prefix");
     assert_eq!(
@@ -526,6 +543,7 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
         "do not append changed-ASC bytes to old file"
     );
     assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+    assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 2);
 }
 
 #[tokio::test]

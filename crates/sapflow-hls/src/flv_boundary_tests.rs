@@ -558,3 +558,33 @@ fn disconnect_before_a_usable_idr_cannot_credit_or_poison_the_retry() {
     assert_eq!(audio.len(), 190);
     assert_eq!(audio[95].2, 0);
 }
+
+#[test]
+fn interrupt_after_a_non_idr_break_clears_only_the_unsealable_tail() {
+    let cfg = MuxerConfig::default();
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &[0x11, 0x90]);
+    send(&mut first, 60, 95, 21);
+    let p = [0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x55];
+    first.video(5800, &p, NOW).expect("jump with no IDR");
+    let count = first.take_aac_receipts().expect("unambiguous prefix");
+    assert_eq!(count, 94);
+    assert_eq!(first.muxer().expect("first run").audio_units(), (94, 1));
+    let update = first.finish(NOW);
+    assert!(update.media_loss, "the held frame had no picture to join");
+    assert_eq!(first.muxer().expect("first").audio_units(), (94, 0));
+    assert_eq!(first.take_aac_receipts(), Some(0));
+    assert_eq!(
+        first.muxer_mut().expect("first").interrupt(NOW),
+        Update::default()
+    );
+    let mut retry = FlvIngest::resume(cfg, first.take_muxer().expect("retained"));
+    setup(&mut retry, &[0x11, 0x90]);
+    send(&mut retry, 60, 95, 21);
+    retry.muxer_mut().expect("retry").interrupt(NOW);
+    assert_eq!(retry.take_aac_receipts(), Some(95));
+    let audio = packets(&retry, AUDIO_TRACK);
+    assert_eq!(audio.len(), 94 + 95);
+    assert_eq!(audio[93].2, 93);
+    assert_eq!(audio[94].2, 0);
+}

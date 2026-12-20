@@ -1901,10 +1901,13 @@ impl Muxer {
             // Between a cut on a continuing clock and its keyframe: what
             // comes next resumes where the old run ended, as after any cut.
             // The audio carried for the keyframe's part has no part now.
-            let mut media_loss = false;
+            // A non-keyframe break closed the previous segment, but the
+            // last audio frame can still be waiting for a successor. It
+            // has no part now and belongs to the departing input clock.
+            let mut media_loss = self.pending_audio.take().is_some();
             if let Some(end) = self.cut_end.take() {
                 self.rebase_to = Some(Rebase::unknown(end));
-                media_loss = !self.carried_audio.is_empty();
+                media_loss |= !self.carried_audio.is_empty();
                 self.carried_audio.clear();
             }
             return Update {

@@ -45,9 +45,9 @@ pub struct Outcome {
 /// The listeners stop after the streams have ended: dropping the SRT
 /// listener marks its publishers' recordings `srt-listener-stopped`, which
 /// would otherwise come first. Its connections end with it, and so does an
-/// SRT handshake still being admitted, unanswered. RTMP connections end at
-/// their next packet, refused as superseded; WHIP sessions end when the
-/// WHIP task that feeds them is aborted.
+/// SRT handshake still being admitted, unanswered. RTMP publishers wake
+/// after the terminal drain and get a short shared window to receive their
+/// last AAC receipts. WHIP sessions end when their feeding task is aborted.
 pub async fn stop(app: &App, listeners: &[AbortHandle], within: Duration) -> Outcome {
     let started = Instant::now();
     let deadline = started + within;
@@ -60,12 +60,17 @@ pub async fn stop(app: &App, listeners: &[AbortHandle], within: Duration) -> Out
         held = ended.held,
         "stopping: every stream ended; waiting for recordings and callbacks"
     );
-    let in_time = tokio::time::timeout_at(deadline, async {
-        app.recording_limits.writers_finished().await;
-        app.callbacks.drained().await;
-    })
-    .await
-    .is_ok();
+    // The receipt is best effort. Do not shorten the writer/callback
+    // deadline or serialise this wait with either of them.
+    let replies_until = deadline.min(Instant::now() + crate::rtmp::STOP_WINDOW);
+    let (finished, _) = tokio::join!(
+        tokio::time::timeout_at(deadline, async {
+            app.recording_limits.writers_finished().await;
+            app.callbacks.drained().await;
+        }),
+        tokio::time::timeout_at(replies_until, app.streams.rtmp_finished()),
+    );
+    let in_time = finished.is_ok();
     let outcome = Outcome {
         ended,
         in_time,

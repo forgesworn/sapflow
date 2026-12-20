@@ -145,6 +145,12 @@ impl Connection {
         self.session.accept_publish_with_progress(epoch, aac_units);
     }
 
+    /// Ends the current publish after a server stop, reporting only sealed AAC.
+    /// See [`Session::stop_publish_with_progress`].
+    pub fn stop_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.session.stop_publish_with_progress(epoch, aac_units);
+    }
+
     /// Refuses the publish with an `onStatus` error (`code` such as
     /// `NetStream.Publish.Denied`). The caller should then close the
     /// connection. See [`Session::refuse_publish`].
