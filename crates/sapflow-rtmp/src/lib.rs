@@ -117,6 +117,13 @@ impl Connection {
         Ok(self.session.poll()?)
     }
 
+    /// After a successful handshake and polling to `None`, would a
+    /// transport EOF truncate a chunk or partially assembled message?
+    /// After `Finished`, also check for incomplete interleaved messages.
+    pub fn unfinished_input(&self) -> bool {
+        self.session.unfinished_input()
+    }
+
     /// Bytes to send to the client, in order.
     pub fn take_output(&mut self) -> Vec<u8> {
         let mut out = std::mem::take(&mut self.out);
@@ -130,6 +137,12 @@ impl Connection {
     /// send media. See [`Session::accept_publish`].
     pub fn accept_publish(&mut self) {
         self.session.accept_publish();
+    }
+
+    /// Accepts with the stream's AAC ingest progress after authorisation.
+    /// See [`Session::accept_publish_with_progress`].
+    pub fn accept_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.session.accept_publish_with_progress(epoch, aac_units);
     }
 
     /// Refuses the publish with an `onStatus` error (`code` such as

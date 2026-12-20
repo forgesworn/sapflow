@@ -216,6 +216,10 @@ pub struct Session {
     /// next claim may take over at once ([`Registry::revoke`]). Cleared only
     /// when another publisher attaches.
     revoked: bool,
+    /// One opaque epoch and sealed AAC count per admitted RTMP owner. Both
+    /// follow the session through reconnects and codec changes. On entropy
+    /// failure or overflow, omit the optional hint for the entire stream.
+    rtmp_progress: Option<([u8; 16], u64)>,
     /// Credit belongs to this exact attached RTMP generation, not its TCP task.
     publication_permit: Option<PublicationPermit>,
     /// All completed parts below this floor belong to the previous connection.
@@ -265,6 +269,30 @@ impl Session {
 
     pub fn owns_connection(&self, generation: u64) -> bool {
         self.generation == generation && self.attached
+    }
+
+    /// Only the current admitted owner may learn this stream's progress.
+    pub(crate) fn rtmp_progress(&self, generation: u64) -> Option<([u8; 16], u64)> {
+        if self.owns_connection(generation) && !self.revoked {
+            self.rtmp_progress
+        } else {
+            None
+        }
+    }
+
+    fn new_progress(kind: SourceKind) -> Option<([u8; 16], u64)> {
+        if !matches!(kind, SourceKind::Flv) {
+            return None;
+        }
+        let mut epoch = [0; 16];
+        getrandom::fill(&mut epoch).ok().map(|()| (epoch, 0))
+    }
+
+    /// A hole makes any suffix ambiguous until the next epoch.
+    pub(crate) fn accepted_rtmp_aac(&mut self, count: Option<u64>) {
+        if let Some((epoch, units)) = self.rtmp_progress {
+            self.rtmp_progress = count.and_then(|n| units.checked_add(n)).map(|n| (epoch, n));
+        }
     }
 
     /// The attached publisher sent something: a takeover waits again.
@@ -431,6 +459,7 @@ impl LiveStream {
                 last_input: Instant::now(),
                 holder: None,
                 revoked: false,
+                rtmp_progress: Session::new_progress(kind),
                 publication_permit,
                 fresh_part_floor: 0,
                 recorder: None,
@@ -626,6 +655,9 @@ impl LiveStream {
             let result = state
                 .ingest
                 .finish(SystemTime::now(), session.closed_cleanly());
+            if let Source::Flv(flv) = &mut state.ingest {
+                session.accepted_rtmp_aac(flv.take_aac_receipts());
+            }
             Self::note_epoch(&mut state);
             if !trimmed_before && state.ingest.trimmed_audio_tail() {
                 tracing::info!(
@@ -1336,10 +1368,12 @@ impl Registry {
                 session.generation += 1;
                 session.attached = true;
                 session.last_input = Instant::now();
-                session.holder = None;
+                let previous_holder = session.holder.take();
+                let revoked = session.revoked;
                 session.revoked = false;
                 session.publication_permit = publication_permit;
                 let mut st = stream.lock();
+                let was_rtmp = matches!(st.ingest, Source::Flv(_));
                 let muxer = st.ingest.take_muxer();
                 // detach() held the same map/session locks while interrupting
                 // the old run. Its final pending part is already below this
@@ -1348,6 +1382,14 @@ impl Registry {
                 st.ingest = Source::resume(kind, stream.cfg, muxer, &self.budget());
                 drop(st);
                 configure(&mut session, Claim::Resumed);
+                let same_owner = match (previous_holder, &session.holder) {
+                    (Some(old), Some(new)) => old.same_request(new),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if revoked || !same_owner || !was_rtmp || !matches!(kind, SourceKind::Flv) {
+                    session.rtmp_progress = Session::new_progress(kind);
+                }
                 return Ok((stream.clone(), session.generation, Claim::Resumed));
             }
         }
@@ -1958,6 +2000,7 @@ mod grace_tests {
             last_input: Instant::now(),
             holder: None,
             revoked: false,
+            rtmp_progress: None,
             publication_permit: None,
             fresh_part_floor: 0,
             recorder: None,
@@ -2081,6 +2124,32 @@ mod publication_capacity_tests {
         ));
         assert!(registry.terminate(&new, generation));
         assert_eq!(registry.active_rtmp_publishers(), 0);
+    }
+
+    #[test]
+    fn progress_only_follows_the_same_unrevoked_rtmp_publisher() {
+        for via in [None, Some(SourceKind::Ts), Some(SourceKind::Es)] {
+            let registry = Registry::default().with_takeover_silence(Duration::ZERO);
+            let join = |kind| attach(&registry, 1, "progress", kind).expect("admitted owner");
+            let (old, g, _) = join(SourceKind::Flv);
+            let epoch = old.session().rtmp_progress(g).expect("RTMP receipt").0;
+            old.session().accepted_rtmp_aac(Some(31));
+            if let Some(kind) = via {
+                let (other, generation, _) = join(kind);
+                assert!(other.session().rtmp_progress(generation).is_none());
+            } else {
+                assert!(registry.revoke(&old, g));
+            }
+            assert_eq!(old.session().rtmp_progress(g), None);
+            let (current, g, _) = join(SourceKind::Flv);
+            let (next, count) = current.session().rtmp_progress(g).expect("RTMP receipt");
+            assert_ne!(next, epoch);
+            assert_eq!(count, 0);
+            current.session().accepted_rtmp_aac(None);
+            current.session().accepted_rtmp_aac(Some(10));
+            let (again, g, _) = join(SourceKind::Flv);
+            assert_eq!(again.session().rtmp_progress(g), None);
+        }
     }
 
     #[test]

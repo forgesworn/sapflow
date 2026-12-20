@@ -296,6 +296,12 @@ async fn connection(
         // reaches ingest. Its already accepted recording prefix is incomplete.
         if protocol_failed || matches!(result, Err(End::Protocol(_))) {
             p.loss_notice().mark_incomplete(IncompleteReason::Protocol);
+        } else if result.is_err() || rtmp.unfinished_input() {
+            // An idle peer or a FIN at a tag boundary still lacks a close.
+            // Preserve every complete message, but never label a truncated
+            // prefix as complete, including when this path resumes in grace.
+            p.loss_notice()
+                .mark_incomplete(IncompleteReason::EndOfInput);
         }
         p.end();
     }
@@ -325,8 +331,12 @@ impl Conn<'_> {
                 };
                 match begun {
                     Ok(p) => {
+                        if let Some((epoch, units)) = p.rtmp_progress() {
+                            rtmp.accept_publish_with_progress(epoch, units);
+                        } else {
+                            rtmp.accept_publish();
+                        }
                         self.publication = Some(p);
-                        rtmp.accept_publish();
                         Ok(false)
                     }
                     Err(r) => {
@@ -385,11 +395,8 @@ impl Conn<'_> {
             }
             Event::Audio { timestamp, data } => {
                 if let Some(p) = &mut self.publication {
-                    p.push(|src, now| match src {
-                        Source::Flv(f) => f.audio_at(timestamp, &data, now),
-                        Source::Ts(_) | Source::Es(_) => Ok(Default::default()),
-                    })
-                    .map_err(|e| End::Protocol(e.to_string()))?;
+                    p.push_rtmp_audio(timestamp, &data)
+                        .map_err(|e| End::Protocol(e.to_string()))?;
                 }
                 Ok(false)
             }
@@ -406,50 +413,93 @@ mod tests {
     use sapflow_rtmp::chunk::ChunkWriter;
     use sapflow_rtmp::client::{Publisher, PublisherConfig, PublisherState};
 
+    // The AMF string fits entirely in one announced 4096-byte chunk.
+    // Session tests decode the full command and check its status fields.
+    fn progress(wire: &[u8]) -> Option<([u8; 16], u64)> {
+        const PREFIX: &[u8] = b"Started publishing. SF1:";
+        let pos = wire.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+        assert_eq!(wire[pos - 3], 2); // AMF0 short string
+        let len = usize::from(u16::from_be_bytes([wire[pos - 2], wire[pos - 1]]));
+        let body = std::str::from_utf8(&wire[pos + PREFIX.len()..pos + len]).expect("ASCII");
+        let (epoch, count) = body.split_once(':').expect("epoch and count");
+        assert_eq!(epoch.len(), 32);
+        let epoch = u128::from_str_radix(epoch, 16).expect("hex epoch");
+        let count = count.parse::<u64>().expect("decimal count");
+        assert_eq!(body, format!("{epoch:032x}:{count}"));
+        Some((epoch.to_be_bytes(), count))
+    }
+
+    async fn open_publisher(
+        app: Arc<App>,
+        tracks: TrackSet,
+    ) -> (
+        TcpStream,
+        Publisher,
+        tokio::task::JoinHandle<Result<(), End>>,
+        ([u8; 16], u64),
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("owned loopback listener");
+        let address = listener.local_addr().expect("owned address");
+        let mut socket = TcpStream::connect(address).await.expect("connect fixture");
+        let (server, peer) = listener.accept().await.expect("accept fixture");
+        drop(listener);
+        let server = tokio::spawn(async move {
+            connection(&app, server, peer.ip(), &[], Instant::now() + SETUP).await
+        });
+        let mut publisher = Publisher::new(
+            PublisherConfig::new(
+                "live".into(),
+                "event-a".into(),
+                "rtmp://localhost/live".into(),
+            ),
+            1,
+            0,
+        )
+        .expect("bounded publisher");
+        publisher.declare_tracks(tracks).expect("explicit topology");
+        let started = Instant::now();
+        let mut bytes = [0; 16 * 1024];
+        let mut wire = Vec::new();
+        while publisher.state() != PublisherState::Publishing {
+            socket
+                .write_all(&publisher.take_output())
+                .await
+                .expect("setup write");
+            let count = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut bytes))
+                .await
+                .expect("bounded setup read")
+                .expect("setup read");
+            assert!(count > 0);
+            wire.extend_from_slice(&bytes[..count]);
+            publisher
+                .feed(&bytes[..count], started.elapsed().as_millis() as u64)
+                .expect("actual production handshake");
+        }
+        (
+            socket,
+            publisher,
+            server,
+            progress(&wire).expect("admitted publisher"),
+        )
+    }
+
     #[tokio::test]
     async fn protocol_rejection_after_accepted_audio_preserves_an_incomplete_prefix() {
-        for ending in ["finished", "partial-topology", "forbidden-video"] {
+        for ending in [
+            "finished",
+            "partial-topology",
+            "forbidden-video",
+            "cut-boundary",
+            "cut-chunk",
+            "cut-message",
+            "cut-interleaved",
+        ] {
             let mut fixture = crate::publish::loss_tests::Fixture::new();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("owned loopback listener");
-            let address = listener.local_addr().expect("owned address");
-            let mut socket = TcpStream::connect(address).await.expect("connect fixture");
-            let (server, peer) = listener.accept().await.expect("accept fixture");
-            drop(listener);
-            let app = fixture.app.clone();
-            let server = tokio::spawn(async move {
-                connection(&app, server, peer.ip(), &[], Instant::now() + SETUP).await
-            });
-            let mut publisher = Publisher::new(
-                PublisherConfig::new(
-                    "live".into(),
-                    "event-a".into(),
-                    "rtmp://localhost/live".into(),
-                ),
-                1,
-                0,
-            )
-            .expect("bounded publisher");
-            publisher
-                .declare_tracks(TrackSet::AudioOnly)
-                .expect("AAC topology");
-            let started = Instant::now();
-            let mut bytes = [0; 16 * 1024];
-            while publisher.state() != PublisherState::Publishing {
-                socket
-                    .write_all(&publisher.take_output())
-                    .await
-                    .expect("setup write");
-                let count = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut bytes))
-                    .await
-                    .expect("bounded setup read")
-                    .expect("setup read");
-                assert!(count > 0);
-                publisher
-                    .feed(&bytes[..count], started.elapsed().as_millis() as u64)
-                    .expect("actual production handshake");
-            }
+            let (mut socket, mut publisher, server, (_, units)) =
+                open_publisher(fixture.app.clone(), TrackSet::AudioOnly).await;
+            assert_eq!(units, 0);
             publisher
                 .send_aac_config(&[0x11, 0x88])
                 .expect("48 kHz mono ASC");
@@ -473,6 +523,31 @@ mod tests {
                         .write_all(&publisher.take_output())
                         .await
                         .expect("finish write");
+                }
+                "cut-boundary" => socket.shutdown().await.expect("FIN"),
+                "cut-chunk" | "cut-message" | "cut-interleaved" => {
+                    // A partial chunk leaves unread bytes. A whole first
+                    // chunk of a longer message leaves only reassembly state.
+                    let size = if ending == "cut-chunk" { 64 } else { 16_384 };
+                    publisher.send_aac(2560, &vec![0x5a; size]).expect("tail");
+                    let wire = publisher.take_output();
+                    let end = if ending == "cut-chunk" {
+                        wire.len() - 1
+                    } else {
+                        // One full format-0 header and the first chunk.
+                        wire.iter()
+                            .position(|&b| b == 0xc4)
+                            .expect("first continuation header")
+                    };
+                    socket.write_all(&wire[..end]).await.expect("partial tag");
+                    if ending == "cut-interleaved" {
+                        publisher.finish().expect("close on command channel");
+                        socket
+                            .write_all(&publisher.take_output())
+                            .await
+                            .expect("close");
+                    }
+                    socket.shutdown().await.expect("FIN");
                 }
                 _ => {
                     let mut bad = Vec::new();
@@ -502,12 +577,163 @@ mod tests {
             if ending == "finished" {
                 assert!(result.is_ok());
                 fixture.completion("finalised").await;
+            } else if ending.starts_with("cut-") {
+                if ending == "cut-interleaved" {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(End::Io(_))));
+                }
+                let body = fixture.completion("incomplete").await;
+                assert_eq!(body["recordingReason"], "end-of-input-loss");
+                assert_eq!(
+                    crate::publish::terminal_tests::recording_samples(&body),
+                    120
+                );
             } else {
                 assert!(matches!(result, Err(End::Protocol(_))));
                 fixture.completion("incomplete").await;
                 assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rtmp_grace_preserves_every_whole_aac_tag_through_fallback_and_restore() {
+        use crate::publish::{loss_tests::Fixture, terminal_tests::recording_samples};
+        // Generated SPS/PPS from the muxer fixture. The sample bodies carry
+        // distinct markers for byte identity, not a claim of codec decoding.
+        const AVCC: &[u8] = &[
+            1, 0x4d, 0x40, 0x0d, 0xff, 0xe1, 0, 25, 0x67, 0x4d, 0x40, 0x0d, 0xec, 0xa0, 0xa0, 0xcf,
+            0xcf, 0x80, 0x88, 0, 0, 3, 0, 8, 0, 0, 3, 1, 0xe0, 0x78, 0xa1, 0x4c, 0xb0, 1, 0, 4,
+            0x68, 0xef, 0xbc, 0x80,
+        ];
+        let mut fixture = Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("only owner")
+            .config
+            .reconnect_grace = Duration::from_secs(30);
+        let mut completions = Vec::new();
+        let mut stream_epoch = None;
+        let mut total = 0;
+        for (epoch, tracks, lead, count) in [
+            (0u8, TrackSet::AudioVideo, 21, 95u32),
+            (1, TrackSet::AudioVideo, 21, 95),
+            (2, TrackSet::AudioOnly, 0, 47),
+            (3, TrackSet::AudioOnly, 0, 47),
+            (4, TrackSet::AudioVideo, 140, 100),
+            (5, TrackSet::AudioVideo, 21, 95),
+        ] {
+            let (mut socket, mut publisher, server, (identity, units)) =
+                open_publisher(fixture.app.clone(), tracks).await;
+            assert_eq!(identity, *stream_epoch.get_or_insert(identity));
+            assert_eq!(units, total, "count only previous complete AAC tags");
+            total += u64::from(count);
+            publisher
+                .send_aac_config(&[0x11, 0x90])
+                .expect("AAC stereo");
+            if tracks.has_video() {
+                publisher.send_avc_config(AVCC).expect("AVC config");
+            }
+            let mut audio = 0;
+            let mut video = 0;
+            let pictures = if tracks.has_video() { 60 } else { 0 };
+            while audio < count || video < pictures {
+                let audio_ms = audio * 1_024_000 / 48_000;
+                let video_ms = lead + (video * 1000 + 15) / 30;
+                if audio < count && (video == pictures || audio_ms < video_ms) {
+                    let mut marker = [0x5a; 64];
+                    marker[..4].copy_from_slice(b"SFAA");
+                    marker[4] = epoch;
+                    marker[5] = audio as u8;
+                    publisher.send_aac(audio_ms, &marker).expect("AAC");
+                    audio += 1;
+                } else {
+                    let idr = video % 30 == 0;
+                    let nal = if idr { 0x65 } else { 0x41 };
+                    publisher
+                        .send_avc(video_ms, 0, idr, &[0, 0, 0, 2, nal, video as u8])
+                        .expect("AVC");
+                    video += 1;
+                }
+            }
+            if epoch == 0 {
+                // Abrupt EOF halfway through the next AAC message.
+                publisher.send_aac(2026, &[0x5a; 64]).expect("cut AAC");
+            } else {
+                publisher.finish().expect("normal finish");
+            }
+            let mut wire = publisher.take_output();
+            if epoch == 0 {
+                wire.truncate(wire.len() - 32);
+            }
+            socket.write_all(&wire).await.expect("send");
+            socket.shutdown().await.expect("EOF");
+            let result = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("bounded exit")
+                .expect("RTMP task");
+            assert_eq!(result.is_ok(), epoch != 0);
+            if epoch == 2 {
+                completions.push(fixture.completion("incomplete").await);
+            } else if epoch == 4 {
+                completions.push(fixture.completion("finalised").await);
+            }
+        }
+        let held = fixture.app.streams.get("event-a").expect("grace active");
+        let (generation, connected) = held.session().owner();
+        assert!(!connected && fixture.app.streams.expire(&held, generation));
+        completions.push(fixture.completion("finalised").await);
+        let (mut socket, mut publisher, server, (fresh, units)) =
+            open_publisher(fixture.app.clone(), TrackSet::AudioOnly).await;
+        assert_ne!(Some(fresh), stream_epoch, "expiry starts a new stream");
+        assert_eq!(units, 0);
+        publisher.finish().expect("finish empty session");
+        socket
+            .write_all(&publisher.take_output())
+            .await
+            .expect("send");
+        socket.shutdown().await.expect("EOF");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("bounded exit")
+            .expect("RTMP task")
+            .expect("normal exit");
+
+        let mut received = Vec::new();
+        // The cut uses the last retained track end of the first run.
+        // A/V starts with 2005 ms plus the final 1024/48000 s AAC frame.
+        // Audio-only uses 47 exact frames. Restored video leads the end
+        // at 140 + 1967 + 34 ms, including its final picture duration.
+        // A change of track layout starts a fresh file, without a cut at 0.
+        for (body, (count, cut, duration)) in completions.iter().zip([
+            (310, 2026, "4.053"),
+            (94, 1003, "2.005"),
+            (315, 2141, "4.167"),
+        ]) {
+            assert_eq!(body["segmentDuration"], duration);
+            assert_eq!(
+                body["recordingGaps"],
+                serde_json::json!([{"atMs": cut, "skippedMs": null}])
+            );
+            assert_eq!(recording_samples(body), count);
+            let file = std::fs::read(body["segmentPath"].as_str().expect("generated MP4"))
+                .expect("synced MP4");
+            received.extend(
+                file.windows(64)
+                    .filter(|bytes| &bytes[..4] == b"SFAA")
+                    .map(|bytes| {
+                        assert_eq!(&bytes[6..], &[0x5a; 58]);
+                        (bytes[4], bytes[5])
+                    }),
+            );
+        }
+        let expected: Vec<_> = [95u8, 95, 47, 47, 100, 95]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(epoch, n)| (0..n).map(move |i| (epoch as u8, i)))
+            .collect();
+        assert_eq!(received, expected);
+        assert_eq!(completions[0]["recordingReason"], "end-of-input-loss");
     }
 
     /// An accept error (out of file descriptors, or a connection reset
@@ -645,6 +871,7 @@ mod tests {
             if code == "NetStream.Publish.Denied")
         );
         assert!(done && refused.publication.is_none());
+        assert_eq!(progress(&wire), None);
         assert!(
             wire.windows(b"publisher limit".len())
                 .any(|s| s == b"publisher limit")
@@ -678,9 +905,18 @@ mod tests {
                 from: "127.0.0.1".parse().expect("loopback"),
                 publication: None,
             };
-            let (result, _, done) =
+            let (result, wire, done) =
                 negotiate_capacity_fixture(&mut conn, "event-one?user=encoder&pass=gig-secret")
                     .await;
+            assert_eq!(
+                progress(&wire).map(|(_, units)| units),
+                admitted.then_some(0)
+            );
+            assert!(
+                !wire
+                    .windows(b"gig-secret".len())
+                    .any(|w| w == b"gig-secret")
+            );
             assert_eq!(result.is_ok(), admitted);
             assert_eq!(conn.publication.is_some(), admitted);
             if !admitted {
@@ -732,6 +968,31 @@ mod tests {
                 .0
                 .is_ok()
         );
+        let owner = first.publication.as_mut().expect("admitted owner");
+        let (identity, initial) = owner.rtmp_progress().expect("receipt");
+        assert_eq!(initial, 0);
+        owner
+            .push(|src, now| match src {
+                Source::Flv(f) => f.declare_tracks(TrackSet::AudioOnly, now),
+                _ => unreachable!(),
+            })
+            .expect("audio only");
+        for tag in [
+            &[0xaf, 0, 0x11, 0x90][..],
+            &[0xaf, 1],
+            &[0x2f, 1, 8],
+            &[0xaf, 2, 9],
+        ] {
+            owner
+                .push_rtmp_audio(0, tag)
+                .expect("config or ignored tag");
+        }
+        assert_eq!(owner.rtmp_progress(), Some((identity, 0)));
+        owner
+            .push_rtmp_audio(0, &[0xaf, 1, 8])
+            .expect("accepted raw AAC");
+        // The first unit is still in an open part.
+        assert_eq!(owner.rtmp_progress(), Some((identity, 0)));
         // The same stream key again while the first is live: refused.
         let mut second = Conn {
             app: &fixture.app,
@@ -743,6 +1004,7 @@ mod tests {
             matches!(result, Err(sapflow_rtmp::client::ClientError::Refused(code)) if code == "NetStream.Publish.BadName")
         );
         assert!(done && second.publication.is_none());
+        assert_eq!(progress(&wire), None);
         assert!(
             wire.windows(b"already live".len())
                 .any(|bytes| bytes == b"already live")
@@ -760,13 +1022,18 @@ mod tests {
             from,
             publication: None,
         };
-        assert!(
-            negotiate_capacity_fixture(&mut third, "event-first")
-                .await
-                .0
-                .is_ok()
+        let (result, wire, _) = negotiate_capacity_fixture(&mut third, "event-first").await;
+        assert!(result.is_ok());
+        assert_eq!(progress(&wire), Some((identity, 1)));
+        assert!(owner.push_rtmp_audio(21, &[0xaf, 1, 9]).is_err());
+        assert_eq!(
+            owner.rtmp_progress(),
+            None,
+            "stale owner cannot read progress"
         );
-        third.publication.take().expect("took over").end();
+        let current = third.publication.take().expect("took over");
+        assert_eq!(current.rtmp_progress(), Some((identity, 1)));
+        current.end();
         if let Some(publication) = first.publication.take() {
             publication.end();
         }

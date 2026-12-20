@@ -55,6 +55,21 @@ content-type: application/json
   `PREDEFINED:402` (throttled, by sapflow or the app, or a limit on
   publishers or memory) or `PREDEFINED:503` (the app did not answer usably).
   RTMP refusals are `NetStream.Publish.Denied`.
+- After authorising and admitting an RTMP publisher, sapflow may return
+  `Started publishing. SF1:<epoch>:<count>` as the `description` of
+  `NetStream.Publish.Start`. The opaque epoch is 16 fresh random bytes as
+  32 lowercase hex digits per live stream. It survives a reconnect within
+  grace, including a change between A/V and audio only. Expiry, a fresh
+  stream, server restart, protocol change, revocation or changed app
+  admission starts a new epoch at zero. The unsigned
+  decimal 64-bit count acknowledges complete, nonempty raw AAC tags
+  sealed into media parts before this connection. It excludes codec
+  headers, provisional pre-keyframe audio and partial messages. If a
+  hole makes the acknowledged prefix ambiguous, the hint is suppressed.
+  This confirms packaging only. Acknowledged packets may still be lost
+  before recording or delivery. The epoch conveys no publishing authority.
+  A publisher must treat a missing or malformed hint, a changed epoch or
+  a count outside its own retained range as unknown continuation.
 - A stage that admits can still be refused after the app's answer, by
   sapflow's own limits. That includes a new stage when sapflow's media
   memory would be too full for it (the streams' expected windows at 80% of

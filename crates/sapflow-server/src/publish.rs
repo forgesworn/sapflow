@@ -756,6 +756,11 @@ impl Publication {
         }
     }
 
+    /// Authenticated RTMP publish response, before this connection's media.
+    pub(crate) fn rtmp_progress(&self) -> Option<([u8; 16], u64)> {
+        self.stream.session().rtmp_progress(self.generation)
+    }
+
     /// Feeds media. An error means the publisher should be dropped.
     pub fn push(
         &mut self,
@@ -771,6 +776,13 @@ impl Publication {
                 .map_err(|_| PushError::Revoked)?,
             None => self.push_open(f),
         }
+    }
+
+    pub(crate) fn push_rtmp_audio(&mut self, timestamp: u32, data: &[u8]) -> Result<(), PushError> {
+        self.push(|src, now| match src {
+            Source::Flv(f) => f.audio_at(timestamp, data, now),
+            Source::Ts(_) | Source::Es(_) => Ok(Default::default()),
+        })
     }
 
     /// Whether this connection still owns its stream.
@@ -799,6 +811,11 @@ impl Publication {
             let before = source.dropped_packets();
             let result = f(source, now);
             discarded = source.dropped_packets() != before;
+            // Video can seal audio too. Take only the muxer's confirmed
+            // prefix, under the same generation lock as the ingest.
+            if let Source::Flv(flv) = source {
+                session.accepted_rtmp_aac(flv.take_aac_receipts());
+            }
             result
         });
         if discarded {

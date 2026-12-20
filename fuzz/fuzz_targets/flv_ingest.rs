@@ -30,6 +30,17 @@ fuzz_target!(|data: &[u8]| {
     let declarations = data.starts_with(b"TRKS");
     let mut rest = if declarations { &data[4..] } else { data };
     let mut rules = playlist::RuleCheck::default();
+    let mut offered = 0u64;
+    let mut confirmed = Some(0u64);
+    let mut account = |ing: &mut FlvIngest, offered| match ing.take_aac_receipts() {
+        Some(n) => {
+            let total = confirmed.expect("an ambiguous prefix cannot regain a receipt") + n;
+            assert!(total <= offered);
+            confirmed = Some(total);
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+        }
+        None => confirmed = None,
+    };
     // Each record: kind (1), timestamp (4), length (2), body.
     while rest.len() >= 7 {
         let kind = rest[0];
@@ -50,6 +61,9 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             1 => {
+                if matches!(body, [head, 1, _, ..] if head >> 4 == 10) {
+                    offered += 1;
+                }
                 if ing
                     .audio_at(ms, body, std::time::SystemTime::UNIX_EPOCH)
                     .is_err()
@@ -72,6 +86,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+        account(&mut ing, offered);
         if let Some(muxer) = ing.muxer().filter(|muxer| muxer.has_content()) {
             let rendered = playlist::media(muxer, "p");
             if let Err(error) = rules.check_with_byte_cap(&rendered, muxer.window_byte_capped()) {
@@ -88,6 +103,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    account(&mut ing, offered);
     if let Some((quota, maximum)) = quota {
         assert!(quota.used() <= maximum);
         drop(ing);

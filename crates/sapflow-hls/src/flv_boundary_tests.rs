@@ -16,6 +16,10 @@ fn setup(ing: &mut FlvIngest, asc: &[u8]) {
 }
 
 fn send(ing: &mut FlvIngest, frames: u32, audio: u32, lead: u32) {
+    send_from(ing, frames, 0..audio, lead);
+}
+
+fn send_from(ing: &mut FlvIngest, frames: u32, audio: std::ops::Range<u32>, lead: u32) {
     let mut tags = Vec::new();
     for i in 0..frames {
         let nal = if i % 30 == 0 { 0x65 } else { 0x41 };
@@ -26,7 +30,7 @@ fn send(ing: &mut FlvIngest, frames: u32, audio: u32, lead: u32) {
         ));
     }
     let rate = ing.audio_config().expect("configured audio").sample_rate;
-    for i in 0..audio {
+    for i in audio {
         tags.push((i * 1_024_000 / rate, false, vec![0xaf, 1, i as u8]));
     }
     tags.sort_by_key(|tag| tag.0);
@@ -161,12 +165,10 @@ fn rtmp_reconnect_keeps_the_first_sample_at_a_fractional_audio_boundary() {
     assert_eq!(&after[..before.len()], before);
     let last = before.last().expect("last packet");
     let resumed = after[before.len()];
-    assert_eq!(
-        resumed.2, 1,
-        "drop pre-resume AAC, keep the IDR-aligned packet"
-    );
+    assert_eq!(resumed.2, 0, "retain the leading AAC packet");
+    assert_eq!(after[before.len() + 1].2, 1, "keep the IDR-aligned packet");
     assert_eq!(resumed.0, last.0 + u64::from(last.1));
-    assert_eq!(after.len(), before.len() + 87);
+    assert_eq!(after.len(), before.len() + 88);
 }
 
 #[test]
@@ -177,11 +179,12 @@ fn stale_or_oversized_audio_does_not_shift_the_video_clock() {
         let mut tag = vec![0xaf, 1];
         tag.resize(bytes + 2, 7);
         ing.audio_at(0, &tag, NOW).expect("accepted media");
-        assert_eq!(ing.lead.is_some(), bytes == MAX_LEAD_BYTES);
+        assert_eq!(!ing.lead.is_empty(), bytes == MAX_LEAD_BYTES);
         send(&mut ing, 60, 0, ms);
-        assert!(ing.lead.is_none());
+        assert!(ing.lead.is_empty());
         assert_eq!(packets(&ing, VIDEO_TRACK)[0].0, 0);
         assert!(packets(&ing, AUDIO_TRACK).is_empty());
+        assert_eq!(ing.take_aac_receipts(), None);
     }
 }
 
@@ -193,6 +196,7 @@ fn nonstandard_aac_headers_never_shift_the_first_picture() {
         send(&mut ing, 60, 95, 21);
         assert_eq!(packets(&ing, VIDEO_TRACK)[0].0, 0);
         assert_eq!(packets(&ing, AUDIO_TRACK)[0].2, 1);
+        assert_eq!(ing.take_aac_receipts(), None);
     }
 }
 
@@ -284,4 +288,273 @@ fn owned_avc_and_borrowed_avc_seal_identical_mixed_parts() {
         };
         assert_eq!(left.data, right.data);
     }
+}
+
+#[test]
+fn incomplete_rtmp_start_never_leaks_its_held_audio_or_clock_into_the_retry() {
+    let cfg = MuxerConfig::default();
+    let asc = [0x11, 0x90]; // 48 kHz stereo
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &asc);
+    send(&mut first, 15, 24, 21);
+    assert_eq!(first.take_aac_receipts(), Some(0));
+    let mut muxer = first.take_muxer().expect("unpublished muxer");
+    muxer.interrupt(NOW);
+    assert!(!muxer.has_content());
+
+    let mut retry = FlvIngest::resume(cfg, muxer);
+    setup(&mut retry, &asc);
+    send(&mut retry, 60, 95, 21);
+    retry.muxer_mut().expect("retry").interrupt(NOW);
+
+    let mut fresh = FlvIngest::new(cfg);
+    setup(&mut fresh, &asc);
+    send(&mut fresh, 60, 95, 21);
+    fresh.muxer_mut().expect("fresh").interrupt(NOW);
+    for track in [AUDIO_TRACK, VIDEO_TRACK] {
+        let got = packets(&retry, track);
+        let expected = packets(&fresh, track);
+        assert_eq!(got.len(), expected.len(), "track {track} packet count");
+        for (index, (a, b)) in got.iter().zip(expected).enumerate() {
+            assert_eq!(*a, b, "track {track} packet {index}");
+        }
+    }
+}
+
+#[test]
+fn rtmp_reconnect_preserves_aac_that_arrives_immediately_before_its_idr() {
+    let cfg = MuxerConfig::default();
+    for (lead, expected) in [(0, 2), (21, 95), (140, 100)] {
+        let asc = [0x11, 0x90]; // 48 kHz stereo
+        let mut first = FlvIngest::new(cfg);
+        setup(&mut first, &asc);
+        send(&mut first, 60, 95, 21);
+        let mut held = first.take_muxer().expect("muxer");
+        held.interrupt(NOW);
+        let mut retry = FlvIngest::resume(cfg, held);
+        setup(&mut retry, &asc);
+        // A packet at the IDR timestamp can arrive before its video tag.
+        if lead == 0 {
+            retry.audio_at(0, &[0xaf, 1, 0], NOW).expect("AAC first");
+            retry
+                .video(0, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 0], NOW)
+                .expect("IDR");
+            retry.audio_at(21, &[0xaf, 1, 1], NOW).expect("next AAC");
+            retry
+                .video(33, &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 1], NOW)
+                .expect("P");
+        } else {
+            send(&mut retry, 60, expected, lead);
+        }
+        let update = retry.muxer_mut().expect("retry").interrupt(NOW);
+        assert!(!update.media_loss);
+        let audio = packets(&retry, AUDIO_TRACK);
+        let received = &audio[95..];
+        assert_eq!(
+            received.len(),
+            expected as usize,
+            "lead {lead} ms, first received {:?}",
+            received.first()
+        );
+        for (index, &(_, _, marker)) in received.iter().enumerate() {
+            assert_eq!(usize::from(marker), index);
+        }
+        let previous = audio[94];
+        assert_eq!(received[0].0, previous.0 + u64::from(previous.1));
+        let first_video = packets(&retry, VIDEO_TRACK)[60];
+        assert_eq!(
+            first_video.0,
+            received[0].0 * 90 / 48 + u64::from(lead) * 90
+        );
+    }
+}
+
+#[test]
+fn only_a_bounded_contiguous_lead_survives_until_the_first_idr() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    setup(&mut ing, &[0x11, 0x90]);
+    for i in 0..20 {
+        ing.audio_at(i * 1_024_000 / 48_000, &[0xaf, 1, i as u8], NOW)
+            .expect("AAC");
+    }
+    assert_eq!(ing.lead.len(), MAX_LEAD_PACKETS);
+    assert_eq!(ing.take_aac_receipts(), None);
+    assert_eq!(ing.lead.front().expect("last eight").1[0], 12);
+
+    // Duplicate stamps, a missing packet and a clock reset each start over.
+    for stamp in [405, 469, 0] {
+        ing.audio_at(stamp, &[0xaf, 1, 42], NOW).expect("AAC");
+        assert_eq!(ing.lead.len(), 1);
+        ing.audio_at(stamp + 21, &[0xaf, 1, 43], NOW)
+            .expect("next AAC");
+        assert_eq!(ing.lead.len(), 2);
+    }
+    let mut tag = vec![0xaf, 1];
+    tag.resize(MAX_LEAD_BYTES + 2, 7);
+    ing.audio_at(42, &tag, NOW).expect("at byte limit");
+    assert_eq!(ing.lead.len(), 1);
+    assert_eq!(ing.lead.front().expect("full lead").1.len(), MAX_LEAD_BYTES);
+    tag.push(8);
+    ing.audio_at(64, &tag, NOW).expect("too big for lead");
+    assert!(ing.lead.is_empty());
+}
+
+#[test]
+fn aac_before_the_idr_in_wire_order_can_span_or_follow_its_timestamp() {
+    let cfg = MuxerConfig::default();
+    for (first, idr) in [(0, 33), (0, 0), (1, 0)] {
+        let mut ing = FlvIngest::new(cfg);
+        for pass in 0..2 {
+            setup(&mut ing, &[0x11, 0x90]);
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+            for i in first..4 {
+                ing.audio_at(i * 1_024_000 / 48_000, &[0xaf, 1, i as u8], NOW)
+                    .expect("AAC before video");
+                assert_eq!(ing.take_aac_receipts(), Some(0));
+            }
+            ing.audio_at(u32::MAX, &[0xaf, 1], NOW).expect("empty tag");
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+            send_from(&mut ing, 60, 4..95, idr);
+            let sealed = ing.take_aac_receipts().expect("intact prefix");
+            assert!(sealed > 0 && sealed < u64::from(95 - first));
+            let previous = pass * (95 - first) as usize;
+            assert_eq!(packets(&ing, AUDIO_TRACK).len(), previous + sealed as usize);
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+            assert!(!ing.muxer_mut().expect("muxer").interrupt(NOW).media_loss);
+            assert_eq!(
+                ing.take_aac_receipts(),
+                Some(u64::from(95 - first) - sealed)
+            );
+            assert_eq!(ing.take_aac_receipts(), Some(0));
+
+            let audio = packets(&ing, AUDIO_TRACK);
+            let video = packets(&ing, VIDEO_TRACK);
+            let start = if pass == 0 {
+                0
+            } else {
+                // Resume after both tracks, even when video ends later.
+                let audio_end = audio[previous - 1].0 + u64::from(audio[previous - 1].1);
+                let video_end = video[59].0 + u64::from(video[59].1);
+                video_end.max(audio_end * 90 / 48)
+            };
+            let got = &audio[previous..];
+            assert_eq!(got.len(), (95 - first) as usize);
+            for (i, &(at, _, marker)) in (first..95).zip(got) {
+                assert_eq!(marker, i as u8);
+                assert_eq!(at, start * 48 / 90 + u64::from(i * 1_024_000 / 48_000) * 48);
+            }
+            assert_eq!(video[pass * 60].0, start + u64::from(idr) * 90);
+            ing = FlvIngest::resume(cfg, ing.take_muxer().expect("retained muxer"));
+        }
+    }
+}
+
+#[test]
+fn audio_only_receipts_wait_for_a_part_and_account_for_the_final_tail_once() {
+    let mut ing = FlvIngest::new(MuxerConfig::default());
+    ing.declare_tracks(TrackSet::AudioOnly, NOW)
+        .expect("audio only");
+    setup(&mut ing, &[0x11, 0x90]);
+    ing.audio_at(0, &[0x2f, 1, 1], NOW)
+        .expect("ignored non-AAC");
+    ing.audio_at(0, &[0xaf, 1], NOW).expect("empty tag");
+    assert_eq!(ing.take_aac_receipts(), Some(0));
+    let mut credited = 0;
+    for i in 0..51 {
+        ing.audio_at(i * 1_024_000 / 48_000, &[0xaf, 1, i as u8], NOW)
+            .expect("AAC");
+        credited += ing.take_aac_receipts().expect("continuous");
+        if i == 0 {
+            assert_eq!(credited, 0);
+        }
+    }
+    assert!(credited < 51);
+    assert!(!ing.muxer_mut().expect("muxer").interrupt(NOW).media_loss);
+    assert_eq!(ing.take_aac_receipts(), Some(51 - credited));
+    assert_eq!(ing.take_aac_receipts(), Some(0));
+    assert_eq!(packets(&ing, AUDIO_TRACK).len(), 51);
+}
+
+#[test]
+fn dropped_aac_disables_the_hint_even_when_later_frames_are_sealed() {
+    for case in [
+        "headerless",
+        "future",
+        "negative",
+        "late declaration",
+        "video only",
+    ] {
+        let mut ing = FlvIngest::new(MuxerConfig::default());
+        match case {
+            "headerless" => {
+                ing.audio_at(0, &[0xaf, 1, 1], NOW).expect("ignored AAC");
+                setup(&mut ing, &[0x11, 0x90]);
+            }
+            "future" => {
+                setup(&mut ing, &[0x11, 0x90]);
+                ing.audio_at(2000, &[0xaf, 1, 1], NOW)
+                    .expect("ahead of video");
+                send(&mut ing, 60, 0, 0);
+            }
+            "negative" => {
+                setup(&mut ing, &[0x11, 0x90]);
+                send(&mut ing, 1, 0, 33);
+                ing.audio_at(0, &[0xaf, 1, 1], NOW).expect("before origin");
+            }
+            "late declaration" => {
+                setup(&mut ing, &[0x11, 0x90]);
+                ing.audio_at(0, &[0xaf, 1, 1], NOW).expect("provisional");
+                ing.declare_tracks(TrackSet::AudioOnly, NOW)
+                    .expect("audio only");
+            }
+            _ => {
+                setup(&mut ing, &[0x11, 0x90]);
+                ing.expect_audio(false);
+                send(&mut ing, 60, 0, 0);
+                assert!(ing.muxer().expect("video only").audio().is_none());
+                ing.audio_at(2000, &[0xaf, 1, 1], NOW)
+                    .expect("ignored by video only");
+            }
+        }
+        assert_eq!(ing.take_aac_receipts(), None, "{case}");
+        if case == "headerless" {
+            send(&mut ing, 60, 95, 21);
+            assert!(!packets(&ing, AUDIO_TRACK).is_empty());
+        }
+        assert_eq!(ing.take_aac_receipts(), None, "{case}");
+    }
+}
+
+#[test]
+fn disconnect_before_a_usable_idr_cannot_credit_or_poison_the_retry() {
+    let cfg = MuxerConfig::default();
+    let asc = [0x11, 0x90];
+    let mut first = FlvIngest::new(cfg);
+    setup(&mut first, &asc);
+    send(&mut first, 60, 95, 21);
+    first.muxer_mut().expect("first").interrupt(NOW);
+    assert_eq!(first.take_aac_receipts(), Some(95));
+    let mut attempt = FlvIngest::resume(cfg, first.take_muxer().expect("retained"));
+    // The previous muxer is retained, but no AVC config came on this
+    // connection. Its early IDR cannot claim AAC on the old timeline.
+    attempt
+        .audio_at(0, &[0xaf, 0, 0x11, 0x90], NOW)
+        .expect("header");
+    attempt
+        .audio_at(0, &[0xaf, 1, 42], NOW)
+        .expect("provisional AAC");
+    send(&mut attempt, 1, 0, 21);
+    assert_eq!(attempt.lead.len(), 1);
+    assert_eq!(attempt.take_aac_receipts(), Some(0));
+    attempt.muxer_mut().expect("old muxer").interrupt(NOW);
+    assert_eq!(attempt.take_aac_receipts(), Some(0));
+
+    let mut retry = FlvIngest::resume(cfg, attempt.take_muxer().expect("retained"));
+    setup(&mut retry, &asc);
+    send(&mut retry, 60, 95, 21);
+    retry.muxer_mut().expect("retry").interrupt(NOW);
+    assert_eq!(retry.take_aac_receipts(), Some(95));
+    let audio = packets(&retry, AUDIO_TRACK);
+    assert_eq!(audio.len(), 190);
+    assert_eq!(audio[95].2, 0);
 }

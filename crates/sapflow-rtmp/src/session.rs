@@ -257,6 +257,15 @@ impl Session {
         Ok(())
     }
 
+    /// After polling to `None`, bytes can be waiting in either a partial
+    /// chunk or one of the interleaved partially assembled messages.
+    pub(crate) fn unfinished_input(&self) -> bool {
+        // Coalesced commands after close (e.g. deleteStream) are legal,
+        // but a partial message on another chunk stream is still truncated.
+        (!matches!(self.state, State::Done) && self.pos < self.input.len())
+            || self.reader.buffered() != 0
+    }
+
     /// The next event, or `None` when more input is needed.
     pub fn poll(&mut self) -> Result<Option<Event>, SessionError> {
         loop {
@@ -283,6 +292,20 @@ impl Session {
 
     /// Accepts the pending publish request: the client may send media.
     pub fn accept_publish(&mut self) {
+        self.accept_with_description("Started publishing.");
+    }
+
+    /// Accept with an optional publisher-side continuation hint. The epoch
+    /// is an opaque stream identity. The counter acknowledges raw AAC ingest
+    /// only, with no guarantee of recording or playback.
+    pub fn accept_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.accept_with_description(&format!(
+            "Started publishing. SF1:{:032x}:{aac_units}",
+            u128::from_be_bytes(epoch)
+        ));
+    }
+
+    fn accept_with_description(&mut self, description: &str) {
         let State::Pending(id) = self.state else {
             return;
         };
@@ -290,12 +313,7 @@ impl Session {
         self.budget = BUDGET_PUBLISHING;
         self.reader.set_budget(BUDGET_PUBLISHING);
         self.user_control(STREAM_BEGIN, &id.to_be_bytes());
-        self.on_status(
-            id,
-            "status",
-            "NetStream.Publish.Start",
-            "Started publishing.",
-        );
+        self.on_status(id, "status", "NetStream.Publish.Start", description);
     }
 
     /// Refuses the pending publish request with an `onStatus` error
@@ -806,6 +824,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn publish_progress_is_bounded_and_only_follows_an_accepted_pending_request() {
+        let mut client = Client::new();
+        let mut sess = up_to_publish(&mut client);
+        let epoch = 0x123456789abcdef0_u128.to_be_bytes();
+        sess.accept_publish_with_progress(epoch, u64::MAX);
+        let replies = client.replies(&sess.take_output());
+        let st = commands(&replies[1..]);
+        assert_eq!(st[0][3].get("code"), Some(&s("NetStream.Publish.Start")));
+        assert_eq!(st[0][3].get("level"), Some(&s("status")));
+        assert_eq!(
+            st[0][3].get("description"),
+            Some(&s(
+                "Started publishing. SF1:0000000000000000123456789abcdef0:18446744073709551615"
+            ))
+        );
+        sess.accept_publish_with_progress(epoch, 1);
+        assert!(sess.take_output().is_empty());
+
+        let mut refused = up_to_publish(&mut Client::new());
+        refused.refuse_publish("NetStream.Publish.Denied", "refused");
+        refused.accept_publish_with_progress(epoch, 1);
+        assert!(!refused.take_output().windows(4).any(|b| b == b"SF1:"));
+    }
+
+    #[test]
     fn publish_accepted_then_media_then_finished() {
         let mut client = Client::new();
         let mut sess = up_to_publish(&mut client);
@@ -818,6 +861,8 @@ pub(crate) mod tests {
         assert_eq!(st[0][0], s("onStatus"));
         assert_eq!(st[0][3].get("code"), Some(&s("NetStream.Publish.Start")));
         assert_eq!(st[0][3].get("level"), Some(&s("status")));
+
+        assert_eq!(st[0][3].get("description"), Some(&s("Started publishing.")));
 
         let mut meta = Vec::new();
         for v in [

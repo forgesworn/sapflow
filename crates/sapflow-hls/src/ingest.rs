@@ -676,6 +676,12 @@ impl EsIngest {
         self.muxer.as_mut()
     }
 
+    /// A resumed parser can already own the previous connection's muxer
+    /// while it is still waiting for its own first usable IDR.
+    pub(crate) fn waiting_for_idr(&self) -> bool {
+        self.origin.is_none() && self.declared != Some(TrackSet::AudioOnly)
+    }
+
     /// Removes and returns the muxer and forgets the timeline origin, for
     /// [`EsIngest::resume`] on a later connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {

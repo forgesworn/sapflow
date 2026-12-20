@@ -671,6 +671,8 @@ pub struct Muxer {
     next_segment: Option<OpenSegment>,
     part: Option<OpenPart>,
     next_part_id: u64,
+    /// Audio access units sealed across all parts, including expired ones.
+    sealed_audio: u64,
 
     /// Set when the first segment completes; never changes after.
     timing: Option<PartTiming>,
@@ -886,6 +888,7 @@ impl Muxer {
             next_segment: None,
             part: None,
             next_part_id: 0,
+            sealed_audio: 0,
             timing: None,
             learning: Vec::new(),
             target: None,
@@ -946,6 +949,7 @@ impl Muxer {
             next_segment,
             part,
             next_part_id,
+            sealed_audio,
             timing,
             learning,
             target,
@@ -1060,7 +1064,7 @@ impl Muxer {
              {media_sequence} {parts:?} {retention_pool:?} {inits:?} {published:?} \
              {tagged:?} {retained:?} \
              {parts_released_early} {segments_released_early} {next_segment:?} \
-             {part:?} {next_part_id} \
+             {part:?} {next_part_id} {sealed_audio} \
              {timing:?} {learning:?} {target:?} {offset} {rebase_to:?} {recording_cut:?} \
              {presented_end:?} {audio_floor} {discontinuity_next} \
              {discontinuity_sequence} {breaks} {hold_gap} {window_byte_capped} \
@@ -1477,6 +1481,15 @@ impl Muxer {
         (bytes, frames, span)
     }
 
+    /// Counts whole access units exactly once as audio moves from the
+    /// held frame to the open part, across a cut, then into a sealed part.
+    pub(crate) fn audio_units(&self) -> (u64, usize) {
+        let staged = usize::from(self.pending_audio.is_some())
+            + self.carried_audio.len()
+            + self.part.as_ref().map_or(0, |p| p.audio.len());
+        (self.sealed_audio, staged)
+    }
+
     /// TS or RTMP startup has a real pending IDR and immutable A/V configuration,
     /// but must stage its first AAC batch before replay can close parts.
     /// This opens metadata only: the second video AU still supplies duration,
@@ -1490,20 +1503,88 @@ impl Muxer {
         }
     }
 
-    /// Only the first run can start before the first keyframe. The open
-    /// part and segment already start at zero. Shift the pending IDR and
-    /// subsequent input together so the source A/V offset is preserved.
-    pub(crate) fn prepend_rtmp_audio(&mut self, gap: i64, data: Bytes) -> Result<(), MuxError> {
-        if self.next_part_id == 0
-            && self.offset == 0
-            && self.part.is_some()
-            && self.pending_video.as_ref().is_some_and(|v| v.dts == 0)
-            && self.pending_audio.is_none()
+    /// RTMP interleaves by wire order. A short contiguous AAC run received
+    /// before the first IDR may start before, at or *after* that picture.
+    /// Only the duration preceding it shifts video. Discard distant stamps
+    /// and leave room for a picture inside the first part.
+    pub(crate) fn prepend_rtmp_audio(
+        &mut self,
+        idr: i64,
+        lead: &mut VecDeque<(i64, Bytes)>,
+        now: SystemTime,
+    ) -> Result<(), MuxError> {
+        let (Some(video), Some(config), Some(&(last, _))) =
+            (&self.pending_video, self.audio(), lead.back())
+        else {
+            return Ok(());
+        };
+        if !video.sync
+            || video.dts != self.offset
+            || self.pending_audio.is_some()
+            || !self.carried_audio.is_empty()
+            || self.part.as_ref().is_some_and(|p| {
+                p.start_dts != video.dts || !p.video.is_empty() || !p.audio.is_empty()
+            })
         {
-            self.push_audio(0, data)?;
-            self.offset = gap;
-            self.pending_video.as_mut().expect("initial IDR").dts = gap;
+            return Ok(());
         }
+        let rate = config.sample_rate;
+        if rate == 0 {
+            return Err(MuxError::InvalidAudio);
+        }
+        let frame_ms = (AAC_FRAME * 1000 + i64::from(rate) - 1) / i64::from(rate);
+        if idr.saturating_sub(last) > frame_ms * 90 {
+            return Ok(()); // stale pre-roll across a clock gap
+        }
+        const MAX_SKEW: i64 = 160 * 90;
+        let cut = self.timing.map_or_else(
+            || duration_to_ticks(self.cfg.part_min, VIDEO_TIMESCALE),
+            |timing| timing.cut,
+        );
+        let available = cut
+            .saturating_sub(self.last_frame_ticks.unwrap_or(3000))
+            .clamp(0, MAX_SKEW);
+        let skip = lead
+            .iter()
+            .take_while(|(at, _)| idr.saturating_sub(*at) > available)
+            .count();
+        let count = lead
+            .iter()
+            .skip(skip)
+            .take_while(|(at, _)| at.saturating_sub(idr) <= MAX_SKEW)
+            .count();
+        if count == 0 {
+            return Ok(());
+        }
+        let start = idr.min(lead[skip].0);
+        let next = self
+            .offset
+            .checked_add(idr - start)
+            .ok_or(MuxError::Timestamp)?;
+
+        // Admit the entire batch, including space for the pending IDR,
+        // before opening the part, draining a packet or moving a clock.
+        if count > MAX_OPEN_AUDIO_SAMPLES {
+            return Err(MuxError::SegmentTooLarge);
+        }
+        let mut bytes = video.data.len();
+        for (at, data) in lead.iter().skip(skip).take(count) {
+            let pts = at.checked_sub(start).ok_or(MuxError::Timestamp)?;
+            self.offset
+                .checked_add(pts)
+                .and_then(|t| t.checked_mul(i64::from(rate)))
+                .ok_or(MuxError::Timestamp)?;
+            bytes = bytes
+                .checked_add(data.len())
+                .ok_or(MuxError::SegmentTooLarge)?;
+        }
+        self.check_audio_admission(0, bytes)?;
+        self.prepare_startup_audio(now);
+        for (at, data) in lead.drain(skip..skip + count) {
+            self.stage_admitted_audio(at - start + self.offset, rate, AAC_FRAME, data);
+        }
+        self.offset = next;
+        self.pending_video.as_mut().expect("initial IDR").dts = next;
         Ok(())
     }
 
@@ -1725,6 +1806,9 @@ impl Muxer {
             self.learning.clear();
             self.next_segment = None;
             self.part = None;
+            self.pending_audio = None;
+            self.placed_audio = None;
+            self.last_frame_ticks = None;
             self.pending_video = next.sync.then_some(next);
             return Ok(Update::default());
         }
@@ -1830,6 +1914,13 @@ impl Muxer {
         };
         if self.timing.is_none() {
             self.close_late_audio(false);
+            // Nothing was published. A retry starts on its own clock and
+            // must never inherit a held packet from this abandoned attempt.
+            self.pending_audio = None;
+            self.placed_audio = None;
+            self.last_frame_ticks = None;
+            self.offset = 0;
+            self.audio_floor = 0;
             self.learning.clear();
             self.next_segment = None;
             self.part = None;
@@ -2938,6 +3029,11 @@ impl Muxer {
         if pts < 0 {
             return Ok(());
         }
+        self.stage_admitted_audio(pts, rate, samples, data);
+        Ok(())
+    }
+
+    fn stage_admitted_audio(&mut self, pts: i64, rate: u32, samples: i64, data: Bytes) {
         let mut next = Pending {
             dts: pts.saturating_mul(i64::from(rate)) / i64::from(VIDEO_TIMESCALE),
             cts: 0,
@@ -2948,7 +3044,7 @@ impl Muxer {
         let Some(cur) = self.pending_audio.take() else {
             self.pending_audio = Some(next);
             self.late_audio_caught_up();
-            return Ok(());
+            return;
         };
         if next.dts < cur.dts {
             next.dts = cur.dts;
@@ -2961,7 +3057,6 @@ impl Muxer {
         self.pending_audio = Some(next);
         self.take_audio(cur, duration);
         self.late_audio_caught_up();
-        Ok(())
     }
 
     /// The video-led audio frame `cur`, lasting `duration` samples, into
@@ -3075,6 +3170,7 @@ impl Muxer {
             charge,
         });
         self.next_part_id += 1;
+        self.sealed_audio = self.sealed_audio.saturating_add(split as u64);
         // Keep the usual small sample tables and any audio for the next
         // part. Release excess capacity after unusually long runs.
         part.id = self.next_part_id;
@@ -3839,6 +3935,38 @@ pub(crate) mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn refused_rtmp_lead_cannot_partially_move_audio_or_video() {
+        let now = SystemTime::UNIX_EPOCH;
+        let mut m = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
+        m.push_video(0, 0, true, Bytes::from_static(&[1]), now)
+            .expect("IDR");
+        m.prepare_startup_audio(now);
+        let mut lead = VecDeque::from([
+            (0, Bytes::from_static(&[1])),
+            (21 * 90, Bytes::from_static(&[2])),
+        ]);
+        let original = lead.clone();
+        // The original per-frame loop admitted one packet before failing.
+        // Reserve a byte for the pending IDR as well as both AAC packets.
+        for spare in [1, 2] {
+            m.next_segment.as_mut().expect("segment").bytes = MAX_SEGMENT_BYTES - spare;
+            let before = m.internal_state();
+            assert!(matches!(
+                m.prepend_rtmp_audio(33 * 90, &mut lead, now),
+                Err(MuxError::SegmentTooLarge)
+            ));
+            assert_eq!(before, m.internal_state());
+            assert_eq!(lead, original);
+        }
+        m.next_segment.as_mut().expect("segment").bytes = MAX_SEGMENT_BYTES - 3;
+        m.prepend_rtmp_audio(33 * 90, &mut lead, now)
+            .expect("exact capacity");
+        assert!(lead.is_empty());
+        assert_eq!(m.audio_units(), (0, 2));
+        assert_eq!(m.pending_video.as_ref().expect("IDR").dts, 33 * 90);
+    }
 
     #[test]
     fn checked_aac_accounting_overflow_refuses_without_retaining_input() {
