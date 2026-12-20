@@ -125,6 +125,7 @@ pub struct Publication {
     pub stream: Arc<LiveStream>,
     generation: u64,
     published: bool,
+    retired: bool,
     connected: Instant,
     last_health: Instant,
     /// The muxer's part counter at the last health report, to tell a stream
@@ -655,6 +656,7 @@ impl Publication {
             connected: now,
             last_health: now,
             health_progress: None,
+            retired: false,
             transport_dropped: None,
             rate: RateCap::new(max_bps, Duration::from_secs(5)),
             scope,
@@ -761,16 +763,10 @@ impl Publication {
         self.stream.session().rtmp_progress(self.generation)
     }
 
-    /// Retire under the same registry lock as stop_all before checking who
-    /// ended this connection. A push that raced the stop can have failed as
-    /// superseded even though this owner is due the final receipt.
-    pub(crate) fn end_rtmp(self, client_finished: bool) -> Option<([u8; 16], u64)> {
-        let stream = self.stream.clone();
-        let generation = self.generation;
-        self.end();
-        stream
-            .session()
-            .stopped_rtmp_progress(generation, client_finished)
+    /// The generation may change as soon as retirement releases the
+    /// registry lock. Only return the receipt captured during that drain.
+    pub(crate) fn end_rtmp(mut self, client_finished: bool) -> Option<([u8; 16], u64)> {
+        self.retire(client_finished)
     }
 
     /// Feeds media. An error means the publisher should be dropped.
@@ -955,18 +951,29 @@ impl Publication {
 /// `reconnect_grace` so an encoder that comes back carries it on.
 impl Drop for Publication {
     fn drop(&mut self) {
+        if !self.retired {
+            self.retire(false);
+        }
+    }
+}
+impl Publication {
+    fn retire(&mut self, client_finished: bool) -> Option<([u8; 16], u64)> {
         let runtime = tokio::runtime::Handle::try_current();
-        let retirement =
-            self.app
-                .streams
-                .retire(&self.stream, self.generation, self.grace, runtime.is_ok());
+        let (retirement, receipt) = self.app.streams.retire_with_receipt(
+            &self.stream,
+            self.generation,
+            self.grace,
+            runtime.is_ok(),
+            client_finished,
+        );
+        self.retired = true;
         if matches!(retirement, Retirement::Stale) {
             if let Some(scope) = &self.scope {
                 scope.released(false);
             } else {
                 tracing::info!(path = %self.stream.path.as_path(), "replaced publisher closed");
             }
-            return;
+            return None;
         }
         // Unless a stop has sent it already (Registry::stop_all). Taken
         // first, so the session lock is not held while it is queued.
@@ -1006,6 +1013,7 @@ impl Drop for Publication {
         } else {
             tracing::info!(path = %self.stream.path.as_path(), "publisher left");
         }
+        receipt
     }
 }
 

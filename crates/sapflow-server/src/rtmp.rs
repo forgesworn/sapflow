@@ -241,6 +241,7 @@ async fn connection(
     let mut protocol_failed = false;
     let mut write_failed = false;
     let mut stop = None;
+    let mut client_finished = false;
     let result = loop {
         let mut finished = false;
         let mut failed = None;
@@ -252,6 +253,7 @@ async fn connection(
                     if matches!(ev, Event::Publish { .. }) {
                         stop = Some(app.streams.rtmp_stop());
                     }
+                    client_finished |= matches!(ev, Event::Finished);
                     match conn.event(&mut rtmp, ev).await {
                         Ok(false) => {}
                         Ok(true) => {
@@ -327,10 +329,11 @@ async fn connection(
             // prefix as complete, including when this path resumes in grace.
             p.loss_notice()
                 .mark_incomplete(IncompleteReason::EndOfInput);
-        } else {
+        } else if client_finished {
             p.loss_notice().mark_clean_close();
         }
-        let complete = result.is_ok() && !protocol_failed && !rtmp.unfinished_input();
+        let complete =
+            client_finished && result.is_ok() && !protocol_failed && !rtmp.unfinished_input();
         if let Some((epoch, units)) = p.end_rtmp(complete)
             && !write_failed
         {

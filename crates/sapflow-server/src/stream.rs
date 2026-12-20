@@ -289,25 +289,6 @@ impl Session {
         }
     }
 
-    /// Only the exact retired owner may receive a sealed prefix.
-    /// Recheck generation and revocation after the final drain, including
-    /// a reconnect or shutdown that raced the previous socket.
-    pub(crate) fn stopped_rtmp_progress(
-        &self,
-        generation: u64,
-        client_finished: bool,
-    ) -> Option<([u8; 16], u64)> {
-        if (self.stopped_live || client_finished)
-            && !self.attached
-            && self.generation == generation
-            && !self.revoked
-        {
-            self.rtmp_progress
-        } else {
-            None
-        }
-    }
-
     fn new_progress(kind: SourceKind) -> Option<([u8; 16], u64)> {
         if !matches!(kind, SourceKind::Flv) {
             return None;
@@ -1435,6 +1416,9 @@ impl Registry {
             // RTMP-to-SRT replacement retires the old RTMP credit now. A
             // same-protocol replacement moved it above, without a transient N+1.
             session.publication_permit = None;
+            // Even if this claim needs a fresh stream after expiry,
+            // the replaced connection no longer owns the old generation.
+            session.generation += 1;
             // A delayed expiry task cannot extend the original outage window.
             if session
                 .outage_deadline
@@ -1443,7 +1427,6 @@ impl Registry {
                 drop(session);
                 Self::end(&mut map, &stream);
             } else {
-                session.generation += 1;
                 session.attached = true;
                 session.last_input = Instant::now();
                 let previous_holder = session.holder.take();
@@ -1587,6 +1570,7 @@ impl Registry {
     /// Retire one accepted publisher under map -> session -> media order.
     /// Already-ended exact ownership can still send its captured Unpublish;
     /// stale ownership must not emit callbacks or mutate a successor's grace.
+    #[cfg(test)]
     pub fn retire(
         &self,
         stream: &Arc<LiveStream>,
@@ -1594,35 +1578,61 @@ impl Registry {
         grace: Duration,
         can_hold: bool,
     ) -> Retirement {
+        self.retire_with_receipt(stream, generation, grace, can_hold, false)
+            .0
+    }
+
+    /// Capture the reply while successor claims are still excluded.
+    /// After releasing the registry, a generation lookup could lose an
+    /// earned reply or accidentally acknowledge a superseded socket.
+    pub(crate) fn retire_with_receipt(
+        &self,
+        stream: &Arc<LiveStream>,
+        generation: u64,
+        grace: Duration,
+        can_hold: bool,
+        client_finished: bool,
+    ) -> (Retirement, Option<([u8; 16], u64)>) {
         let mut map = self.map();
         let mapped = map.get(stream.path.event_id());
         let different = mapped.is_some_and(|current| !Arc::ptr_eq(current, stream));
         let absent = mapped.is_none();
         let mut session = stream.session();
         if different || session.generation != generation {
-            return Retirement::Stale;
+            return (Retirement::Stale, None);
         }
         let closed = stream.lock().closed;
         if absent && !closed {
-            return Retirement::Stale;
+            return (Retirement::Stale, None);
         }
         if !session.attached || closed {
             session.attached = false;
             session.publication_permit = None;
-            return Retirement::Ended;
+            // Only stop_all may seal a still-current owner before its socket retires.
+            let receipt = if session.stopped_live && !session.revoked {
+                session.rtmp_progress
+            } else {
+                None
+            };
+            return (Retirement::Ended, receipt);
         }
         session.hold_remaining(grace, Instant::now());
         session.attached = false;
         stream.finish_connection(&mut session);
         session.publication_permit = None;
+        let receipt = if client_finished && !session.revoked {
+            session.rtmp_progress
+        } else {
+            None
+        };
         // Terminal parsing cannot extend the original reconnect deadline.
         let remaining = session.hold_remaining(grace, Instant::now());
         if can_hold && !remaining.is_zero() && stream.has_content() {
-            return Retirement::Held(remaining);
+            return (Retirement::Held(remaining), receipt);
         }
         drop(session);
         Self::end(&mut map, stream);
-        Retirement::Ended
+        (Retirement::Ended, receipt)
     }
 
     /// The grace period for `generation`'s drop is over: ends the stream
@@ -2218,6 +2228,64 @@ mod publication_capacity_tests {
         ));
         assert!(registry.terminate(&new, generation));
         assert_eq!(registry.active_rtmp_publishers(), 0);
+    }
+
+    #[test]
+    fn expired_takeover_and_external_termination_never_confirm_an_old_socket() {
+        for client_finished in [false, true] {
+            let registry = Registry::default();
+            let (old, generation, _) = attach(&registry, 1, "same", SourceKind::Flv).expect("old");
+            old.session().outage_deadline = Some(Instant::now());
+            let (new, current, claim) =
+                attach(&registry, 1, "same", SourceKind::Flv).expect("successor");
+            assert_eq!(claim, Claim::Fresh);
+            assert!(!Arc::ptr_eq(&old, &new));
+            assert!(old.lock().closed);
+            assert_eq!(
+                registry
+                    .retire_with_receipt(&old, generation, Duration::ZERO, false, client_finished)
+                    .1,
+                None
+            );
+            assert!(registry.terminate(&new, current));
+            // Even once no entry is mapped to this name, a detached
+            // generation must never become eligible for a clean reply.
+            for (stream, g) in [(&old, generation), (&new, current)] {
+                assert_eq!(
+                    registry
+                        .retire_with_receipt(stream, g, Duration::ZERO, false, client_finished)
+                        .1,
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_belongs_only_to_the_draining_owner_and_survives_a_new_claim() {
+        for revoke in [false, true] {
+            let registry = Registry::default();
+            let (stream, generation, _) =
+                attach(&registry, 1, "retired", SourceKind::Flv).expect("owner");
+            let expected = stream
+                .session()
+                .rtmp_progress(generation)
+                .expect("admitted");
+            if revoke {
+                assert!(registry.revoke(&stream, generation));
+            }
+            let (_, receipt) =
+                registry.retire_with_receipt(&stream, generation, Duration::ZERO, false, true);
+            let (next, g, _) = attach(&registry, 1, "retired", SourceKind::Flv).expect("next");
+            assert_ne!(next.session().rtmp_progress(g), Some(expected));
+            assert_eq!(receipt, (!revoke).then_some(expected));
+            assert_eq!(
+                registry
+                    .retire_with_receipt(&stream, generation, Duration::ZERO, false, true)
+                    .1,
+                None
+            );
+        }
     }
 
     #[test]
