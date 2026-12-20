@@ -114,8 +114,18 @@ def android(packages, work):
         "-cp", classes, "-include-runtime", "-jvm-target", "1.8", "-d", consumer, env=env)
     run(sdk / "build-tools/35.0.0/d8", "--min-api", "35", "--lib", sdk / "platforms/android-35/android.jar",
         "--output", dex, classes, consumer, env=env)
-    run(sdk / "cmdline-tools/latest/bin/avdmanager", "create", "avd", "--name", name,
+    manager = sdk / "cmdline-tools/latest/bin/avdmanager"
+    run(manager, "create", "avd", "--name", name,
         "--package", "system-images;android-35;default;arm64-v8a", "--device", "pixel_5", stdin="no\n", env=env)
+    try:
+        run_android_consumer(sdk, env, name, work, dex, libs, server_port)
+    finally:
+        run(manager, "delete", "avd", "-n", name, env=env)
+        if (avds / f"{name}.ini").exists() or (avds / f"{name}.avd").exists():
+            raise RuntimeError("Disposable Android AVD still present after deletion")
+
+
+def run_android_consumer(sdk, env, name, work, dex, libs, server_port):
     port = emulator_port()
     server = [sdk / "platform-tools/adb", "-P", server_port]
     adb = [*server, "-s", f"emulator-{port}"]
