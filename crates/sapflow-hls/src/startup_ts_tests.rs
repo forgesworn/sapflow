@@ -1138,6 +1138,107 @@ fn first_aac_is_not_lost_when_the_pes_completes_after_the_idr() {
 }
 
 #[test]
+fn lost_initial_picture_keeps_its_bounded_contiguous_aac_before_the_real_idr() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let lead = 40 * 1920;
+    let mut ts = declared().with_audio_lead();
+    ts.transport_gap(NOW);
+    let audio = v5_audio_block(100);
+    let split = v5_audio_block(40).len();
+    ts.on_audio((base - lead) as u64, &audio[..split], NOW)
+        .expect("lead");
+    assert!(ts.muxer().is_none(), "no invented video epoch");
+    for (i, (dts, pts, data)) in source.iter().take(31).enumerate() {
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("video");
+        if i == 1 {
+            ts.on_audio(base as u64, &audio[split..], NOW).expect("AAC");
+        }
+    }
+    let m = ts.muxer().expect("initialised A/V programme");
+    crate::playlist::RuleCheck::default()
+        .check(&crate::playlist::media(m, "p"))
+        .expect("legal parts");
+    let mut video_start = None;
+    let mut packets = codec::adts_frames(&audio).into_iter();
+    let mut count = 0;
+    for id in 0..m.next_part_id() {
+        let crate::PartLookup::Found(part) = m.part(id) else {
+            panic!("missing startup part")
+        };
+        let moof = mp4_atom::Moof::decode(&mut part.data.as_ref()).expect("fragment");
+        if video_start.is_none() {
+            assert!(
+                part.independent,
+                "initial AAC and first IDR decode independently"
+            );
+        }
+        for track in moof.traf {
+            let at = track.tfdt.expect("start").base_media_decode_time;
+            if track.tfhd.track_id == 1 {
+                video_start.get_or_insert(at);
+                continue;
+            }
+            assert_eq!(at, count * 1024);
+            for run in track.trun {
+                let mut offset = run.data_offset.expect("payload") as usize;
+                for entry in &run.samples {
+                    let size = entry.size.expect("sample size") as usize;
+                    let (_, expected) = packets.next().expect("input audio");
+                    assert_eq!(&part.data[offset..offset + size], expected);
+                    offset += size;
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(video_start, Some(lead as u64));
+    assert_eq!(count, 87);
+    assert!(ts.finish(NOW).expect("terminal").media_loss);
+}
+
+#[test]
+fn stale_or_evicted_lead_cannot_swallow_the_first_post_idr_aac() {
+    let source = source_frames(include_bytes!("../tests/fixtures/transport-loss-6s.ts"));
+    let base = source[0].0;
+    let wire = v5_audio_block(8);
+    for age in [90_001, 3840] {
+        let mut ts = declared().with_audio_lead();
+        ts.on_audio((base - age) as u64, &v5_audio_block(1), NOW)
+            .expect("old lead");
+        let (dts, pts, data) = &source[0];
+        ts.on_video(*pts as u64, Some(*dts as u64), data, NOW)
+            .expect("IDR");
+        ts.on_audio(base as u64, &wire, NOW)
+            .expect("first positive PES");
+        assert!(ts.pending.media_loss);
+        assert!(ts.startup_replaying && ts.early_audio.is_empty());
+        let m = ts.muxer().expect("real A/V");
+        assert_eq!(m.audio_units(), (0, 8));
+        assert_eq!(m.startup_audio_span(), Some(7 * 1920));
+    }
+}
+
+#[test]
+fn rejected_successor_does_not_reenter_the_next_prefix() {
+    let mut ts = declared().with_audio_lead();
+    ts.transport_gap(NOW);
+    let base = frames()[0].0 as u64;
+    let wire = v6_resource_adts(8184);
+    for n in (1..=8).rev() {
+        ts.on_audio(base - n * 1920, &wire, NOW)
+            .expect("bounded prefix");
+    }
+    frame(&mut ts, 0, NOW).expect("IDR");
+    ts.on_audio(base, &[wire, v5_audio_block(1)].concat(), NOW)
+        .expect("over budget successor and a fresh frame");
+    v6_audio_refusal_keeps_input_open(&mut ts);
+    assert_eq!(ts.early_audio.len(), 1);
+    assert_eq!(ts.early_audio[0].0, base as i64 + 1920);
+}
+
+#[test]
 fn bounded_audio_first_startup_reports_overflow_and_abandoned_prefixes() {
     let mut ts = declared().with_audio_lead();
     let audio = v5_audio_block(60);
@@ -1307,6 +1408,7 @@ fn startup_delayed_lead_and_successor_share_one_byte_budget() {
     ts.on_audio(at + 3840, &wire, NOW)
         .expect("optional catch-up refused");
     v6_audio_refusal_keeps_input_open(&mut ts);
+    assert!(ts.early_audio.is_empty());
 }
 
 #[test]
