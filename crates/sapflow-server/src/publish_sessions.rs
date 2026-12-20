@@ -258,10 +258,7 @@ impl PublishSessions {
             Ok(state) => state,
             Err(poison) => {
                 let mut state = poison.into_inner();
-                state.usable = false;
-                for grant in state.grants.values_mut() {
-                    Self::stop_grant(grant);
-                }
+                Self::fail_closed(&mut state);
                 state
             }
         }
@@ -296,6 +293,9 @@ impl PublishSessions {
         Ok(draft)
     }
     fn stop_grant(grant: &mut Grant) {
+        Self::close_grant(grant, false);
+    }
+    fn close_grant(grant: &mut Grant, interrupted: bool) {
         grant.credentials = None;
         if let Some(owner) = &grant.owner {
             let _ = owner
@@ -304,17 +304,28 @@ impl PublishSessions {
             let _ = owner
                 .protocol
                 .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-            owner.cancel.send_replace(true);
-            if let Some(binding) = owner
+            let binding = owner
                 .binding
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                && let (Some(registry), Some(stream)) =
-                    (binding.registry.upgrade(), binding.stream.upgrade())
-            {
-                registry.terminate(&stream, binding.generation);
+                .and_then(|binding| {
+                    Some((
+                        binding.registry.upgrade()?,
+                        binding.stream.upgrade()?,
+                        binding.generation,
+                    ))
+                });
+            if let Some((registry, stream, generation)) = binding {
+                if interrupted {
+                    registry.interrupt_scoped(&stream, generation);
+                } else {
+                    registry.terminate(&stream, generation);
+                }
             }
+            // Admission is fenced by the gate. Wake the idle worker only
+            // after its recording status is safe from a racing retirement.
+            owner.cancel.send_replace(true);
         }
     }
     fn fence_draft(state: &mut State, draft: &Authority) {
@@ -324,12 +335,14 @@ impl PublishSessions {
             }
         }
     }
-    fn poison(&self) {
-        let mut state = self.gate();
+    fn fail_closed(state: &mut State) {
         state.usable = false;
         for grant in state.grants.values_mut() {
-            Self::stop_grant(grant);
+            Self::close_grant(grant, true);
         }
+    }
+    fn poison(&self) {
+        Self::fail_closed(&mut self.gate());
     }
     async fn save(&self, draft: &Authority) -> Result<(), Error> {
         let snapshot = draft.snapshot();
@@ -911,7 +924,16 @@ impl ScopedLease {
             }
             return Err(Error::Denied);
         }
-        Ok(f())
+        // Do not wait for another access to discover a poisoned gate. An
+        // idle neighbour could otherwise retire normally in the meantime.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => Ok(value),
+            Err(panic) => {
+                PublishSessions::fail_closed(&mut state);
+                drop(state);
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
     pub fn bind(&self, registry: &Arc<Registry>, stream: &Arc<LiveStream>, generation: u64) {
         *self.owner.binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(Binding {

@@ -1,5 +1,5 @@
 //! Integration of the real durable store, authority and runtime lease gate.
-//! All credentials are synthetic; these tests create no media or sockets.
+//! All credentials and media fixtures are synthetic.
 
 use super::*;
 use crate::stream::{Claim, SourceKind};
@@ -546,6 +546,7 @@ async fn old_lease_and_delayed_registry_cleanup_cannot_touch_replacement_epoch_o
         .expect("second claim");
     assert!(resumed_generation > generation);
     assert!(!registry.terminate(&stream, generation));
+    assert!(!registry.interrupt_scoped(&stream, generation));
     first.released(false);
     first.protocol_stopped();
     assert!(matches!(first.with_open(|| ()), Err(Error::Denied)));
@@ -584,6 +585,7 @@ async fn old_lease_and_delayed_registry_cleanup_cannot_touch_replacement_epoch_o
         .expect("third claim");
     assert!(!Arc::ptr_eq(&stream, &replacement));
     assert!(!registry.terminate(&stream, resumed_generation));
+    assert!(!registry.interrupt_scoped(&stream, resumed_generation));
     assert!(matches!(
         manager.revoke(SID, revoke(SID, 1, 99)).await,
         Err(Error::Conflict)
@@ -1079,6 +1081,109 @@ async fn fresh_publication_request(
     .expect("scoped publication");
     publication.scoped_lease().expect("scope").accepted();
     publication
+}
+
+#[tokio::test]
+async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancellation() {
+    use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
+    const SECOND: &str = "event-other-stage";
+    const MEDIA: &[u8] = include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts");
+    for store_failure in [false, true] {
+        let scratch = Scratch::new();
+        let manager = scratch.open(true).await;
+        let expires = prepare(&manager).await;
+        let mut other = put(NEXT_SID, 1, 1, expires);
+        other.event_id = SECOND.into();
+        other.stream_path = format!("live/{SECOND}");
+        other.idempotency_key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into();
+        manager
+            .put(NEXT_SID, other, MAX_BPS)
+            .await
+            .expect("second stage");
+        let request = PublishRequest::parse_srt_stream_id(&format!(
+            "publish:live/{SECOND}:{NEXT_SID}:{PASSWORD}"
+        ))
+        .expect("second publisher");
+        let (mut app, mut callbacks) = fresh_media_app(&manager);
+        let config = &mut Arc::get_mut(&mut app).expect("sole fixture").config;
+        config.recordings = Some(scratch.0.join("recordings"));
+        config.record_min_free = 0;
+        let mut a = fresh_publication(&app).await;
+        let mut b = fresh_publication_request(&app, &request).await;
+        feed_generated(&mut a, MEDIA);
+        feed_generated(&mut b, MEDIA);
+        assert_eq!(fresh_events(&mut callbacks), ["publish", "publish"]);
+        if store_failure {
+            // The final AAC alone will roll B to a second file at the
+            // control cut. Both open epochs must report the interruption.
+            let lease = b.scoped_lease().expect("first connection");
+            b.end();
+            lease.protocol_stopped();
+            assert_eq!(fresh_events(&mut callbacks), ["unpublish"]);
+            b = fresh_publication_request(&app, &request).await;
+            feed_generated(&mut b, &one(ADTS44));
+        }
+        let first = a.scoped_lease().expect("first lease");
+        let second = b.scoped_lease().expect("other lease");
+        let cancel_a = first.cancellation();
+        let cancel_b = second.cancellation();
+        if store_failure {
+            fs::write(scratch.config().store, b"corrupt metadata").expect("inject fault");
+            assert!(matches!(
+                manager
+                    .put(SID, put(SID, 1, 2, expires + 10_000), MAX_BPS)
+                    .await,
+                Err(Error::Unavailable)
+            ));
+        } else {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = a.push(|_, _| panic!("synthetic failure inside a scoped ingest"));
+            }));
+            assert!(panic.is_err());
+        }
+        // No intervening gate read, push or lease release should be needed
+        // for a quiet publisher to learn of the failure.
+        assert!(*cancel_a.borrow() && *cancel_b.borrow());
+        assert!(app.streams.get(EVENT).is_none());
+        assert!(app.streams.get(SECOND).is_none());
+        assert!(b.push(|_, _| panic!("media after cutoff")).is_err());
+        assert!(matches!(manager.status(SID).await, Err(Error::Unavailable)));
+        a.end();
+        b.end();
+        first.protocol_stopped();
+        second.protocol_stopped();
+        let mut ids = Vec::new();
+        let files = if store_failure { 3 } else { 2 };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ids.len() < files {
+                let item = callbacks.recv().await.expect("completion");
+                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+                if body["event"] != "recordSegmentComplete" {
+                    assert_eq!(body["event"], "unpublish");
+                    continue;
+                }
+                assert_eq!(body["recordingState"], "incomplete");
+                assert_eq!(body["recordingReason"], "ingest-error");
+                let samples = recording_samples(&body);
+                assert!(samples > 0, "preserved a real accepted prefix");
+                if body["connectionEpoch"] == 2 {
+                    assert_eq!(samples, 1, "preserved terminal AAC");
+                }
+                ids.push((
+                    body["sessionId"].as_str().expect("scope").to_owned(),
+                    body["connectionEpoch"].as_u64().expect("epoch"),
+                ));
+            }
+        })
+        .await
+        .expect("writer completion");
+        ids.sort();
+        let mut expected = vec![(SID.to_owned(), 1), (NEXT_SID.to_owned(), 1)];
+        if store_failure {
+            expected.push((NEXT_SID.to_owned(), 2));
+        }
+        assert_eq!(ids, expected);
+    }
 }
 
 #[tokio::test]

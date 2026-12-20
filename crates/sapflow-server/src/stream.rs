@@ -1763,6 +1763,21 @@ impl Registry {
     /// already accepted before the authority gate closed, then finalise its
     /// recorder. A delayed old owner cannot terminate a replacement stream.
     pub fn terminate(&self, stream: &Arc<LiveStream>, generation: u64) -> bool {
+        self.terminate_scoped(stream, generation, false)
+    }
+
+    /// Losing the control plane can cut a recording short, even for a
+    /// healthy publisher. Only the still-bound live generation is affected.
+    pub(crate) fn interrupt_scoped(&self, stream: &Arc<LiveStream>, generation: u64) -> bool {
+        self.terminate_scoped(stream, generation, true)
+    }
+
+    fn terminate_scoped(
+        &self,
+        stream: &Arc<LiveStream>,
+        generation: u64,
+        interrupted: bool,
+    ) -> bool {
         let mut map = self.map();
         if !map
             .get(stream.path.event_id())
@@ -1770,9 +1785,18 @@ impl Registry {
         {
             return false;
         }
-        let session = stream.session();
+        let mut session = stream.session();
         if session.generation != generation || stream.lock().closed {
             return false;
+        }
+        if interrupted && session.attached {
+            session.unpublish(&stream.path);
+            // The drain can close one epoch and start another. Mark both
+            // while the session lock excludes retirement and a new claim.
+            session.invalidate_ingest();
+            stream.finish_connection(&mut session);
+            session.invalidate_ingest();
+            session.attached = false;
         }
         Self::end(&mut map, stream, session);
         true
