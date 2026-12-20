@@ -70,14 +70,20 @@ content-type: application/json
   before recording or delivery. The epoch conveys no publishing authority.
   A publisher must treat a missing or malformed hint, a changed epoch or
   a count outside its own retained range as unknown continuation.
-- On graceful server shutdown, the currently admitted RTMP publisher may
-  also receive a final `onStatus` on its publishing message stream, with
+- A boolean `sf1Close` set to true alongside the SF1 description advertises
+  a final count on a clean publisher close. After sending the matching
+  close command, keep reading until the reply or the closing deadline.
+  A partial interleaved message, invalid media or a transport cut cannot
+  earn a clean close. With older SF1 origins the absence of this field
+  means ordinary closes have no promised receipt.
+- For a negotiated close or graceful server shutdown, the currently
+  admitted publisher may receive a final `onStatus` on its message stream, with
   level `status`, code `NetStream.Publish.Notify` and description
   `Stopped publishing. SF1:<epoch>:<count>`. The server seals its last AAC
   part first. The cumulative count includes the terminal drain and
   excludes partial tags and bytes still in flight. It has the same
-  packaging-only meaning as the start count. A stopped live recording
-  remains incomplete. Replaced and revoked owners receive no final count.
+  packaging-only meaning as the start count. A server shutdown during
+  a live recording still leaves that recording incomplete. Replaced and revoked owners receive no final count.
   Delivery is best effort within the stop deadline. The server sends FIN
   and briefly drains input without ingesting it. A publisher should close
   promptly and trust a final count only for its own matching stream and
