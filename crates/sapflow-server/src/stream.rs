@@ -26,6 +26,8 @@ pub struct LiveStream {
     session: Mutex<Session>,
     #[cfg(test)]
     pub(crate) panic_on_finish: AtomicBool,
+    #[cfg(test)]
+    pub(crate) panic_on_roll: AtomicBool,
     version: watch::Sender<u64>,
     fragments: Budget,
     /// When the stream was first claimed, for [`STARTING_FOR`].
@@ -380,6 +382,17 @@ impl Session {
             callbacks.send(path, sapflow_core::StreamEvent::Unpublish);
         }
     }
+
+    /// A panic may straddle a codec change. Both writers must see the
+    /// failure before either channel can close and commit its status.
+    fn invalidate_ingest(&mut self) {
+        self.rtmp_progress = None;
+        self.stopped_live = false;
+        self.mark_recording_incomplete(self.generation, IncompleteReason::IngestError);
+        if let Some((_, outgoing)) = &self.outgoing {
+            outgoing.mark_incomplete(IncompleteReason::IngestError);
+        }
+    }
 }
 
 /// Encoded availability only: neither fetching nor decoding has occurred.
@@ -486,6 +499,8 @@ impl LiveStream {
             }),
             #[cfg(test)]
             panic_on_finish: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_on_roll: AtomicBool::new(false),
             version: watch::Sender::new(0),
             fragments,
             claimed: Instant::now(),
@@ -494,9 +509,7 @@ impl LiveStream {
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        // Release builds unwind (panic = "unwind"): a panic while holding
-        // the lock ends only the task it happened in, and the next holder
-        // takes the state as it was left.
+        // Recover access for teardown. Never resume a poisoned presentation.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -504,11 +517,17 @@ impl LiveStream {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Check under session ownership. A transport can catch a panic before
+    /// retiring its publication, or a competing claim can get there first.
+    pub(crate) fn poisoned(&self) -> bool {
+        self.session.is_poisoned() || self.state.is_poisoned()
+    }
+
     /// Snapshot one independently decodable completed part from this exact
     /// connection's run. Retained old media and pending first IDRs do not qualify.
     pub fn connection_media(&self, generation: u64) -> Option<ConnectionMediaSnapshot> {
         let session = self.session();
-        if session.generation != generation || !session.attached {
+        if session.generation != generation || !session.attached || self.poisoned() {
             return None;
         }
         let state = self.lock();
@@ -673,21 +692,30 @@ impl LiveStream {
     /// too, potentially during an unrelated unwind. Invalidate the receipt
     /// and mark all open writers before the registry releases the path.
     fn finish_connection(&self, session: &mut Session) -> bool {
+        if self.poisoned() {
+            // The parser or writer could be halfway through a mutation.
+            // Preserve what was queued, without attempting another push.
+            session.unpublish(&self.path);
+            session.invalidate_ingest();
+            return false;
+        }
+        let unwinding = std::thread::panicking();
+        if unwinding {
+            // The connection task failed outside these locks. We can still
+            // drain accepted media, but a roll may release a writer first.
+            session.invalidate_ingest();
+        }
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.drain_connection(session);
         }))
-        .is_ok()
+        .is_err()
         {
+            tracing::error!(path = %self.path.as_path(), "terminal ingest panicked, closing stream");
+        } else if !unwinding {
             return true;
         }
-        tracing::error!(path = %self.path.as_path(), "terminal ingest panicked, closing stream");
         session.unpublish(&self.path);
-        session.rtmp_progress = None;
-        session.stopped_live = false;
-        session.mark_recording_incomplete(session.generation, IncompleteReason::IngestError);
-        if let Some((_, outgoing)) = &session.outgoing {
-            outgoing.mark_incomplete(IncompleteReason::IngestError);
-        }
+        session.invalidate_ingest();
         false
     }
 
@@ -809,14 +837,18 @@ impl LiveStream {
             self.resume_recording(session, now);
             return false;
         }
-        let mut outgoing = session.recorder.take();
-        let unrecorded = outgoing
+        // Keep the old writer in the session through feed, epoch lookup and
+        // creating its successor. If any of those unwinds, retirement still
+        // owns the writer and can mark it before channel closure.
+        let unrecorded = session
+            .recorder
             .as_mut()
             .is_some_and(|recorder| !self.feed_outgoing(recorder));
         // A roll from a recording that never started (an epoch never
         // served, as at a start-up change while part timing is learnt)
         // makes no more files: it spends nothing.
-        let started = outgoing
+        let started = session
+            .recorder
             .as_ref()
             .is_some_and(|recorder| recorder.last_part().is_some());
         let roll = if session.recorder_factory.is_some() {
@@ -824,22 +856,27 @@ impl LiveStream {
         } else {
             Roll::Record
         };
-        let epoch = outgoing
+        let epoch = session
+            .recorder
             .as_ref()
             .and_then(|recorder| self.recorded_epoch(recorder));
-        if let (Some(recorder), Some(epoch)) = (&outgoing, epoch)
+        if let (Some(recorder), Some(epoch)) = (&session.recorder, epoch)
             && lost.contains(&epoch)
         {
             recorder.mark_incomplete(IncompleteReason::MediaLoss);
         }
-        session.recorder = match roll {
+        #[cfg(test)]
+        if self.panic_on_roll.swap(false, Ordering::Relaxed) {
+            panic!("synthetic recorder rollover failure");
+        }
+        let successor = match roll {
             Roll::Record => session
                 .recorder_factory
                 .as_ref()
                 .map(RecorderFactory::start),
             Roll::RanOut => {
                 // The file that ran out: epochs after it are not recorded.
-                if let Some(recorder) = &outgoing {
+                if let Some(recorder) = &session.recorder {
                     recorder.mark_incomplete(IncompleteReason::EpochRate);
                 }
                 tracing::warn!(
@@ -851,6 +888,7 @@ impl LiveStream {
             }
             Roll::Skip => None,
         };
+        let outgoing = std::mem::replace(&mut session.recorder, successor);
         if let (Some(recorder), Some(epoch)) = (outgoing, epoch)
             && open == Some(epoch)
         {
@@ -879,7 +917,7 @@ impl LiveStream {
             return;
         };
         session.rolls.resume();
-        let mut recorder = factory.start();
+        let recorder = session.recorder.insert(factory.start());
         recorder.mark_incomplete(IncompleteReason::EpochRate);
         let skipped = session.rolls.skipped();
         recorder.feed(tracks, parts.into_iter().filter(|p| p.id >= from).collect());
@@ -888,7 +926,6 @@ impl LiveStream {
             skipped,
             "recording resumes after codec changes that came too often"
         );
-        session.recorder = Some(recorder);
     }
 
     /// Of the current epoch's retained `parts`, the earliest that begins a
@@ -1441,15 +1478,16 @@ impl Registry {
                         .map_err(|_| ClaimError::PublisherLimit)?,
                 });
             }
-            let mut drained = true;
+            let mut drained = !stream.poisoned();
             if session.attached {
                 // Preserve accepted terminal parser input and recorder loss
                 // attribution before replacing the source under this owner.
                 // An attached RTMP socket has not retired cleanly. Its
                 // eventual EOF notice will be stale after the generation
                 // changes. Mark both sides of a possible terminal roll.
-                let interrupted_rtmp =
-                    !session.closed_cleanly() && matches!(&stream.lock().ingest, Source::Flv(_));
+                let interrupted_rtmp = drained
+                    && !session.closed_cleanly()
+                    && matches!(&stream.lock().ingest, Source::Flv(_));
                 if interrupted_rtmp {
                     session.mark_recording_incomplete(
                         session.generation,
@@ -1678,7 +1716,11 @@ impl Registry {
             session.attached = false;
             session.publication_permit = None;
             // Only stop_all may seal a still-current owner before its socket retires.
-            let receipt = if std::mem::take(&mut session.stopped_live) && !session.revoked {
+            let receipt = if std::mem::take(&mut session.stopped_live)
+                && !session.revoked
+                && !stream.poisoned()
+                && !std::thread::panicking()
+            {
                 session.rtmp_progress
             } else {
                 None
@@ -1814,6 +1856,9 @@ impl Registry {
         // owes its callback before the drain can release a writer.
         if session.attached {
             stream.finish_connection(&mut session);
+        } else if stream.poisoned() {
+            // A held presentation can be poisoned after its owner retired.
+            session.invalidate_ingest();
         }
         session.attached = false;
         session.publication_permit = None;

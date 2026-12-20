@@ -2039,10 +2039,9 @@ fn reanchor(source: &mut Source, setup: Setup, now: SystemTime) -> Result<Update
 /// session ends or the media is refused.
 ///
 /// A3.4: each step on the publication runs under `catch_unwind`. A panic
-/// (in the ingest, the muxer or the recorder) marks the recording, ends
-/// the publication as any end does (held for a reconnect, if it had
-/// published), and has the owner close the session, counted as
-/// `panicked`. The stream's locks shrug off the poisoning.
+/// (in the ingest, the muxer or the recorder) marks the recording and
+/// has the owner close the session, counted as `panicked`. The registry
+/// discards a poisoned presentation without attempting to resume it.
 async fn ingest(
     whip: Arc<Whip>,
     id: SessionId,

@@ -814,7 +814,7 @@ impl Publication {
 
     /// Whether this connection still owns its stream.
     fn owns(&self, session: &crate::stream::Session) -> bool {
-        session.owns_connection(self.generation)
+        session.owns_connection(self.generation) && !self.stream.poisoned()
     }
 
     fn push_open(
@@ -1183,6 +1183,134 @@ pub(crate) mod loss_tests {
             assert_eq!(completion["recordingReason"], "ingest-error");
             assert!(fixture.callbacks.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn task_unwind_drains_a_healthy_tail_but_never_holds_or_finalises_it() {
+        let mut fixture = Fixture::new();
+        let mut owner = fixture.begin_kind(SourceKind::Flv);
+        owner.grace = Duration::from_secs(60);
+        owner.advertise_rtmp().expect("offer");
+        audio_batch(&mut owner);
+        fixture.expect_callback("publish");
+        let task = tokio::spawn(async move {
+            let _owner = owner;
+            panic!("synthetic failure outside the ingest locks");
+        });
+        assert!(task.await.expect_err("failed task").is_panic());
+        assert!(fixture.app.streams.get("event-a").is_none());
+        assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+        fixture.expect_callback("unpublish");
+        let body = fixture.completion("incomplete").await;
+        assert_eq!(body["recordingReason"], "ingest-error");
+        assert_eq!(super::terminal_tests::recording_samples(&body), 120);
+    }
+
+    fn audio_batch(owner: &mut Publication) {
+        owner
+            .push(|source, now| {
+                let Source::Flv(flv) = source else {
+                    unreachable!()
+                };
+                let mut update = flv.declare_tracks(sapflow_hls::TrackSet::AudioOnly, now)?;
+                update.merge(flv.audio_at(0, &[0xaf, 0, 0x11, 0x88], now)?);
+                let mut sample = [0x5a; 66];
+                sample[..2].copy_from_slice(&[0xaf, 1]);
+                for frame in 0..120u32 {
+                    update.merge(flv.audio_at(frame * 1024 / 48, &sample, now)?);
+                }
+                Ok(update)
+            })
+            .expect("one batch of 120 complete AAC tags");
+    }
+
+    #[tokio::test]
+    async fn a_caught_ingest_panic_blocks_later_pushes_and_receipts_even_on_server_stop() {
+        for stop in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut owner = fixture.begin_kind(SourceKind::Flv);
+            owner.grace = Duration::from_secs(60);
+            owner.advertise_rtmp().expect("offer");
+            audio_batch(&mut owner);
+            fixture.expect_callback("publish");
+            let stream = owner.stream.clone();
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = owner.push(|source, now| {
+                    let Source::Flv(flv) = source else {
+                        unreachable!()
+                    };
+                    flv.audio_at(2560, &[0xaf, 1, 2], now)?;
+                    panic!("synthetic ingest failure after parser mutation");
+                });
+            }));
+            assert!(failed.is_err());
+            assert!(stream.poisoned());
+            assert!(stream.connection_media(owner.generation).is_none());
+            assert!(owner.push_rtmp_audio(2581, &[0xaf, 1, 3]).is_err());
+            stream.panic_on_finish.store(true, Ordering::Relaxed);
+            if stop {
+                assert_eq!(fixture.app.streams.stop_all().live, 1);
+            }
+            assert_eq!(owner.end_rtmp(true), None);
+            assert!(stream.panic_on_finish.load(Ordering::Relaxed), "no retry");
+            assert!(fixture.app.streams.get("event-a").is_none());
+            assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+            fixture.expect_callback("unpublish");
+            let body = fixture.completion("incomplete").await;
+            let samples = super::terminal_tests::recording_samples(&body);
+            assert!((1..=120).contains(&samples), "queued prefix only");
+            assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_roll_panic_keeps_the_old_writer_until_a_racing_claim_closes_it() {
+        let mut fixture = Fixture::new();
+        let mut first = fixture.begin();
+        Fixture::feed(&mut first);
+        fixture.expect_callback("publish");
+        first.grace = Duration::from_secs(60);
+        first.end();
+        fixture.expect_callback("unpublish");
+        let mut owner = fixture.begin_kind(SourceKind::Flv);
+        let (epoch, _) = owner.advertise_rtmp().expect("offer");
+        let stream = owner.stream.clone();
+        stream.panic_on_roll.store(true, Ordering::Relaxed);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            audio_batch(&mut owner);
+        }));
+        assert!(failed.is_err());
+        assert!(!stream.panic_on_roll.load(Ordering::Relaxed));
+        assert!(stream.session().recorder.is_some(), "writer still owned");
+        fixture.expect_callback("publish");
+        let mut next = fixture.begin_kind(SourceKind::Flv);
+        assert!(!Arc::ptr_eq(&next.stream, &stream));
+        let receipt = next.advertise_rtmp().expect("new offer");
+        assert_ne!(receipt.0, epoch);
+        fixture.expect_callback("unpublish");
+        assert_eq!(owner.end_rtmp(true), None);
+        let body = fixture.completion("incomplete").await;
+        assert_eq!(body["recordingReason"], "ingest-error");
+        assert_eq!(next.end_rtmp(true), Some(receipt));
+        assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_owners_unwind_cannot_taint_a_resumed_recording() {
+        let mut fixture = Fixture::new();
+        let mut first = fixture.begin();
+        Fixture::feed(&mut first);
+        let mut next = fixture.begin();
+        assert!(Arc::ptr_eq(&first.stream, &next.stream));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _first = first;
+            panic!("synthetic failure in a superseded connection");
+        }));
+        assert!(failed.is_err());
+        Fixture::feed(&mut next);
+        next.end();
+        fixture.completion("finalised").await;
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 0);
     }
 
     #[tokio::test]
