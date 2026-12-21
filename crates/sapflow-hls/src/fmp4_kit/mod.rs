@@ -1,11 +1,15 @@
-//! The ForgeSworn fmp4-kit writer with allocation enabled.
-//! Source <https://github.com/forgesworn/fmp4-kit/tree/c49a8edb57e71c4b51c01cda921adfba00fb9ac3>
+//! The ForgeSworn fmp4-kit writer and demuxer with allocation enabled.
+//! Source <https://github.com/forgesworn/fmp4-kit/tree/bd8bb6a492eaa3607a74740b34d6b6ae618b9ee5>
 //! Regenerate with scripts/sync-fmp4-kit.py.
 #![forbid(unsafe_code)]
 
+#[allow(clippy::unwrap_used)]
 mod fragment;
 mod init;
+#[allow(clippy::unwrap_used)]
 mod parts;
+pub mod read;
+#[allow(clippy::unwrap_used)]
 mod write;
 
 pub use parts::Parts;
@@ -47,6 +51,12 @@ pub enum Error {
     },
     /// The requested output storage could not be reserved.
     Allocation,
+    /// Malformed ISO BMFF box or unsupported wire layout.
+    InvalidFormat,
+    /// Input ends before the declared box or field.
+    Truncated,
+    /// Input exceeds bounded parser limits.
+    LimitExceeded,
 }
 
 impl core::fmt::Display for Error {
@@ -60,6 +70,9 @@ impl core::fmt::Display for Error {
             Self::Progress => f.write_str("advance exceeds remaining fragment length"),
             Self::Capacity { required } => write!(f, "need {required} output bytes"),
             Self::Allocation => f.write_str("cannot reserve output buffer"),
+            Self::InvalidFormat => f.write_str("malformed ISO BMFF box or unsupported layout"),
+            Self::Truncated => f.write_str("truncated ISO BMFF input"),
+            Self::LimitExceeded => f.write_str("input exceeds bounded parser limits"),
         }
     }
 }

@@ -322,6 +322,12 @@ independent consumers, packaging, interoperability and performance evidence
 are deliverables alongside the apps. OBS adapters and a later desktop studio
 remain explicitly scoped proposals until their product decisions are made.
 
+The [live remux engine goal](docs/live-remux-engine-goal.md) sequences the
+head-to-head FFmpeg benchmark and standalone zero-dependency MIT container and
+bitstream kits (`fmp4-kit` read side, `mpegts-kit`, `bitstream-kit`, Enhanced
+RTMP and HEVC/AV1/Opus parity) without altering existing origin, recording or
+mobile gates.
+
 The linked [competition and distribution review](docs/mobile-competitive-review.md)
 adds our own SRT/RTMP client requirement, measured native-performance targets,
 open-source/free Android distribution and always-free V4V broadcasting.

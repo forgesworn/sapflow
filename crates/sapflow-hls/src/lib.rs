@@ -32,6 +32,9 @@ pub use tracks::TrackSet;
 mod aac_golden_tests;
 
 #[cfg(test)]
+mod fmp4_read_tests;
+
+#[cfg(test)]
 mod audio_only_tests;
 
 #[cfg(test)]

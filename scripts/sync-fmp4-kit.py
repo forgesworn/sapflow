@@ -6,7 +6,7 @@ import argparse
 import re
 import subprocess
 
-REV = "c49a8edb57e71c4b51c01cda921adfba00fb9ac3"
+REV = "bd8bb6a492eaa3607a74740b34d6b6ae618b9ee5"
 DEST = Path(__file__).resolve().parents[1] / "crates/sapflow-hls/src/fmp4_kit"
 
 
@@ -22,23 +22,31 @@ def main():
     repo = parser.parse_args().checkout
     DEST.mkdir(exist_ok=True)
     (DEST / "LICENSE").write_text(source(repo, "LICENSE"))
-    for module in ("lib", "fragment", "init", "parts", "write"):
+    for module in ("lib", "fragment", "init", "parts", "read", "write"):
         rust = source(repo, f"src/{module}.rs")
         if module == "lib":
             module = "mod"
             rust = (
-                "//! The ForgeSworn fmp4-kit writer with allocation enabled.\n"
+                "//! The ForgeSworn fmp4-kit writer and demuxer with allocation enabled.\n"
                 f"//! Source <https://github.com/forgesworn/fmp4-kit/tree/{REV}>\n"
                 "//! Regenerate with scripts/sync-fmp4-kit.py.\n"
                 + rust[rust.index("#![forbid(unsafe_code)]"):]
             ).replace("extern crate alloc;\n", "")
+            for mod_name in ("fragment", "parts", "write"):
+                rust = rust.replace(
+                    f"mod {mod_name};",
+                    f"#[allow(clippy::unwrap_used)]\nmod {mod_name};",
+                )
         # The embedding crate already has std. Resolve sibling modules locally.
         rust = re.sub(r'(?m)^[ \t]*#\[cfg\(feature = "alloc"\)\]\n', "", rust)
         rust = rust.replace("use crate::", "use super::").replace("alloc::vec::Vec", "Vec")
         # Keep the upstream examples executable in sapflow-hls doctests.
         rust = rust.replace("fmp4_kit::", "sapflow_hls::fmp4_kit::")
         (DEST / f"{module}.rs").write_text(rust)
-    subprocess.run(["rustfmt", "--edition", "2024", DEST / "mod.rs"], check=True)
+    subprocess.run(
+        ["rustfmt", "--edition", "2024", *sorted(DEST.glob("*.rs"))],
+        check=True,
+    )
 
 
 if __name__ == "__main__":

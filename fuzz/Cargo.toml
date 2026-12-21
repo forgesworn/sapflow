@@ -329,3 +329,17 @@ path = "fuzz_targets/proxy_protocol_v2.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fmp4_kit_init"
+path = "fuzz_targets/fmp4_kit_init.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmp4_kit_fragment"
+path = "fuzz_targets/fmp4_kit_fragment.rs"
+test = false
+doc = false
+bench = false

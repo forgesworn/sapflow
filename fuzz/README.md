@@ -140,6 +140,8 @@ source-EOF qualification. No Rust build is involved.
 | `whip_router` | Two scripted publishers' sessions in one router (`sapflow_whip::Router`): honest checks with and without USE-CANDIDATE, from the publisher's tuple or the other publisher's, DTLS, audio and video, raw bytes from four strangers, copies of anything sent so far from a stranger or the other publisher's tuple, time and closes. After every datagram in and every one out: every tuple has been sent at most four times what it sent, across both sessions; a stranger that has sent only its own bytes gets nothing; none is over 1500 bytes; feedback to a publisher authenticates with its keys, unless a check or copy for the other publisher's session has come from its tuple (that session may then send its feedback there). After every step: the router's deadline index holds exactly each session's deadline, every owned tuple's owner is live, and a closed session is gone |
 | `whip_request` | The WHIP listener's request rules (`whip_request.rs`) over the heads `http_lite.rs` parses: the route and method (404, or 405 with `Allow`), the offer's content type and single `content-length` against 16 KiB (415, 413, 400), CORS only for a configured origin, `X-Forwarded-For` believed only from the trusted proxy and then only its own last entry, and one bearer rule for the token's split and the token `DELETE` repeats. The seed replay test (`whip_request::tests::seeds_hold_the_fuzz_checks`) runs the same checks |
 | `whip_tcp_front` | The ICE-TCP listener's view of one connection (`whip_tcp_front.rs`): a mode byte picks a direct connection or PROXY protocol v2 from the trusted proxy (as itself or IPv4-mapped) or from another peer, then the stream is pushed in two different cuts of at most 4096 bytes. Both cuts give the same frames, client address and close; another peer is refused before a byte is read; frames are non-empty and at most 1500 bytes; a direct connection's frames are exactly the RFC 4571 decoder's; behind the proxy, frames come only after a PROXY header, whose canonical source is the client, and LOCAL or a refused header yields none. The seed replay test (`whip_tcp_front::tests::seeds_hold_the_fuzz_checks`) runs the same checks |
+| `fmp4_kit_init` | `fmp4_kit::read` initialisation segment parser (`ftyp` + `moov`/`trak`/`mdia`/`stsd`/`avcC`/`esds`/`dOps` and `mvex`): checks `parse_init` / `parse_init_prefix` agreement, `MAX_TRACKS`, prefix slice re-parse idempotency, and codec field accessors |
+| `fmp4_kit_fragment` | `fmp4_kit::read` fragment parser (`moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun` + `mdat`): checks `parse_fragment` / `parse_fragment_prefix` agreement, `MAX_TRAFS`, `MAX_TRUNS_PER_TRAF`, bounded `sample_slices`, and prefix re-parse idempotency |
 
 The pinned toolchain is newer than the installed nightly, so unlock nightly
 features on it for these builds only. Builds share the repository's
@@ -463,3 +465,22 @@ single-channel signalling validators after building the pinned sidecar with
 `python3 tools/tv-relayswarm/fetch.py && node tools/tv-relayswarm/build.mjs`.
 Both are finite deterministic mutation gates, not coverage-guided campaigns.
 CI's smoke job runs them alongside the private preview policy mutation gate.
+
+### `fmp4-kit` demux parser (`fmp4_kit_init` and `fmp4_kit_fragment`)
+
+`seeds/fmp4_kit_init/` (10 files, 12 B to 1.3 KiB) and
+`seeds/fmp4_kit_fragment/` (10 files, 116 B to 26 KiB) are generated solely from
+Sapflow's synthetic builders and FFmpeg `lavfi` (`testsrc2` and `sine`)
+fMP4 outputs, plus structural edge cases (`free`/`skip`/`styp`/`sidx` prefixes,
+deep nesting, 64-bit `size = 1` headers, negative offsets, truncation). No
+camera or microphone media is present. Regenerate with
+`cargo test -p sapflow-hls --lib -- --ignored write_fmp4_read_fuzz_seeds`;
+`fmp4_read_tests::replays_committed_fmp4_kit_fuzz_seeds` replays all seeds and
+`regressions/fmp4_kit_init/dops-zero-channels` in default workspace tests.
+
+Local AddressSanitizer + overflow campaigns (`RUSTC_BOOTSTRAP=1 cargo fuzz build -O -a`,
+run against temporary corpus copies with `-max_total_time=1200 -max_len=65536`)
+on `fmp4-kit` `e5e06a3`:
+
+- `fmp4_kit_init`: `103,995,662` executions in `1,201` s (`86,590` exec/s, `cov: 870`, `ft: 2658`, peak RSS `640` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `fmp4_kit_fragment`: `121,531,757` executions in `1,201` s (`101,192` exec/s, `cov: 443`, `ft: 1371`, peak RSS `439` MiB), `0` crashes, `0` leaks, `0` timeouts.

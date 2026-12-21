@@ -1,59 +1,45 @@
 use super::Error;
 
-/// Internal monomorphised output primitives. Callers preflight the complete size.
-pub(crate) trait Output {
-    fn put(&mut self, bytes: &[u8]);
-
-    #[inline]
-    fn u16(&mut self, n: u16) {
-        self.put(&n.to_be_bytes());
-    }
-    #[inline]
-    fn u32(&mut self, n: u32) {
-        self.put(&n.to_be_bytes());
-    }
-    #[inline]
-    fn u64(&mut self, n: u64) {
-        self.put(&n.to_be_bytes());
-    }
-    #[inline]
-    fn atom(&mut self, kind: &[u8; 4], size: u32) {
-        self.u32(size);
-        self.put(kind);
-    }
+#[inline]
+pub(crate) fn reserve_slice(dst: &mut [u8], required: usize) -> Result<&mut [u8], Error> {
+    dst.get_mut(..required).ok_or(Error::Capacity { required })
 }
 
-pub(crate) struct Buffer<'a> {
-    bytes: &'a mut [u8],
-    pos: usize,
-}
+/// Exact-length slice cursor for preflighted output.
+pub(crate) struct Cursor<'a>(&'a mut [u8]);
 
-impl<'a> Buffer<'a> {
-    pub(crate) fn new(bytes: &'a mut [u8], required: usize) -> Result<Self, Error> {
-        let bytes = bytes
-            .get_mut(..required)
-            .ok_or(Error::Capacity { required })?;
-        Ok(Self { bytes, pos: 0 })
-    }
-
-    pub(crate) fn finish(self) -> &'a [u8] {
-        debug_assert_eq!(self.pos, self.bytes.len());
-        self.bytes
-    }
-}
-
-impl Output for Buffer<'_> {
+impl<'a> Cursor<'a> {
     #[inline]
-    fn put(&mut self, bytes: &[u8]) {
-        let end = self.pos + bytes.len();
-        self.bytes[self.pos..end].copy_from_slice(bytes);
-        self.pos = end;
+    pub(crate) fn new(bytes: &'a mut [u8]) -> Self {
+        Self(bytes)
     }
-}
 
-impl Output for Vec<u8> {
     #[inline]
-    fn put(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+    pub(crate) fn take(&mut self, n: usize) -> &'a mut [u8] {
+        self.0.split_off_mut(..n).unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn take_array<const N: usize>(&mut self) -> &'a mut [u8; N] {
+        let (head, tail) = core::mem::take(&mut self.0)
+            .split_first_chunk_mut::<N>()
+            .unwrap();
+        self.0 = tail;
+        head
+    }
+
+    #[inline]
+    pub(crate) fn put(&mut self, bytes: &[u8]) {
+        self.take(bytes.len()).copy_from_slice(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn put_array<const N: usize>(&mut self, bytes: &[u8; N]) {
+        *self.take_array::<N>() = *bytes;
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) {
+        debug_assert!(self.0.is_empty());
     }
 }

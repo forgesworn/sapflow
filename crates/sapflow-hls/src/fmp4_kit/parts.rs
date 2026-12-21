@@ -1,4 +1,4 @@
-use super::{Error, Fragment, Sample, Track, TrackRun};
+use super::{Error, Fragment, Sample, Track, TrackRun, write::reserve_slice};
 
 /// Remaining slices of one MP4 fragment, starting with the header.
 ///
@@ -13,20 +13,86 @@ pub struct Parts<'a> {
     remaining: usize,
 }
 
+#[derive(Clone)]
+struct Chunks<'a> {
+    first: &'a [u8],
+    samples: &'a [Sample<'a>],
+    runs: &'a [TrackRun<'a>],
+    last: &'a [u8],
+}
+
+impl<'a> Iterator for Chunks<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if !self.first.is_empty() {
+            return Some(core::mem::take(&mut self.first));
+        }
+        loop {
+            if let Some((sample, rest)) = self.samples.split_first() {
+                self.samples = rest;
+                if !sample.data.is_empty() {
+                    return Some(sample.data);
+                }
+                continue;
+            }
+            if let Some((run, rest)) = self.runs.split_first() {
+                self.runs = rest;
+                self.samples = run.samples;
+                continue;
+            }
+            if !self.last.is_empty() {
+                return Some(core::mem::take(&mut self.last));
+            }
+            return None;
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, mut init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        if !self.first.is_empty() {
+            init = f(init, self.first);
+        }
+        for sample in self.samples {
+            if !sample.data.is_empty() {
+                init = f(init, sample.data);
+            }
+        }
+        for run in self.runs {
+            for sample in run.samples {
+                if !sample.data.is_empty() {
+                    init = f(init, sample.data);
+                }
+            }
+        }
+        if !self.last.is_empty() {
+            init = f(init, self.last);
+        }
+        init
+    }
+}
+
 impl<'a> Parts<'a> {
     /// Total number of bytes still to send.
+    #[inline]
     pub fn remaining(&self) -> usize {
         self.remaining
     }
 
     /// Borrow non-empty buffers in wire order without changing the cursor.
     /// Take only as many as the destination can accept in one call.
+    #[inline]
     pub fn chunks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
-        core::iter::once(self.first)
-            .chain(self.samples.iter().map(|s| s.data))
-            .chain(self.runs.iter().flat_map(|r| r.samples).map(|s| s.data))
-            .chain(core::iter::once(self.last))
-            .filter(|s| !s.is_empty())
+        Chunks {
+            first: self.first,
+            samples: self.samples,
+            runs: self.runs,
+            last: self.last,
+        }
     }
 
     /// Consume exactly the bytes accepted by the destination. Zero is a no-op.
@@ -44,22 +110,39 @@ impl<'a> Parts<'a> {
             return Ok(());
         }
         self.remaining -= count;
-        while count > self.first.len() {
-            count -= self.first.len();
-            while self.samples.is_empty() && !self.runs.is_empty() {
-                self.samples = self.runs[0].samples;
-                self.runs = &self.runs[1..];
+        let mut first = self.first;
+        if count <= first.len() {
+            self.first = &first[count..];
+            return Ok(());
+        }
+        let mut samples = self.samples;
+        let mut runs = self.runs;
+        let mut last = self.last;
+        loop {
+            count -= first.len();
+            while samples.is_empty() {
+                let Some((run, rest)) = runs.split_first() else {
+                    break;
+                };
+                samples = run.samples;
+                runs = rest;
             }
-            if let Some((next, rest)) = self.samples.split_first() {
-                self.first = next.data;
-                self.samples = rest;
+            if let Some((next, rest)) = samples.split_first() {
+                first = next.data;
+                samples = rest;
             } else {
                 // The checked remaining length guarantees a packed audio tail.
-                self.first = core::mem::take(&mut self.last);
-                debug_assert!(!self.first.is_empty());
+                first = core::mem::take(&mut last);
+                debug_assert!(!first.is_empty());
+            }
+            if count <= first.len() {
+                break;
             }
         }
-        self.first = &self.first[count..];
+        self.first = &first[count..];
+        self.samples = samples;
+        self.runs = runs;
+        self.last = last;
         Ok(())
     }
 }
@@ -83,10 +166,15 @@ impl<'a> Fragment<'a> {
     where
         'a: 'b,
     {
+        let first = self.write_header(header)?;
+        let (samples, runs) = match self.runs.split_first() {
+            Some((run, rest)) => (run.samples, rest),
+            None => (&[][..], &[][..]),
+        };
         Ok(Parts {
-            first: self.write_header(header)?,
-            samples: &[],
-            runs: self.runs,
+            first,
+            samples,
+            runs,
             last: &[],
             remaining: self.encoded_len(),
         })
@@ -119,31 +207,37 @@ impl<'a> Fragment<'a> {
         'a: 'b,
     {
         let required = self.packed_audio_len();
-        let scratch = scratch
-            .get_mut(..required)
-            .ok_or(Error::Capacity { required })?;
-        self.write_header(scratch)?;
+        let header_len = self.header_len();
+        let scratch = reserve_slice(scratch, required)?;
+        let (header_dst, mut audio_dst) = scratch.split_at_mut(header_len);
+        self.write_header_exact(header_dst);
         let mut video = &[][..];
-        let mut at = self.header_len();
-        let mut split = required;
+        let mut video_before_audio = false;
+        let mut saw_audio = false;
         for run in self.runs {
             match run.track {
                 Track::Video if !run.samples.is_empty() => {
                     video = run.samples;
-                    split = at;
+                    video_before_audio = !saw_audio;
                 }
                 Track::Audio => {
-                    for sample in run.samples {
-                        let end = at + sample.data.len();
-                        scratch[at..end].copy_from_slice(sample.data);
-                        at = end;
+                    if !run.samples.is_empty() {
+                        saw_audio = true;
+                        for sample in run.samples {
+                            let slot = audio_dst.split_off_mut(..sample.data.len()).unwrap();
+                            slot.copy_from_slice(sample.data);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        debug_assert_eq!(at, required);
-        let (first, last) = scratch.split_at(split);
+        debug_assert!(audio_dst.is_empty());
+        let (first, last) = if video_before_audio {
+            scratch.split_at(header_len)
+        } else {
+            (&*scratch, &[][..])
+        };
         Ok(Parts {
             first,
             samples: video,
