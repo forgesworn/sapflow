@@ -3,6 +3,7 @@ use super::*;
 use crate::muxer::Entry;
 
 const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+const TS_SIZE: usize = 188;
 
 fn samples(ingest: &TsIngest) -> usize {
     use mp4_atom::Decode;

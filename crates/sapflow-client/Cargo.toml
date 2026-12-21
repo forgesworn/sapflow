@@ -8,8 +8,10 @@ license.workspace = true
 
 [dependencies]
 h264-reader = "=0.10.0"
-mpeg2ts = "=0.6.1"
 sapflow-srt = { path = "../sapflow-srt" }
+
+[dev-dependencies]
+mpeg2ts = "=0.6.1"
 
 [lints]
 workspace = true

@@ -31,6 +31,7 @@ const TS_CHUNK: usize = 7 * 188;
 enum Stage {
     All,
     TsDemux,
+    TsDemuxMpeg2ts,
     H264Annexb,
     Adts,
     Avcc,
@@ -45,6 +46,7 @@ impl Stage {
         match s {
             "all" => Ok(Self::All),
             "ts-demux" => Ok(Self::TsDemux),
+            "ts-demux-mpeg2ts" => Ok(Self::TsDemuxMpeg2ts),
             "h264-annexb" => Ok(Self::H264Annexb),
             "adts" => Ok(Self::Adts),
             "avcc" => Ok(Self::Avcc),
@@ -106,7 +108,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             }
             "--help" => {
                 println!(
-                    "remux-hotpath-bench [--ts PATH] [--flv PATH] [--opus-raw PATH] [--stage all|ts-demux|h264-annexb|adts|avcc|fmp4-write|ts-full|flv-full|opus-fmp4] [--warmup 2] [--rounds 20] [--dump-ts-fmp4 PATH] [--dump-flv-fmp4 PATH] [--dump-opus-fmp4 PATH]"
+                    "remux-hotpath-bench [--ts PATH] [--flv PATH] [--opus-raw PATH] [--stage all|ts-demux|ts-demux-mpeg2ts|h264-annexb|adts|avcc|fmp4-write|ts-full|flv-full|opus-fmp4] [--warmup 2] [--rounds 20] [--dump-ts-fmp4 PATH] [--dump-flv-fmp4 PATH] [--dump-opus-fmp4 PATH]"
                 );
                 std::process::exit(0);
             }
@@ -281,28 +283,46 @@ struct ExtractedTs {
 }
 
 fn extract_ts(ts: &[u8]) -> Result<ExtractedTs, Box<dyn Error>> {
-    let mut reader = PesPacketReader::new(TsPacketReader::new(ts));
+    let mut demux = sapflow_hls::mpegts_kit::Demuxer::with_defaults();
     let mut clock = Unwrapper::default();
     let mut video_pes = Vec::new();
     let mut audio_pes = Vec::new();
-    while let Some(pes) = reader.read_pes_packet()? {
+    let mut push_pes = |pes: sapflow_hls::mpegts_kit::PesPacket<'_>| {
         let Some(pts_raw) = pes.header.pts.map(|t| t.as_u64()) else {
-            continue;
+            return;
         };
         match pes.header.stream_id.as_u8() {
             0xe0..=0xef => {
                 let dts_raw = pes.header.dts.map_or(pts_raw, |t| t.as_u64());
                 let dts = clock.unwrap(dts_raw);
                 let pts = dts + signed_delta(pts_raw, dts_raw);
-                video_pes.push((dts, pts, pes.data));
+                video_pes.push((dts, pts, pes.data.to_vec()));
             }
             0xc0..=0xdf => {
                 let pts = clock.unwrap(pts_raw);
-                audio_pes.push((pts, pes.data));
+                audio_pes.push((pts, pes.data.to_vec()));
             }
             _ => {}
         }
+    };
+    for chunk in ts.chunks(TS_CHUNK) {
+        demux
+            .push(chunk, |ev| -> Result<(), Box<dyn Error>> {
+                if let sapflow_hls::mpegts_kit::DemuxEvent::Pes(pes) = ev {
+                    push_pes(pes);
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("demux push failed: {e:?}"))?;
     }
+    demux
+        .finish(true, |ev| -> Result<(), Box<dyn Error>> {
+            if let sapflow_hls::mpegts_kit::DemuxEvent::Pes(pes) = ev {
+                push_pes(pes);
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("demux finish failed: {e:?}"))?;
     Ok(ExtractedTs {
         video_pes,
         audio_pes,
@@ -496,6 +516,37 @@ fn run_ts_stages(
 
     if matches!(stage, Stage::All | Stage::TsDemux) {
         report_stage("ts-demux", warmup, rounds, ts_parts, |_| {
+            let mut demux = sapflow_hls::mpegts_kit::Demuxer::with_defaults();
+            let mut bytes = 0u64;
+            let mut packets = 0u64;
+            let mut hasher = Sha256::new();
+            let mut on_event = |ev: sapflow_hls::mpegts_kit::DemuxEvent<'_>| -> Result<(), ()> {
+                if let sapflow_hls::mpegts_kit::DemuxEvent::Pes(pes) = ev {
+                    let d = black_box(pes.data);
+                    bytes += d.len() as u64;
+                    packets += 1;
+                    hasher.update((d.len() as u32).to_be_bytes());
+                    if let Some(&first) = d.first() {
+                        hasher.update([first]);
+                    }
+                }
+                Ok(())
+            };
+            for chunk in ts.chunks(TS_CHUNK) {
+                demux
+                    .push(chunk, &mut on_event)
+                    .map_err(|_| "mpegts-kit push error")?;
+            }
+            demux
+                .finish(true, &mut on_event)
+                .map_err(|_| "mpegts-kit finish error")?;
+            hasher.update(packets.to_be_bytes());
+            Ok((bytes, hasher.finalize().into()))
+        })?;
+    }
+
+    if matches!(stage, Stage::TsDemuxMpeg2ts) {
+        report_stage("ts-demux-mpeg2ts", warmup, rounds, ts_parts, |_| {
             let mut reader = PesPacketReader::new(TsPacketReader::new(ts));
             let mut bytes = 0u64;
             let mut packets = 0u64;
@@ -798,6 +849,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             args.stage,
             Stage::All
                 | Stage::TsDemux
+                | Stage::TsDemuxMpeg2ts
                 | Stage::H264Annexb
                 | Stage::Adts
                 | Stage::Fmp4Write

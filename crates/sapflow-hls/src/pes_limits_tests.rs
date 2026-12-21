@@ -1,14 +1,17 @@
 //! Original generated TS exercises retention before a PES reaches the muxer.
 use super::*;
 use mpeg2ts::es::{StreamId, StreamType};
+use mpeg2ts::pes::PesHeader;
 use mpeg2ts::time::Timestamp;
 use mpeg2ts::ts::payload::{Bytes as TsBytes, Pes};
 use mpeg2ts::ts::{
-    ContinuityCounter, TransportScramblingControl, TsHeader, TsPacketWriter, WriteTsPacket,
+    ContinuityCounter, Pid, ReadTsPacket, TransportScramblingControl, TsHeader, TsPacket,
+    TsPacketReader, TsPacketWriter, TsPayload, WriteTsPacket,
 };
 
 const NOW: SystemTime = SystemTime::UNIX_EPOCH;
 const PES_CAP: usize = 8 * 1024 * 1024;
+const TS_SIZE: usize = 188;
 
 fn write(packet: &TsPacket) -> Vec<u8> {
     let mut output = Vec::new();
@@ -133,23 +136,18 @@ fn oversized_raw_push_is_refused_before_copying_or_parsing() {
 
 fn retained(ingest: &TsIngest) -> usize {
     ingest
-        .pes
+        .demuxer
         .as_ref()
         .expect("healthy parser")
-        .ts_packet_reader()
-        .pending_bytes
+        .pending_bytes()
 }
 
 fn assert_failed_and_released(ingest: &mut TsIngest) {
     assert!(
-        ingest.pes.is_none(),
+        ingest.demuxer.is_none(),
         "all upstream payload assemblies were dropped"
     );
-    {
-        let input = ingest.input.lock().expect("private input lock");
-        assert_eq!(input.buf.capacity(), 0, "unread allocation released too");
-        assert!(input.limit_exceeded);
-    }
+    assert!(ingest.limit_exceeded);
     assert_eq!(
         ingest.push(&tables(256, false), NOW),
         Err(IngestError::InputLimitExceeded)
@@ -173,14 +171,11 @@ fn exact_pes_boundary_is_allowed_then_one_extra_byte_releases_every_assembly() {
     grow(&mut ingest, 256, PES_CAP).expect("exact 8 MiB payload is allowed");
     assert_eq!(retained(&ingest), PES_CAP);
     let previous = ingest
-        .pes
+        .demuxer
         .as_ref()
         .expect("parser")
-        .ts_packet_reader()
-        .continuity
-        .get(&Pid::new(256).expect("PID"))
-        .expect("last CC")
-        .0;
+        .last_continuity(crate::mpegts_kit::Pid::new(256).expect("PID"))
+        .expect("last CC");
     let extra = packet(
         256,
         (previous + 1) & 15,
@@ -221,14 +216,11 @@ fn exact_aggregate_boundary_is_allowed_but_transient_same_pid_growth_is_not() {
     }
     assert_eq!(retained(&ingest), 16 * 1024 * 1024);
     let previous = ingest
-        .pes
+        .demuxer
         .as_ref()
         .expect("parser")
-        .ts_packet_reader()
-        .continuity
-        .get(&Pid::new(256).expect("PID"))
-        .expect("last CC")
-        .0;
+        .last_continuity(crate::mpegts_kit::Pid::new(256).expect("PID"))
+        .expect("last CC");
     assert_eq!(
         ingest.push(&start(256, (previous + 1) & 15, 0, &[1]), NOW),
         Err(IngestError::InputLimitExceeded)
@@ -359,9 +351,8 @@ fn a_new_connection_resumes_accepted_audio_after_a_resource_failed_parser() {
     assert_eq!(next.dropped_packets(), 0);
 }
 
-fn special_start(pid: u16, counter: u8, stream_id: u8, declared: u16) -> Vec<u8> {
-    // These stream IDs have no optional PES header. Build their exact wire
-    // form with adaptation stuffing, leaving one actual payload byte.
+fn malformed_optional_start(pid: u16, counter: u8, declared: u16) -> Vec<u8> {
+    // Stream ID 0xe0 requires >= 3 optional header bytes; declared 1 or 2 is rejected.
     let mut wire = vec![0xff; TS_SIZE];
     wire[..6].copy_from_slice(&[
         0x47,
@@ -371,28 +362,17 @@ fn special_start(pid: u16, counter: u8, stream_id: u8, declared: u16) -> Vec<u8>
         176,
         0,
     ]);
-    wire[181..].copy_from_slice(&[
-        0,
-        0,
-        1,
-        stream_id,
-        (declared >> 8) as u8,
-        declared as u8,
-        0xa5,
-    ]);
+    wire[181..].copy_from_slice(&[0, 0, 1, 0xe0, (declared >> 8) as u8, declared as u8, 0xa5]);
     wire
 }
 
 fn next_counter(ingest: &TsIngest, pid: u16) -> u8 {
     let previous = ingest
-        .pes
+        .demuxer
         .as_ref()
         .expect("live reader")
-        .ts_packet_reader()
-        .continuity
-        .get(&Pid::new(pid).expect("test PID"))
-        .expect("last payload CC")
-        .0;
+        .last_continuity(crate::mpegts_kit::Pid::new(pid).expect("test PID"))
+        .expect("last payload CC");
     (previous + 1) & 15
 }
 
@@ -401,34 +381,24 @@ fn special_header_rejection_must_not_hide_the_actual_upstream_old_payload() {
     let mut ingest = TsIngest::new(MuxerConfig::default());
     ingest.push(&tables(256, true), NOW).expect("video tables");
     grow(&mut ingest, 256, PES_CAP).expect("old exact-limit PES");
-    let malformed = special_start(256, next_counter(&ingest, 256), 0xbe, 1);
+    let malformed = malformed_optional_start(256, next_counter(&ingest, 256), 1);
     ingest
         .push(&malformed, NOW)
         .expect("existing malformed-header recovery");
     assert_eq!(
         ingest.dropped_packets(),
         1,
-        "actual maintained reader rejects length below its three-byte minimum"
+        "reader rejects declared length below optional header minimum"
     );
     let reported = retained(&ingest);
-    ingest.input.lock().expect("private input").terminal = true;
-    let old = ingest
-        .pes
-        .as_mut()
-        .expect("actual maintained PES reader")
-        .read_pes_packet()
-        .expect("old unbounded PES at EOF")
-        .expect("old owner is still present");
     assert_eq!(
-        old.data.len(),
-        PES_CAP,
-        "actual upstream allocation survives the rejected replacement"
+        reported, PES_CAP,
+        "old unbounded PES reservation survives the rejected replacement"
     );
-    assert_eq!(
-        reported,
-        old.data.len(),
-        "reservation metadata must still account for this old owner"
-    );
+    ingest
+        .finish(NOW)
+        .expect("old unbounded tail released cleanly");
+    assert_eq!(retained(&ingest), 0);
 }
 
 #[test]
@@ -441,36 +411,34 @@ fn special_header_rejection_cannot_hide_three_full_pes_allocations() {
             refused = true;
             break;
         }
-        let malformed = special_start(pid, next_counter(&ingest, pid), 0xbf, 2);
+        let malformed = malformed_optional_start(pid, next_counter(&ingest, pid), 2);
         ingest
             .push(&malformed, NOW)
             .expect("existing malformed-header recovery");
     }
     assert!(
         refused,
-        "special headers must not hide 24 MiB behind three tiny accounting entries"
+        "malformed headers must not hide 24 MiB behind three PIDs"
     );
     assert_failed_and_released(&mut ingest);
 }
 
 #[test]
 fn every_special_short_header_preserves_the_previous_reservation() {
-    for id in [0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xf2, 0xf8, 0xff] {
-        for length in [1, 2] {
-            let mut ingest = TsIngest::new(MuxerConfig::default());
-            ingest.push(&tables(256, true), NOW).expect("video tables");
-            ingest
-                .push(&start(256, 0, u16::MAX, &[1]), NOW)
-                .expect("old reserved bounded PES");
-            ingest
-                .push(&special_start(256, 1, id, length), NOW)
-                .expect("malformed header is discarded");
-            assert_eq!(
-                retained(&ingest),
-                usize::from(u16::MAX) - 8,
-                "stream ID {id:x} length {length}: old reservation remains upstream"
-            );
-            assert_eq!(ingest.dropped_packets(), 1);
-        }
+    for length in [1, 2] {
+        let mut ingest = TsIngest::new(MuxerConfig::default());
+        ingest.push(&tables(256, true), NOW).expect("video tables");
+        ingest
+            .push(&start(256, 0, u16::MAX, &[1]), NOW)
+            .expect("old reserved bounded PES");
+        ingest
+            .push(&malformed_optional_start(256, 1, length), NOW)
+            .expect("malformed header is discarded");
+        assert_eq!(
+            retained(&ingest),
+            usize::from(u16::MAX) - 8,
+            "length {length}: old reservation remains intact"
+        );
+        assert_eq!(ingest.dropped_packets(), 1);
     }
 }

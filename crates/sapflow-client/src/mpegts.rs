@@ -1,11 +1,10 @@
 //! Bounded, pull-driven MPEG-TS packaging of validated native samples.
 //!
-//! `mpeg2ts` owns PAT/PMT, PES, timestamp, CRC and general TS encoding. This module
-//! owns programme layout, cadence, AVCC/ADTS glue and plain continuation output.
-//! Contiguous continuations copy directly into the final chunk; all other packets
-//! retain the maintained writer. One shared sample
-//! is retained until drained; `poll_chunk` emits at most seven TS packets.
-//! No network, files, runtime, full-show buffer or full-PES copy is involved.
+//! `crate::mpegts_kit` owns PAT/PMT, PES, timestamp, CRC and 188-byte packet
+//! encoding without per-packet heap allocations. This module owns programme
+//! layout, cadence, and AVCC/ADTS framing. One shared sample is retained until
+//! drained; `poll_chunk` emits at most seven TS packets. No network, files,
+//! runtime, full-show buffer or full-PES copy is involved.
 //!
 //! Video is the PCR clock when present; otherwise audio is. Tracks need
 //! monotonic per-track DTS, not global callback ordering. PCR/PSI cadence
@@ -20,24 +19,18 @@
 //! Sample media duration and PCR gaps have separate caps.
 //! Residence time is the adapter's responsibility: this pull API has no
 //! wall-clock timer. Dropping or resetting the muxer releases its sample.
-//! Copy counters expose scratch/packet/writer staging; emitted_bytes counts
-//! final serialisation. The maintained writer also allocates PSI metadata.
-//! These are accounted copies/allocations, not a zero-copy or pooled path.
+//! `elementary_staging_copy_bytes` exposes boundary-crossing scratch staging;
+//! `emitted_bytes` counts final serialisation directly into the chunk buffer.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use mpeg2ts::es::{StreamId, StreamType};
-use mpeg2ts::pes::PesHeader;
-use mpeg2ts::time::{ClockReference, Timestamp};
-use mpeg2ts::ts::payload::{Bytes, Pat, Pes, Pmt};
-use mpeg2ts::ts::{
-    AdaptationField, ContinuityCounter, EsInfo, Pid, ProgramAssociation,
-    TransportScramblingControl, TsHeader, TsPacket, TsPacketWriter, TsPayload, VersionNumber,
-    WriteTsPacket,
-};
-
 use crate::media::{AacConfig, CodecConfig, H264Config, MAX_SAMPLE_BYTES, SharedSample};
+use crate::mpegts_kit::{
+    ContinuityCounter, PacketHeader, PatEntry, Pcr, PesHeader, Pid, PmtStream, StartAdaptation,
+    StreamId, StreamType, Timestamp, WriteError, push_pes_continuation, push_pes_start, write_pat,
+    write_pcr, write_pmt,
+};
 
 pub const TS_PACKET_BYTES: usize = 188;
 pub const TS_CHUNK_BYTES: usize = 7 * TS_PACKET_BYTES;
@@ -112,8 +105,8 @@ impl std::fmt::Display for MuxError {
     }
 }
 impl std::error::Error for MuxError {}
-impl From<mpeg2ts::Error> for MuxError {
-    fn from(_: mpeg2ts::Error) -> Self {
+impl From<WriteError> for MuxError {
+    fn from(_: WriteError) -> Self {
         Self::Writer
     }
 }
@@ -127,11 +120,9 @@ pub struct MuxStats {
     pub output_allocations: u64,
     /// Boundary-crossing bytes copied into the small elementary scratch.
     pub elementary_staging_copy_bytes: u64,
-    /// Fallback elementary bytes copied into mpeg2ts::payload::Bytes.
-    /// Direct contiguous continuation payloads are serialised in emitted_bytes.
+    /// Retained for stats schema compatibility; always zero with `mpegts-kit`.
     pub packet_payload_copy_bytes: u64,
-    /// Fallback elementary bytes copied by the dependency into its TS payload scratch.
-    /// Its final serialisation copy is counted separately in emitted_bytes.
+    /// Retained for stats schema compatibility; always zero with `mpegts-kit`.
     pub writer_payload_copy_bytes: u64,
     pub buffered_sample_bytes: usize,
     pub buffered_media_duration_ns: u64,
@@ -283,6 +274,10 @@ impl Elementary {
 
     fn advance(&mut self, count: usize) -> Result<(), MuxError> {
         let rest_len = self.front()?.ok_or(MuxError::InvalidAvcc)?.len();
+        self.advance_known(count, rest_len)
+    }
+
+    fn advance_known(&mut self, count: usize, rest_len: usize) -> Result<(), MuxError> {
         if count > rest_len || count > self.remaining {
             return Err(MuxError::InvalidAvcc);
         }
@@ -314,22 +309,6 @@ impl Elementary {
         }
         Ok(written)
     }
-
-    fn packet_bytes(&mut self, max: usize) -> Result<(Bytes, bool), MuxError> {
-        let max = max.min(self.remaining);
-        if let Some(rest) = self.front()?
-            && rest.len() >= max
-        {
-            let data = Bytes::new(rest.get(..max).ok_or(MuxError::InvalidAvcc)?)?;
-            self.advance(max)?;
-            return Ok((data, false));
-        }
-        let mut scratch = [0u8; 184];
-        let out = scratch.get_mut(..max).ok_or(MuxError::Writer)?;
-        let len = self.copy(out)?;
-        let data = Bytes::new(out.get(..len).ok_or(MuxError::Writer)?)?;
-        Ok((data, true))
-    }
 }
 
 struct Pending {
@@ -349,7 +328,7 @@ pub struct MpegTsMuxer {
     counters: [ContinuityCounter; 4], // PAT, PMT, video, audio: next payload CC
     payload_seen: [bool; 4],
     discontinuity: [bool; 4],
-    version: VersionNumber,
+    version: u8,
     video_end: Option<u64>,
     audio_end: Option<u64>,
     clock_last: Option<u64>,
@@ -369,7 +348,7 @@ impl MpegTsMuxer {
             counters: [ContinuityCounter::new(); 4],
             payload_seen: [false; 4],
             discontinuity: [true; 4],
-            version: VersionNumber::new(),
+            version: 0,
             video_end: None,
             audio_end: None,
             clock_last: None,
@@ -541,8 +520,7 @@ impl MpegTsMuxer {
     /// The adapter must also segment/discontinue any independent recording.
     pub fn reset(&mut self, config: MpegTsConfig) -> Result<(), MuxError> {
         let mut replacement = Self::new(config)?;
-        replacement.version = self.version;
-        replacement.version.increment();
+        replacement.version = (self.version + 1) & 31;
         replacement.counters = self.counters;
         replacement.payload_seen = self.payload_seen;
         replacement.stats = self.stats;
@@ -570,22 +548,10 @@ impl MpegTsMuxer {
             self.cached_pieces.capacity() * std::mem::size_of::<Piece>();
     }
 
-    fn write_packet(&mut self, output: &mut Vec<u8>, packet: &TsPacket) -> Result<(), MuxError> {
-        let pcr = packet
-            .adaptation_field
-            .as_ref()
-            .is_some_and(|a| a.pcr.is_some());
-        let at = output.len();
-        TsPacketWriter::new(&mut *output).write_ts_packet(packet)?;
-        if output.len() != at + TS_PACKET_BYTES {
-            return Err(MuxError::Writer);
-        }
-        if pcr {
-            fix_pcr_reserved_bits(output.get_mut(at..).ok_or(MuxError::Writer)?)?;
-        }
+    fn emit_raw_packet(&mut self, output: &mut Vec<u8>, packet: &[u8; TS_PACKET_BYTES]) {
+        output.extend_from_slice(packet);
         self.stats.emitted_packets += 1;
         self.stats.emitted_bytes += TS_PACKET_BYTES as u64;
-        Ok(())
     }
 
     fn write_next_packet(&mut self, output: &mut Vec<u8>) -> Result<bool, MuxError> {
@@ -595,14 +561,12 @@ impl MpegTsMuxer {
         if p.force_tables > 0 {
             let pat = p.force_tables == 2;
             p.force_tables -= 1;
-            let packet = self.table(pat)?;
-            self.write_packet(output, &packet)?;
+            self.emit_table(output, pat)?;
             return Ok(true);
         }
         if self.periodic_table_stage > 0 {
             self.periodic_table_stage = 0;
-            let packet = self.table(false)?;
-            self.write_packet(output, &packet)?;
+            self.emit_table(output, false)?;
             return Ok(true);
         }
         if let Some(target) = p.clock_target {
@@ -613,24 +577,12 @@ impl MpegTsMuxer {
                     .next_tables
                     .map(|t| t + duration_ticks(self.config.tables_interval));
                 self.periodic_table_stage = 1;
-                let packet = self.table(true)?;
-                self.write_packet(output, &packet)?;
+                self.emit_table(output, true)?;
                 return Ok(true);
             }
             if let Some(pcr) = pcr {
                 self.next_pcr = Some(pcr + duration_ticks(self.config.pcr_interval));
-                let track = if self.config.video.is_some() { 2 } else { 3 };
-                let discontinuity = self.discontinuity.get(track).copied().unwrap_or(false);
-                let packet = TsPacket {
-                    header: self.header(track, false)?,
-                    adaptation_field: Some(adaptation(
-                        discontinuity,
-                        false,
-                        Some(ClockReference::new((pcr & Timestamp::MAX) * 300)?),
-                    )),
-                    payload: None,
-                };
-                self.write_packet(output, &packet)?;
+                self.emit_pcr(output, pcr)?;
                 return Ok(true);
             }
         }
@@ -639,17 +591,14 @@ impl MpegTsMuxer {
         let first = p.first;
         if !first {
             let count = (TS_PACKET_BYTES - 4).min(p.elementary.remaining);
-            let contiguous = p
-                .elementary
-                .front()?
-                .is_some_and(|rest| rest.len() >= count);
-            if contiguous {
-                let header = self.header(track, true)?;
-                let pending = self.pending.as_mut().ok_or(MuxError::Writer)?;
-                let data = pending.elementary.front()?.ok_or(MuxError::Writer)?;
-                write_continuation(output, &header, data.get(..count).ok_or(MuxError::Writer)?)?;
-                pending.elementary.advance(count)?;
-                if pending.elementary.remaining == 0 {
+            if let Some(rest) = p.elementary.front()?
+                && rest.len() >= count
+            {
+                let rest_len = rest.len();
+                let header = next_header(&mut self.counters, &mut self.payload_seen, track, true)?;
+                push_pes_continuation(output, header, rest.get(..count).ok_or(MuxError::Writer)?)?;
+                p.elementary.advance_known(count, rest_len)?;
+                if p.elementary.remaining == 0 {
                     self.finish_sample();
                 }
                 self.stats.emitted_packets += 1;
@@ -657,132 +606,166 @@ impl MpegTsMuxer {
                 return Ok(true);
             }
         }
+        self.write_general_packet(output, track, first)
+    }
+
+    #[inline(never)]
+    fn emit_table(&mut self, output: &mut Vec<u8>, pat: bool) -> Result<(), MuxError> {
+        let pkt = self.encode_table(pat)?;
+        self.emit_raw_packet(output, &pkt);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn emit_pcr(&mut self, output: &mut Vec<u8>, pcr: u64) -> Result<(), MuxError> {
+        let track = if self.config.video.is_some() { 2 } else { 3 };
+        let discontinuity = self.discontinuity.get(track).copied().unwrap_or(false);
+        let header = self.header(track, false)?;
+        let mut pkt = [0u8; TS_PACKET_BYTES];
+        write_pcr(&mut pkt, header, discontinuity, false, Pcr::from_90khz(pcr))?;
+        self.emit_raw_packet(output, &pkt);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_general_packet(
+        &mut self,
+        output: &mut Vec<u8>,
+        track: usize,
+        first: bool,
+    ) -> Result<bool, MuxError> {
+        let p = self.pending.as_mut().ok_or(MuxError::Writer)?;
         let random = first && p.elementary.sample.is_keyframe();
         let discontinuity = first && self.discontinuity.get(track).copied().unwrap_or(false);
-        let adp = (random || discontinuity).then(|| adaptation(discontinuity, random, None));
+        let adp = (random || discontinuity).then_some(StartAdaptation {
+            discontinuity,
+            random_access: random,
+            pcr: None,
+        });
         let dts = (p.pts != p.dts).then_some(p.dts);
         let pes_header_len = if dts.is_some() { 19 } else { 14 };
         let max =
-            184 - (if adp.is_some() { 2 } else { 0 }) - (if first { pes_header_len } else { 0 });
-        let (data, staged) = p.elementary.packet_bytes(max)?;
-        let len = data.as_ref().len() as u64;
-        if staged {
-            self.stats.elementary_staging_copy_bytes += len;
-        }
-        self.stats.packet_payload_copy_bytes += len;
-        self.stats.writer_payload_copy_bytes += len;
-        let payload = if first {
-            TsPayload::PesStart(Pes {
-                header: PesHeader {
-                    stream_id: StreamId::new(if track == 2 { 0xe0 } else { 0xc0 }),
-                    priority: false,
-                    data_alignment_indicator: true,
-                    copyright: false,
-                    original_or_copy: true,
-                    pts: Some(Timestamp::new(p.pts & Timestamp::MAX)?),
-                    dts: dts
-                        .map(|t| Timestamp::new(t & Timestamp::MAX))
-                        .transpose()?,
-                    escr: None,
-                },
-                pes_packet_len: if track == 2 {
-                    0
-                } else {
-                    u16::try_from(p.total + 8).map_err(|_| MuxError::AdtsLength)?
-                },
-                data,
-            })
+            (184 - (if adp.is_some() { 2 } else { 0 }) - (if first { pes_header_len } else { 0 }))
+                .min(p.elementary.remaining);
+        let contiguous = p.elementary.front()?.is_some_and(|rest| rest.len() >= max);
+        let pes_pts = p.pts;
+        let pes_total = p.total;
+        let pes_packet_len = if !first || track == 2 {
+            0
         } else {
-            TsPayload::PesContinuation(data)
+            u16::try_from(pes_total + 8).map_err(|_| MuxError::AdtsLength)?
         };
-        p.first = false;
-        let finished = p.elementary.remaining == 0;
         let header = self.header(track, true)?;
         if let Some(discontinuity) = self.discontinuity.get_mut(track) {
             *discontinuity = false;
         }
+        let staged_len = if contiguous {
+            let pending = self.pending.as_mut().ok_or(MuxError::Writer)?;
+            let data = pending
+                .elementary
+                .front()?
+                .ok_or(MuxError::Writer)?
+                .get(..max)
+                .ok_or(MuxError::Writer)?;
+            emit_pes_packet(
+                output,
+                header,
+                first,
+                adp,
+                track,
+                pes_pts,
+                dts,
+                pes_packet_len,
+                data,
+            )?;
+            pending.elementary.advance(max)?;
+            pending.first = false;
+            0
+        } else {
+            let mut scratch = [0u8; 184];
+            let pending = self.pending.as_mut().ok_or(MuxError::Writer)?;
+            let len = pending
+                .elementary
+                .copy(scratch.get_mut(..max).ok_or(MuxError::Writer)?)?;
+            let data = scratch.get(..len).ok_or(MuxError::Writer)?;
+            emit_pes_packet(
+                output,
+                header,
+                first,
+                adp,
+                track,
+                pes_pts,
+                dts,
+                pes_packet_len,
+                data,
+            )?;
+            pending.first = false;
+            len
+        };
+        if staged_len > 0 {
+            self.stats.elementary_staging_copy_bytes += staged_len as u64;
+        }
+        let finished = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.elementary.remaining == 0);
         if finished {
             self.finish_sample();
         }
-        let packet = TsPacket {
-            header,
-            adaptation_field: adp,
-            payload: Some(payload),
-        };
-        self.write_packet(output, &packet)?;
+        self.stats.emitted_packets += 1;
+        self.stats.emitted_bytes += TS_PACKET_BYTES as u64;
         Ok(true)
     }
-    fn header(&mut self, track: usize, payload: bool) -> Result<TsHeader, MuxError> {
-        let pid = match track {
-            0 => 0,
-            1 => PMT_PID,
-            2 => VIDEO_PID,
-            3 => AUDIO_PID,
-            _ => return Err(MuxError::Writer),
-        };
-        let next = self.counters.get_mut(track).ok_or(MuxError::Writer)?;
-        let seen = self.payload_seen.get_mut(track).ok_or(MuxError::Writer)?;
-        let cc = if payload {
-            let cc = *next;
-            next.increment();
-            *seen = true;
-            cc
-        } else if *seen {
-            ContinuityCounter::from_u8(next.as_u8().wrapping_sub(1) & 15)?
-        } else {
-            *next
-        };
-        Ok(TsHeader {
-            transport_error_indicator: false,
-            transport_priority: false,
-            pid: Pid::new(pid)?,
-            transport_scrambling_control: TransportScramblingControl::NotScrambled,
-            continuity_counter: cc,
-        })
+
+    fn header(&mut self, track: usize, payload: bool) -> Result<PacketHeader, MuxError> {
+        next_header(&mut self.counters, &mut self.payload_seen, track, payload)
     }
-    fn table(&mut self, pat: bool) -> Result<TsPacket, MuxError> {
-        let payload = if pat {
-            TsPayload::Pat(Pat {
-                transport_stream_id: 1,
-                version_number: self.version,
-                table: vec![ProgramAssociation {
-                    program_num: 1,
-                    program_map_pid: Pid::new(PMT_PID)?,
+
+    fn encode_table(&mut self, pat: bool) -> Result<[u8; TS_PACKET_BYTES], MuxError> {
+        let header = self.header(if pat { 0 } else { 1 }, true)?;
+        let mut pkt = [0u8; TS_PACKET_BYTES];
+        if pat {
+            write_pat(
+                &mut pkt,
+                header,
+                1,
+                self.version,
+                &[PatEntry {
+                    program_number: 1,
+                    pid: Pid::new(PMT_PID).ok_or(MuxError::Writer)?,
                 }],
-            })
+            )?;
         } else {
-            let mut es_info = Vec::with_capacity(2);
-            if self.config.video.is_some() {
-                es_info.push(EsInfo {
-                    stream_type: StreamType::H264,
-                    elementary_pid: Pid::new(VIDEO_PID)?,
-                    descriptors: vec![],
-                });
-            }
-            if self.config.audio.is_some() {
-                es_info.push(EsInfo {
-                    stream_type: StreamType::AdtsAac,
-                    elementary_pid: Pid::new(AUDIO_PID)?,
-                    descriptors: vec![],
-                });
-            }
-            TsPayload::Pmt(Pmt {
-                program_num: 1,
-                pcr_pid: Some(Pid::new(if self.config.video.is_some() {
-                    VIDEO_PID
-                } else {
-                    AUDIO_PID
-                })?),
-                version_number: self.version,
-                program_info: vec![],
-                es_info,
-            })
-        };
-        Ok(TsPacket {
-            header: self.header(if pat { 0 } else { 1 }, true)?,
-            adaptation_field: None,
-            payload: Some(payload),
-        })
+            let video_pid = Pid::new(VIDEO_PID).ok_or(MuxError::Writer)?;
+            let audio_pid = Pid::new(AUDIO_PID).ok_or(MuxError::Writer)?;
+            let mut streams = [
+                PmtStream::new(StreamType::H264, video_pid, &[]),
+                PmtStream::new(StreamType::AdtsAac, audio_pid, &[]),
+            ];
+            let count = match (self.config.video.is_some(), self.config.audio.is_some()) {
+                (true, true) => 2,
+                (true, false) => 1,
+                (false, true) => {
+                    streams[0] = PmtStream::new(StreamType::AdtsAac, audio_pid, &[]);
+                    1
+                }
+                (false, false) => 0,
+            };
+            let pcr_pid = Some(if self.config.video.is_some() {
+                video_pid
+            } else {
+                audio_pid
+            });
+            write_pmt(
+                &mut pkt,
+                header,
+                1,
+                self.version,
+                pcr_pid,
+                &streams[..count],
+            )?;
+        }
+        Ok(pkt)
     }
 }
 
@@ -791,18 +774,6 @@ fn rescale(ticks: i64, timescale: u32) -> u64 {
 }
 fn duration_ticks(duration: Duration) -> u64 {
     (duration.as_nanos() * 90_000 / 1_000_000_000) as u64
-}
-fn adaptation(discontinuity: bool, random: bool, pcr: Option<ClockReference>) -> AdaptationField {
-    AdaptationField {
-        discontinuity_indicator: discontinuity,
-        random_access_indicator: random,
-        es_priority_indicator: false,
-        pcr,
-        opcr: None,
-        splice_countdown: None,
-        transport_private_data: vec![],
-        extension: None,
-    }
 }
 fn adts_header(config: AacConfig, payload: usize) -> Result<[u8; 7], MuxError> {
     let len = payload
@@ -823,60 +794,77 @@ fn adts_header(config: AacConfig, payload: usize) -> Result<[u8; 7], MuxError> {
     ])
 }
 
-/// Serialise a PES continuation without optional adaptation flags, retaining the writer for
-/// first packets, tables, PCR and boundary-crossing elementary pieces.
-/// Typed header fields and a 1..=184-byte payload produce exactly one packet.
-fn write_continuation(
+#[inline]
+fn next_header(
+    counters: &mut [ContinuityCounter; 4],
+    payload_seen: &mut [bool; 4],
+    track: usize,
+    payload: bool,
+) -> Result<PacketHeader, MuxError> {
+    let pid = match track {
+        0 => 0,
+        1 => PMT_PID,
+        2 => VIDEO_PID,
+        3 => AUDIO_PID,
+        _ => return Err(MuxError::Writer),
+    };
+    let next = counters.get_mut(track).ok_or(MuxError::Writer)?;
+    let seen = payload_seen.get_mut(track).ok_or(MuxError::Writer)?;
+    let cc = if payload {
+        let cc = *next;
+        *next = next.next();
+        *seen = true;
+        cc
+    } else if *seen {
+        ContinuityCounter::from_u8(next.as_u8().wrapping_sub(1) & 15).ok_or(MuxError::Writer)?
+    } else {
+        *next
+    };
+    let mut hdr = PacketHeader::new(Pid::new(pid).ok_or(MuxError::Writer)?);
+    hdr.continuity_counter = cc;
+    Ok(hdr)
+}
+
+/// Serialise a PES start or continuation directly into `output` without touching it on error.
+#[allow(clippy::too_many_arguments)]
+fn emit_pes_packet(
     output: &mut Vec<u8>,
-    header: &TsHeader,
+    header: PacketHeader,
+    first: bool,
+    adp: Option<StartAdaptation>,
+    track: usize,
+    pes_pts: u64,
+    dts: Option<u64>,
+    pes_packet_len: u16,
     data: &[u8],
 ) -> Result<(), MuxError> {
-    if !(1..=TS_PACKET_BYTES - 4).contains(&data.len()) {
-        return Err(MuxError::Writer);
-    }
-    let at = output.len();
-    let end = at.checked_add(TS_PACKET_BYTES).ok_or(MuxError::Writer)?;
-    let stuffing = TS_PACKET_BYTES - 4 - data.len();
-    let pid = header.pid.as_u16();
-    let control = if stuffing == 0 { 0x10 } else { 0x30 };
-    output.extend_from_slice(&[
-        0x47,
-        (u8::from(header.transport_error_indicator) << 7)
-            | (u8::from(header.transport_priority) << 5)
-            | ((pid >> 8) as u8),
-        pid as u8,
-        ((header.transport_scrambling_control as u8) << 6)
-            | control
-            | header.continuity_counter.as_u8(),
-    ]);
-    if stuffing != 0 {
-        output.push((stuffing - 1) as u8);
-        if stuffing > 1 {
-            output.push(0); // No adaptation flags on this continuation.
-            output.resize(at + 4 + stuffing, 0xff);
-        }
-    }
-    output.extend_from_slice(data);
-    if output.len() != end {
-        return Err(MuxError::Writer);
+    if first {
+        let pes = PesHeader {
+            stream_id: StreamId::new(if track == 2 { 0xe0 } else { 0xc0 }),
+            priority: false,
+            data_alignment_indicator: true,
+            copyright: false,
+            original_or_copy: true,
+            pts: Some(Timestamp::from_wrapped(pes_pts)),
+            dts: dts.map(Timestamp::from_wrapped),
+            escr: None,
+            header_data_length: 0,
+        };
+        push_pes_start(output, header, adp, &pes, pes_packet_len, data)?;
+    } else {
+        push_pes_continuation(output, header, data)?;
     }
     Ok(())
 }
 
-/// mpeg2ts 0.6.1 time::ClockReference::write_pcr_to leaves the six reserved
-/// PCR bits zero. H.222.0 table 2-6 requires the reserved pattern. Correct
-/// only that byte after checking our dedicated adaptation-only packet shape;
-/// the dependency still encodes this PCR packet; its source remains unchanged.
-fn fix_pcr_reserved_bits(packet: &mut [u8]) -> Result<(), MuxError> {
-    if packet.len() != 188
-        || packet.first() != Some(&0x47)
-        || packet.get(3).is_none_or(|b| b & 0x30 != 0x20)
-        || packet.get(4) != Some(&183)
-        || packet.get(5).is_none_or(|b| !matches!(*b, 0x10 | 0x90))
-    {
-        return Err(MuxError::Writer);
-    }
-    *packet.get_mut(10).ok_or(MuxError::Writer)? |= 0x7e;
+/// Serialise a PES continuation directly into `output` without touching it on error.
+#[cfg(test)]
+fn write_continuation(
+    output: &mut Vec<u8>,
+    header: &PacketHeader,
+    data: &[u8],
+) -> Result<(), MuxError> {
+    push_pes_continuation(output, *header, data)?;
     Ok(())
 }
 

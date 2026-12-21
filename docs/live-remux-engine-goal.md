@@ -165,6 +165,24 @@ Proceed when M1 profiling confirms the gain or priority of replacing
   target, `cargo tree -e normal` has no `mpeg2ts` in `sapflow-hls` or
   `sapflow-client`, and M1 paired runs show equal or better CPU, RSS and tail
   latency.
+- **Status (2026-12-21, done):** `forgesworn/mpegts-kit` (`474deb3`) is
+  implemented (`#![no_std]` + optional `alloc`, `#![forbid(unsafe_code)]`,
+  `#![deny(missing_docs)]`, zero third-party dependencies, 34 builds across 13
+  targets) and embedded into `sapflow-hls` and `sapflow-client` via
+  `scripts/sync-mpegts-kit.py`. `mpeg2ts` is absent from all normal dependencies
+  and `THIRD_PARTY_LICENSES.txt`; differential tests, FFmpeg decode checks, all
+  21/21 `sapflow-hls` golden digests, and all workspace tests pass (`scripts/smoke.sh`
+  passed all SRT/RTMP/LL-HLS/recording gates; WHIP smoke requires FFmpeg 8.1+
+  `-whip_flags` absent on local FFmpeg 8.0.1). ASan + overflow fuzzing passed
+  clean across `mpegts_kit_demux` (`10,597,260` runs, `1,201 s`), `ts_ingest`
+  (`20,711` runs, `61 s`), and `mpegts_kit_mux` (`110,273,227` runs, `1,201 s`).
+  On Apple M4 Max against `origin/main`, `ts-demux` ran `8.302x` faster
+  (`4.312` vs `35.794 us/part`, `6/6` wins), `ts-full` `3.296x` faster (`25.026`
+  vs `82.491 us/part`, `6/6`), `ts-ingest-bench` `4.181x` faster (`78.949` vs
+  `330.118 ms`, `10/10`), and `mpegts-mux-bench` `1.278x` to `1.703x` faster across
+  all workloads (`10/10` wins on each); Linux Arm64 `LD_PRELOAD` allocs fell from
+  `57.693` to `0.127` allocs/part on `ts-demux` (`454x`) and `314.347` to
+  `61.320` on `ts-full` (`5.1x`). See [mpegts-kit.md](mpegts-kit.md).
 
 ### M4: `bitstream-kit` (replacing `h264-reader` and `adts-reader`)
 

@@ -1,7 +1,14 @@
 use super::*;
 use crate::media::{EncodedSample, SampleTiming};
+use crate::mpegts_kit::{ContinuityCounter, PacketHeader, Pcr, Pid, ScramblingControl, write_pcr};
+use mpeg2ts::es::StreamType;
 use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-use mpeg2ts::ts::{ReadTsPacket, TsPacketReader};
+use mpeg2ts::ts::payload::Bytes;
+use mpeg2ts::ts::{
+    ContinuityCounter as RefContinuityCounter, Pid as RefPid, ReadTsPacket,
+    TransportScramblingControl, TsHeader, TsPacket, TsPacketReader, TsPacketWriter, TsPayload,
+    WriteTsPacket,
+};
 use std::sync::Arc;
 
 fn video_config() -> H264Config {
@@ -126,14 +133,8 @@ fn idr_annexb_parameter_sets_and_timestamps_round_trip() {
     assert_eq!(pes.data, expected);
     let stats = mux.stats();
     assert_eq!(stats.elementary_staging_copy_bytes, 184 - 2 - 19);
-    assert_eq!(
-        stats.packet_payload_copy_bytes,
-        stats.elementary_staging_copy_bytes
-    );
-    assert_eq!(
-        stats.writer_payload_copy_bytes,
-        stats.elementary_staging_copy_bytes
-    );
+    assert_eq!(stats.packet_payload_copy_bytes, 0);
+    assert_eq!(stats.writer_payload_copy_bytes, 0);
     assert_eq!(stats.buffered_sample_bytes, 0);
 }
 
@@ -193,15 +194,9 @@ fn contiguous_audio_payload_skips_staging_after_header_boundary() {
     assert_eq!(pes.data, expected);
     let stats = mux.stats();
     assert_eq!(stats.elementary_staging_copy_bytes, 184 - 2 - 14);
-    assert_eq!(
-        stats.packet_payload_copy_bytes,
-        stats.elementary_staging_copy_bytes
-    );
-    assert_eq!(
-        stats.writer_payload_copy_bytes,
-        stats.elementary_staging_copy_bytes
-    );
-    assert!(stats.packet_payload_copy_bytes < expected.len() as u64);
+    assert_eq!(stats.packet_payload_copy_bytes, 0);
+    assert_eq!(stats.writer_payload_copy_bytes, 0);
+    assert!(stats.elementary_staging_copy_bytes < expected.len() as u64);
 }
 
 #[test]
@@ -390,11 +385,41 @@ fn pts_dts_and_pcr_wrap_at_33_bits_without_resetting_track_clock() {
 }
 
 #[test]
-fn pcr_reserved_shim_rejects_payload_and_short_packets() {
-    assert_eq!(fix_pcr_reserved_bits(&mut [0; 16]), Err(MuxError::Writer));
-    let mut payload = [0xff; 188];
-    payload[..6].copy_from_slice(&[0x47, 1, 0, 0x30, 183, 0x10]);
-    assert_eq!(fix_pcr_reserved_bits(&mut payload), Err(MuxError::Writer));
+fn pcr_writer_sets_reserved_bits_and_matches_mpeg2ts_after_reserved_mask() {
+    use mpeg2ts::time::ClockReference;
+    use mpeg2ts::ts::AdaptationField;
+
+    let mut hdr = PacketHeader::new(Pid::new(VIDEO_PID).expect("PID"));
+    hdr.continuity_counter = ContinuityCounter::from_u8(5).expect("cc");
+    let mut pkt = [0u8; 188];
+    write_pcr(&mut pkt, hdr, true, false, Pcr::from_90khz(90_000)).expect("pcr");
+    assert_eq!(pkt[10] & 0x7e, 0x7e);
+
+    let mut ref_bytes = Vec::new();
+    TsPacketWriter::new(&mut ref_bytes)
+        .write_ts_packet(&TsPacket {
+            header: TsHeader {
+                transport_error_indicator: false,
+                transport_priority: false,
+                pid: RefPid::new(VIDEO_PID).expect("PID"),
+                transport_scrambling_control: TransportScramblingControl::NotScrambled,
+                continuity_counter: RefContinuityCounter::from_u8(5).expect("cc"),
+            },
+            adaptation_field: Some(AdaptationField {
+                discontinuity_indicator: true,
+                random_access_indicator: false,
+                es_priority_indicator: false,
+                pcr: Some(ClockReference::new(90_000 * 300).expect("pcr")),
+                opcr: None,
+                splice_countdown: None,
+                transport_private_data: vec![],
+                extension: None,
+            }),
+            payload: None,
+        })
+        .expect("ref pcr");
+    ref_bytes[10] |= 0x7e;
+    assert_eq!(pkt.as_slice(), ref_bytes.as_slice());
 }
 
 /// External decoders are executable black boxes; generated fixtures have no
@@ -762,26 +787,43 @@ fn direct_continuations_match_maintained_writer_for_every_payload_extent_and_hea
     for len in 1..=184 {
         for pid in [0, VIDEO_PID, AUDIO_PID, 0x1fff] {
             for counter in 0..=15 {
-                for scrambling in [
-                    TransportScramblingControl::NotScrambled,
-                    TransportScramblingControl::ScrambledWithEvenKey,
-                    TransportScramblingControl::ScrambledWithOddKey,
+                for (scrambling, kit_scram) in [
+                    (
+                        TransportScramblingControl::NotScrambled,
+                        ScramblingControl::NotScrambled,
+                    ),
+                    (
+                        TransportScramblingControl::ScrambledWithEvenKey,
+                        ScramblingControl::EvenKey,
+                    ),
+                    (
+                        TransportScramblingControl::ScrambledWithOddKey,
+                        ScramblingControl::OddKey,
+                    ),
                 ] {
                     for error in [false, true] {
                         for priority in [false, true] {
-                            let header = TsHeader {
+                            let kit_hdr = PacketHeader {
                                 transport_error_indicator: error,
+                                payload_unit_start_indicator: false,
                                 transport_priority: priority,
                                 pid: Pid::new(pid).expect("PID"),
-                                transport_scrambling_control: scrambling,
+                                scrambling: kit_scram,
                                 continuity_counter: ContinuityCounter::from_u8(counter)
                                     .expect("counter"),
                             };
                             let mut actual = vec![0xab; 3];
-                            write_continuation(&mut actual, &header, &payload[..len])
+                            write_continuation(&mut actual, &kit_hdr, &payload[..len])
                                 .expect("direct");
                             let reference_packet = TsPacket {
-                                header,
+                                header: TsHeader {
+                                    transport_error_indicator: error,
+                                    transport_priority: priority,
+                                    pid: RefPid::new(pid).expect("PID"),
+                                    transport_scrambling_control: scrambling,
+                                    continuity_counter: RefContinuityCounter::from_u8(counter)
+                                        .expect("counter"),
+                                },
                                 adaptation_field: None,
                                 payload: Some(TsPayload::PesContinuation(
                                     Bytes::new(&payload[..len]).expect("payload"),
@@ -802,13 +844,7 @@ fn direct_continuations_match_maintained_writer_for_every_payload_extent_and_hea
 
 #[test]
 fn direct_continuation_refuses_invalid_extent_without_touching_output() {
-    let header = TsHeader {
-        transport_error_indicator: false,
-        transport_priority: false,
-        pid: Pid::new(VIDEO_PID).expect("PID"),
-        transport_scrambling_control: TransportScramblingControl::NotScrambled,
-        continuity_counter: ContinuityCounter::new(),
-    };
+    let header = PacketHeader::new(Pid::new(VIDEO_PID).expect("PID"));
     for len in [0, 185] {
         let mut output = vec![0xab; 3];
         assert_eq!(

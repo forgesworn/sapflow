@@ -142,6 +142,8 @@ source-EOF qualification. No Rust build is involved.
 | `whip_tcp_front` | The ICE-TCP listener's view of one connection (`whip_tcp_front.rs`): a mode byte picks a direct connection or PROXY protocol v2 from the trusted proxy (as itself or IPv4-mapped) or from another peer, then the stream is pushed in two different cuts of at most 4096 bytes. Both cuts give the same frames, client address and close; another peer is refused before a byte is read; frames are non-empty and at most 1500 bytes; a direct connection's frames are exactly the RFC 4571 decoder's; behind the proxy, frames come only after a PROXY header, whose canonical source is the client, and LOCAL or a refused header yields none. The seed replay test (`whip_tcp_front::tests::seeds_hold_the_fuzz_checks`) runs the same checks |
 | `fmp4_kit_init` | `fmp4_kit::read` initialisation segment parser (`ftyp` + `moov`/`trak`/`mdia`/`stsd`/`avcC`/`esds`/`dOps` and `mvex`): checks `parse_init` / `parse_init_prefix` agreement, `MAX_TRACKS`, prefix slice re-parse idempotency, and codec field accessors |
 | `fmp4_kit_fragment` | `fmp4_kit::read` fragment parser (`moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun` + `mdat`): checks `parse_fragment` / `parse_fragment_prefix` agreement, `MAX_TRAFS`, `MAX_TRUNS_PER_TRAF`, bounded `sample_slices`, and prefix re-parse idempotency |
+| `mpegts_kit_demux` | `mpegts_kit::Demuxer` plus packet/PSI/PES parsers with arbitrary chunk cuts, `transport_gap()` injections, resource cap enforcement, both `defer_bounded_pes_flush` modes, and clean-close `finish()` |
+| `mpegts_kit_mux` | `mpegts_kit` 188-byte packet writers (`write_null_packet`, `write_pat`, `write_pmt`, `write_pcr`, `write_pes_continuation`, `push_pes_continuation`, `write_pes_start`, `push_pes_start`) verified for parse round-trip, `push_pes_*` byte parity, and error immutability |
 
 The pinned toolchain is newer than the installed nightly, so unlock nightly
 features on it for these builds only. Builds share the repository's
@@ -484,3 +486,20 @@ on `fmp4-kit` `e5e06a3`:
 
 - `fmp4_kit_init`: `103,995,662` executions in `1,201` s (`86,590` exec/s, `cov: 870`, `ft: 2658`, peak RSS `640` MiB), `0` crashes, `0` leaks, `0` timeouts.
 - `fmp4_kit_fragment`: `121,531,757` executions in `1,201` s (`101,192` exec/s, `cov: 443`, `ft: 1371`, peak RSS `439` MiB), `0` crashes, `0` leaks, `0` timeouts.
+
+### `mpegts-kit` demuxer and packet writers (`mpegts_kit_demux` and `mpegts_kit_mux`)
+
+`seeds/mpegts_kit_demux/` (2 files, `2,257` B and `3,761` B prefixes derived from
+Sapflow's generated `testsrc` and AAC gap fixtures) and `seeds/mpegts_kit_mux/`
+(6 files, `40` B each exercising modes 0..=5 across null, PAT, PMT, PCR,
+continuation and PES-start writers) contain zero camera or microphone media.
+
+Local AddressSanitizer + overflow campaigns (`RUSTC_BOOTSTRAP=1 cargo fuzz run -O -a`,
+run against temporary corpus copies):
+
+- `mpegts_kit_demux` (`mpegts-kit` `474deb3`, `-max_total_time=1200 -max_len=16384`):
+  `10,597,260` executions in `1,201` s (`8,823` exec/s, `cov: 678`, `ft: 3832`, peak RSS `535` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `ts_ingest` (`mpegts-kit` `474deb3`, `-max_total_time=60 -max_len=16384`):
+  `20,711` executions in `61` s (`339` exec/s, `cov: 1925`, `ft: 7341`, peak RSS `419` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `mpegts_kit_mux` (`mpegts-kit` `6f5ec15`, `-max_total_time=1200 -max_len=4096`):
+  `110,273,227` executions in `1,201` s (`91,817` exec/s, `cov: 523`, `ft: 665`, peak RSS `198` MiB), `0` crashes, `0` leaks, `0` timeouts.

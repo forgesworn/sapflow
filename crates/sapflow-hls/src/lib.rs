@@ -14,6 +14,7 @@ pub mod fmp4;
 pub mod fmp4_kit;
 mod fragment;
 pub mod ingest;
+pub mod mpegts_kit;
 pub mod muxer;
 pub mod playlist;
 pub mod recording_checkpoint;
@@ -30,6 +31,9 @@ pub use tracks::TrackSet;
 
 #[cfg(test)]
 mod aac_golden_tests;
+
+#[cfg(test)]
+mod mpegts_diff_tests;
 
 #[cfg(test)]
 mod fmp4_read_tests;
