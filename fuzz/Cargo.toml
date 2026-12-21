@@ -343,3 +343,17 @@ path = "fuzz_targets/fmp4_kit_fragment.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mpegts_kit_demux"
+path = "fuzz_targets/mpegts_kit_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpegts_kit_mux"
+path = "fuzz_targets/mpegts_kit_mux.rs"
+test = false
+doc = false
+bench = false

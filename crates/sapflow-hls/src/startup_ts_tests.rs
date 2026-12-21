@@ -1,7 +1,12 @@
 //! Generated startup quality and resource-policy regressions; no sockets.
 use super::*;
 use mp4_atom::Decode;
+use mpeg2ts::es::StreamType;
+use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
+use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 use std::time::Duration;
+
+const TS_SIZE: usize = 188;
 
 const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/testsrc-3s.ts");
 const NOW: SystemTime = SystemTime::UNIX_EPOCH;
@@ -56,8 +61,7 @@ fn released(ts: &TsIngest) {
     assert!(ts.startup.is_empty());
     assert_eq!(ts.startup_bytes, 0);
     assert!(ts.es.sps.is_none() && ts.es.pps.is_none());
-    assert!(ts.pes.is_none(), "refusal releases pending PES too");
-    assert!(ts.input.lock().expect("input").buf.is_empty());
+    assert!(ts.demuxer.is_none(), "refusal releases pending PES too");
     assert!(ts.muxer().is_none(), "no provisional video-only init");
 }
 
@@ -66,8 +70,11 @@ fn discarded_startup(ts: &TsIngest) {
     assert_eq!(ts.startup_bytes, 0);
     assert!(retained(ts) <= ts.startup_limits.bytes);
     assert!(ts.startup_error.is_none() && ts.waiting_keyframe);
-    assert!(ts.pes.is_some(), "transport/PES parser remains recoverable");
-    assert!(!ts.input.lock().expect("input").limit_exceeded);
+    assert!(
+        ts.demuxer.is_some(),
+        "transport/PES parser remains recoverable"
+    );
+    assert!(!ts.limit_exceeded);
     assert!(ts.pending.media_loss);
     assert!(ts.muxer().is_none(), "no provisional init");
 }
@@ -376,7 +383,7 @@ fn recovery_matches_the_generated_suffix(damaged: &[u8]) {
                 }
             }
             assert!(ts.startup_error.is_none());
-            assert!(!ts.input.lock().expect("private input").limit_exceeded);
+            assert!(!ts.limit_exceeded);
         }
         assert!(
             visible_loss,
@@ -446,12 +453,8 @@ fn missing_aac_terminal_input_and_owner_drop_release_startup() {
 
     let mut dropped = declared();
     frame(&mut dropped, 0, NOW).expect("IDR");
-    let private_parser_owner = Arc::downgrade(&dropped.input);
+    assert!(dropped.demuxer.is_some());
     drop(dropped);
-    assert!(
-        private_parser_owner.upgrade().is_none(),
-        "no private reader owner cycle"
-    );
 }
 
 fn av_tables() -> Vec<u8> {
@@ -488,11 +491,8 @@ fn av_tables_do_not_mask_the_existing_resource_failed_finish_contract() {
     // The existing PES-limit tests exercise real oversized allocations. Here
     // inject their exact terminal failure state to isolate the new A/V
     // readiness guard without another multi-megabyte test allocation.
-    {
-        let mut input = ts.input.lock().expect("private input");
-        input.limit_exceeded = true;
-        input.dropped += 1;
-    }
+    ts.limit_exceeded = true;
+    ts.ingest_dropped += 1;
     ts.release_failed_input();
     assert!(
         ts.finish(NOW)
@@ -547,7 +547,7 @@ fn v5_budget_recovery(kind: &str) {
     assert_eq!(ts.startup_bytes, 0);
     assert!(retained(&ts) <= ts.startup_limits.bytes);
     assert!(ts.pending.media_loss && ts.startup_error.is_none());
-    assert!(!ts.input.lock().expect("private input").limit_exceeded);
+    assert!(!ts.limit_exceeded);
     ts.push(&[], NOW).expect("transport input remains open");
 
     // Repeating a complete generated IDR at a later timestamp is a valid
@@ -610,7 +610,7 @@ fn v5_parameter_capacity_budget_releases_and_recovers() {
         .expect("oversized optional metadata is discarded");
     assert!(ts.startup.is_empty() && ts.es.sps.is_none() && ts.es.pps.is_none());
     assert!(ts.pending.media_loss && ts.startup_error.is_none());
-    assert!(ts.pes.is_some());
+    assert!(ts.demuxer.is_some());
     ts.push(&[], NOW).expect("transport remains open");
     ts.startup_limits = StartupLimits::default();
     frame(&mut ts, 0, NOW).expect("new bounded IDR/config");
@@ -938,7 +938,7 @@ fn v6_one_idr_continuing_aac_cannot_escape_the_startup_bound() {
             "unserved startup AAC span {span:?} exceeds one second"
         );
         assert!(ts.startup_error.is_none());
-        assert!(!ts.input.lock().expect("private input").limit_exceeded);
+        assert!(!ts.limit_exceeded);
         assert!(
             ts.muxer()
                 .is_none_or(|m| !m.has_content() && m.next_part_id() == 0)
@@ -1021,7 +1021,7 @@ fn v6_audio_refusal_keeps_input_open(ts: &mut TsIngest) {
     assert!(ts.pending.media_loss && ts.waiting_keyframe);
     assert!(!ts.startup_replaying && ts.startup_error.is_none());
     assert!(ts.startup.is_empty() && ts.muxer().is_none());
-    assert!(!ts.input.lock().expect("private input").limit_exceeded);
+    assert!(!ts.limit_exceeded);
     ts.push(&[], NOW)
         .expect("optional audio refusal is not a transport failure");
 }

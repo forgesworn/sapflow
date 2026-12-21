@@ -1,30 +1,22 @@
 //! MPEG-TS in, muxer out.
 //!
-//! TS and PES parsing come from `mpeg2ts`. Its reader pulls from a
-//! `std::io::Read` and treats some stream errors as fatal, so it is fed one
-//! 188-byte packet at a time from a buffer we own: a bad packet is dropped
-//! and the next one parsed, and running out of input is reported as an error
-//! that leaves the reader's state intact for the next push.
+//! TS, PSI and PES parsing use `crate::mpegts_kit::Demuxer`. It pushes events
+//! directly from caller-owned slices with bounded per-PES and aggregate memory
+//! limits, returning control cleanly without locks or per-packet allocations.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use mpeg2ts::es::StreamType;
-use mpeg2ts::pes::{PesHeader, PesPacket, PesPacketReader, ReadPesPacket};
-use mpeg2ts::ts::{Pid, ReadTsPacket, TsPacket, TsPacketReader, TsPayload};
 
 use crate::codec::{self, AAC_FRAME_SAMPLES, AacConfig, AudioConfig, H264Config, OpusConfig};
+use crate::mpegts_kit::{DemuxConfig, DemuxError, DemuxEvent, Demuxer, PesHeader, StreamType};
 use crate::muxer::{ConcertFallback, MuxError, Muxer, MuxerConfig, Update};
 
 use crate::TrackSet;
 use crate::time::{Unwrapper, signed_delta};
 
-const TS_SIZE: usize = 188;
-const SYNC: u8 = 0x47;
 /// Cap on unconsumed input (a few seconds at stage bitrates).
 const MAX_BUFFER: usize = 8 * 1024 * 1024;
 // Limits on assembled payload lengths and bounded PES reservation requests,
@@ -155,402 +147,6 @@ struct Program {
     aac: bool,
 }
 
-/// The one transport packet [`Feed`] has handed to the maintained reader.
-struct Slot {
-    /// Counts the packets posted, so the reader knows when its copy is stale
-    /// without taking the lock.
-    posted: AtomicU64,
-    packet: Mutex<[u8; TS_SIZE]>,
-}
-
-/// The posting side of a [`Slot`].
-#[derive(Clone)]
-struct SlotWriter(Arc<Slot>);
-
-impl SlotWriter {
-    /// Replaces whatever the reader had, read or not, with `packet`.
-    fn post(&self, packet: &[u8; TS_SIZE]) -> Option<()> {
-        let mut held = self.0.packet.lock().ok()?;
-        *held = *packet;
-        self.0.posted.fetch_add(1, Ordering::Release);
-        Some(())
-    }
-}
-
-/// The reading side of a [`Slot`]: the maintained reader's byte stream.
-///
-/// That reader takes a packet in many small reads. Each is served from this
-/// side's own copy of the packet; the lock is taken once per packet, to
-/// fetch a newly posted one.
-struct SlotReader {
-    slot: Arc<Slot>,
-    /// The value of [`Slot::posted`] `packet` was copied at.
-    seen: u64,
-    packet: [u8; TS_SIZE],
-    /// Bytes of `packet` posted so far (none before the first post).
-    len: usize,
-    pos: usize,
-}
-
-impl SlotReader {
-    fn new() -> (SlotWriter, Self) {
-        let slot = Arc::new(Slot {
-            posted: AtomicU64::new(0),
-            packet: Mutex::new([0; TS_SIZE]),
-        });
-        let reader = Self {
-            slot: slot.clone(),
-            seen: 0,
-            packet: [0; TS_SIZE],
-            len: 0,
-            pos: 0,
-        };
-        (SlotWriter(slot), reader)
-    }
-}
-
-impl Read for SlotReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.slot.posted.load(Ordering::Acquire) != self.seen {
-            let held = self.slot.packet.lock().map_err(|_| io::ErrorKind::Other)?;
-            self.packet = *held;
-            self.seen = self.slot.posted.load(Ordering::Acquire);
-            self.len = TS_SIZE;
-            self.pos = 0;
-        }
-        let n = out.len().min(self.len - self.pos);
-        let start = self.pos;
-        out[..n].copy_from_slice(&self.packet[start..start + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-#[derive(Default)]
-struct Input {
-    buf: Vec<u8>,
-    start: usize,
-    starved: bool,
-    program: Program,
-    dropped: u64,
-    reset_pes: bool,
-    clock_cut: bool,
-    terminal: bool,
-    ended: bool,
-    limit_exceeded: bool,
-}
-
-// Scalar/header metadata only: never a second copy of elementary payloads.
-// PID limits the table to the finite transport PID space. Completed multi-TS
-// bounded PES leave the table immediately; START-only PES await real EOF.
-struct PesBoundary {
-    header: PesHeader,
-    expected: Option<usize>,
-    received: usize,
-    reserved: usize,
-}
-
-struct Feed {
-    input: Arc<Mutex<Input>>,
-    slot: SlotWriter,
-    inner: TsPacketReader<SlotReader>,
-    continuity: HashMap<Pid, (u8, [u8; TS_SIZE])>,
-    pending: Option<Box<TsPacket>>,
-    boundaries: HashMap<Pid, PesBoundary>,
-    pending_bytes: usize,
-}
-
-impl Feed {
-    fn normalize_pes_length(packet: &mut TsPacket, raw: &[u8; TS_SIZE]) -> bool {
-        let Some(TsPayload::PesStart(pes)) = &mut packet.payload else {
-            return true;
-        };
-        if !(0xc0..=0xef).contains(&pes.header.stream_id.as_u8()) {
-            return true;
-        }
-        // The maintained TS reader validates the optional header and consumes
-        // FF stuffing, but PesHeader does not retain header_data_length. Its
-        // PES reader reconstructs only the minimum header length. Preserve the
-        // advertised raw payload length by subtracting stuffing from the parsed
-        // packet_len before that reader assembles payloads. No payload parsing
-        // or copying is introduced here, and unbounded video stays unbounded.
-        let at = if raw[3] & 0x20 != 0 {
-            5 + usize::from(raw[4])
-        } else {
-            4
-        };
-        let Some(&length) = raw.get(at + 8) else {
-            return false;
-        };
-        let actual = 3 + u16::from(length);
-        let minimum = 3
-            + u16::from(pes.header.pts.is_some()) * 5
-            + u16::from(pes.header.dts.is_some()) * 5
-            + u16::from(pes.header.escr.is_some()) * 6;
-        let Some(stuffing) = actual.checked_sub(minimum) else {
-            return false;
-        };
-        if pes.pes_packet_len != 0 {
-            if pes.pes_packet_len < actual {
-                return false;
-            }
-            pes.pes_packet_len -= stuffing;
-        }
-        true
-    }
-
-    // Check BEFORE handing a packet to PesPacketReader: bounded START allocates
-    // its advertised size immediately, while an unbounded continuation appends
-    // indefinitely. Only scalar accounting is added, never payload copies or a
-    // second parser. HashMap keys remain bounded by the transport PID space.
-    fn observe_boundary(&mut self, packet: &TsPacket) -> bool {
-        let pid = packet.header.pid;
-        match &packet.payload {
-            Some(TsPayload::PesStart(pes)) => {
-                // normalize_pes_length already accounts for raw stuffing;
-                // subtracting this retained minimum now gives the exact raw
-                // advertised payload length, not a guessed header extent.
-                let header_len = 3
-                    + usize::from(pes.header.pts.is_some()) * 5
-                    + usize::from(pes.header.dts.is_some()) * 5
-                    + usize::from(pes.header.escr.is_some()) * 6;
-                if pes.pes_packet_len != 0 && usize::from(pes.pes_packet_len) < header_len {
-                    // Upstream rejects this START BEFORE allocating/inserting
-                    // its replacement. Special stream IDs omit the optional
-                    // wire header, so normalize_pes_length does not reject
-                    // them. Preserve the old owner's accounting exactly and
-                    // let the maintained reader report its existing error.
-                    return true;
-                }
-                let expected = (pes.pes_packet_len != 0)
-                    .then(|| usize::from(pes.pes_packet_len).checked_sub(header_len))
-                    .flatten();
-                let reserved = expected.unwrap_or(0).max(pes.data.len());
-                let Some(transient) = self.pending_bytes.checked_add(reserved) else {
-                    return false;
-                };
-                // Upstream allocates the new packet BEFORE releasing the old
-                // packet on this PID. Both reservations must fit transiently.
-                if reserved > MAX_PES_BYTES || transient > MAX_PENDING_PES_BYTES {
-                    return false;
-                }
-                let old = self.boundaries.insert(
-                    pid,
-                    PesBoundary {
-                        header: pes.header.clone(),
-                        expected,
-                        received: pes.data.len(),
-                        reserved,
-                    },
-                );
-                self.pending_bytes = transient - old.map_or(0, |b| b.reserved);
-            }
-            Some(TsPayload::PesContinuation(data)) => {
-                if let Some(boundary) = self.boundaries.get_mut(&pid) {
-                    let Some(received) = boundary.received.checked_add(data.len()) else {
-                        return false;
-                    };
-                    let reserved = boundary.expected.unwrap_or(0).max(received);
-                    let Some(total) = self
-                        .pending_bytes
-                        .checked_sub(boundary.reserved)
-                        .and_then(|other| other.checked_add(reserved))
-                    else {
-                        return false;
-                    };
-                    if reserved > MAX_PES_BYTES || total > MAX_PENDING_PES_BYTES {
-                        return false;
-                    }
-                    boundary.received = received;
-                    boundary.reserved = reserved;
-                    self.pending_bytes = total;
-                    if boundary.expected.is_some_and(|n| boundary.received >= n) {
-                        // The PES reader returns a complete bounded packet (or
-                        // rejects an overrun) in this very continuation call.
-                        self.pending_bytes -= reserved;
-                        self.boundaries.remove(&pid);
-                    }
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn retention_limit(&self) -> mpeg2ts::Error {
-        if let Ok(mut input) = self.input.lock() {
-            input.limit_exceeded = true;
-            input.dropped = input.dropped.saturating_add(1);
-        }
-        io::Error::new(io::ErrorKind::InvalidData, "PES retention limit exceeded").into()
-    }
-
-    fn terminal_aac(&self, pes: &PesPacket<Vec<u8>>) -> bool {
-        // The upstream EOF path also returns unbounded video. Only a pending,
-        // exactly bounded audio packet may cross our terminal boundary. Reject
-        // ambiguous same-header streams rather than guess their PID identity.
-        let mut matches = self
-            .boundaries
-            .iter()
-            .filter(|(_, b)| b.header == pes.header);
-        let Some((_, boundary)) = matches.next() else {
-            return false;
-        };
-        matches.next().is_none()
-            && (0xc0..=0xdf).contains(&pes.header.stream_id.as_u8())
-            && boundary.expected == Some(pes.data.len())
-            && boundary.received == pes.data.len()
-    }
-}
-
-impl ReadTsPacket for Feed {
-    fn read_ts_packet(&mut self) -> mpeg2ts::Result<Option<TsPacket>> {
-        if let Some(packet) = self.pending.take() {
-            if !self.observe_boundary(&packet) {
-                return Err(self.retention_limit());
-            }
-            return Ok(Some(*packet));
-        }
-        loop {
-            let packet = {
-                let mut input = self.input.lock().map_err(|_| starved())?;
-                let Input { buf, start, .. } = &mut *input;
-                // Resynchronise on the sync byte if the stream slipped.
-                let before = *start;
-                match buf[*start..].iter().position(|&b| b == SYNC) {
-                    Some(skip) => *start += skip,
-                    None => *start = buf.len(),
-                }
-                let skipped = input.start != before;
-                if skipped {
-                    input.dropped = input.dropped.saturating_add(1);
-                    input.reset_pes = true;
-                    return Err(
-                        io::Error::new(io::ErrorKind::InvalidData, "transport sync lost").into(),
-                    );
-                }
-                let remaining = input.buf.len() - input.start;
-                if remaining < TS_SIZE {
-                    if input.terminal {
-                        if remaining != 0 {
-                            input.dropped = input.dropped.saturating_add(1);
-                            input.start = input.buf.len();
-                        }
-                        input.ended = true;
-                        return Ok(None);
-                    }
-                    input.starved = true;
-                    return Err(starved());
-                }
-                let mut p = [0; TS_SIZE];
-                p.copy_from_slice(&input.buf[input.start..input.start + TS_SIZE]);
-                input.start += TS_SIZE;
-                p
-            };
-            self.slot.post(&packet).ok_or_else(starved)?;
-            match self.inner.read_ts_packet() {
-                Ok(Some(mut p)) => {
-                    if !Self::normalize_pes_length(&mut p, &packet) {
-                        if let Ok(mut input) = self.input.lock() {
-                            input.dropped = input.dropped.saturating_add(1);
-                            input.reset_pes = true;
-                        }
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid PES header length",
-                        )
-                        .into());
-                    }
-                    let pid = p.header.pid;
-                    let carries_pes = matches!(
-                        p.payload,
-                        Some(TsPayload::PesStart(_) | TsPayload::PesContinuation(_))
-                    );
-                    let discontinuity = p
-                        .adaptation_field
-                        .as_ref()
-                        .is_some_and(|field| field.discontinuity_indicator);
-                    let previous = self.continuity.get(&pid);
-                    let counter = p.header.continuity_counter.as_u8();
-                    let gap = carries_pes
-                        && previous.is_some_and(|(last, _)| counter != ((last + 1) & 0x0f));
-                    // An identical retransmission must not append its payload
-                    // twice, including at the start of an unbounded video PES.
-                    if carries_pes
-                        && !discontinuity
-                        && !p.header.transport_error_indicator
-                        && previous.is_some_and(|(_, bytes)| *bytes == packet)
-                    {
-                        continue;
-                    }
-                    // The first packet after an SRT hole may also mark an
-                    // explicit clock cut. Its PID counter was just reset.
-                    let clock_cut = discontinuity
-                        && (previous.is_some()
-                            || self.input.lock().is_ok_and(|input| input.dropped > 0));
-                    let reset = p.header.transport_error_indicator || gap || clock_cut;
-                    if carries_pes || (discontinuity && previous.is_some()) {
-                        self.continuity.insert(pid, (counter, packet));
-                    }
-                    if reset {
-                        // mpeg2ts does not check continuity and cannot validate
-                        // the length of an unbounded video PES. Reset its PES
-                        // assembly before a truncated frame can be returned.
-                        // Keep its TS/PMT reader and the first clean packet.
-                        self.pending = (!p.header.transport_error_indicator).then(|| Box::new(p));
-                        if let Ok(mut input) = self.input.lock() {
-                            input.reset_pes = true;
-                            input.clock_cut |= clock_cut;
-                            input.dropped += 1;
-                        }
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "transport continuity lost",
-                        )
-                        .into());
-                    }
-                    if let Some(TsPayload::Pmt(pmt)) = &p.payload
-                        && let Ok(mut input) = self.input.lock()
-                    {
-                        let mut program = Program {
-                            seen: true,
-                            ..Program::default()
-                        };
-                        for es in &pmt.es_info {
-                            match es.stream_type {
-                                StreamType::H264 => program.h264 = true,
-                                StreamType::AdtsAac => program.aac = true,
-                                StreamType::H265
-                                | StreamType::Mpeg1Video
-                                | StreamType::Mpeg2Video
-                                | StreamType::Mpeg4H263BasedVideo => program.other_video = true,
-                                _ => {}
-                            }
-                        }
-                        input.program = program;
-                    }
-                    if !self.observe_boundary(&p) {
-                        return Err(self.retention_limit());
-                    }
-                    return Ok(Some(p));
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    if let Ok(mut input) = self.input.lock() {
-                        input.dropped += 1;
-                        input.reset_pes = true;
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed transport packet",
-                    )
-                    .into());
-                }
-            }
-        }
-    }
-}
-
 /// Whether `config` was built from these parameter sets ([`same_nal`]).
 fn same_parameter_sets(config: &H264Config, sps: &[u8], pps: &[u8]) -> bool {
     same_nal(&config.sps, sps) && same_nal(&config.pps, pps)
@@ -561,10 +157,6 @@ fn same_parameter_sets(config: &H264Config, sps: &[u8], pps: &[u8]) -> bool {
 fn same_nal(a: &[u8], b: &[u8]) -> bool {
     let trim = |x: &[u8]| x.len() - x.iter().rev().take_while(|&&b| b == 0).count();
     a.get(..trim(a)) == b.get(..trim(b))
-}
-
-fn starved() -> mpeg2ts::Error {
-    io::Error::new(io::ErrorKind::WouldBlock, "need more input").into()
 }
 
 /// Elementary streams in, muxer out: shared by the TS (SRT) and FLV (RTMP)
@@ -1225,8 +817,12 @@ impl StartupAac {
 /// timestamps affect wall association only, never startup admission. There is
 /// no wall-time/idle expiry. Refusal/drop releases held payloads.
 pub struct TsIngest {
-    input: Arc<Mutex<Input>>,
-    pes: Option<PesPacketReader<Feed>>,
+    demuxer: Option<Demuxer>,
+    program: Program,
+    demuxer_dropped: u64,
+    ingest_dropped: u64,
+    terminal: bool,
+    limit_exceeded: bool,
     clock: Unwrapper,
     es: EsIngest,
     pending: Update,
@@ -1350,20 +946,20 @@ impl TsIngest {
     /// An ingest with no input yet. `cfg` configures the muxer created by the
     /// first supported media after the program's topology is known.
     pub fn new(cfg: MuxerConfig) -> Self {
-        let input = Arc::new(Mutex::new(Input::default()));
-        let (slot, reader) = SlotReader::new();
-        let feed = Feed {
-            input: input.clone(),
-            slot,
-            inner: TsPacketReader::new(reader),
-            continuity: HashMap::new(),
-            pending: None,
-            boundaries: HashMap::new(),
-            pending_bytes: 0,
+        let demux_cfg = DemuxConfig {
+            max_input_bytes: MAX_BUFFER,
+            max_pes_bytes: MAX_PES_BYTES,
+            max_pending_pes_bytes: MAX_PENDING_PES_BYTES,
+            defer_bounded_pes_flush: true,
+            ..DemuxConfig::default()
         };
         Self {
-            input,
-            pes: Some(PesPacketReader::new(feed)),
+            demuxer: Some(Demuxer::new(demux_cfg)),
+            program: Program::default(),
+            demuxer_dropped: 0,
+            ingest_dropped: 0,
+            terminal: false,
+            limit_exceeded: false,
             clock: Unwrapper::default(),
             es: EsIngest::new(cfg),
             pending: Update::default(),
@@ -1399,7 +995,10 @@ impl TsIngest {
 
     /// Invalid transport/PES packets and continuity losses, for diagnostics.
     pub fn dropped_packets(&self) -> u64 {
-        self.input.lock().map(|i| i.dropped).unwrap_or(0)
+        self.demuxer
+            .as_ref()
+            .map_or(self.demuxer_dropped, Demuxer::dropped_packets)
+            .saturating_add(self.ingest_dropped)
     }
 
     /// Feeds raw TS bytes (any alignment). `now` stamps new segments.
@@ -1411,51 +1010,19 @@ impl TsIngest {
     /// one releases pending assemblies and permanently refuses further input;
     /// [`TsIngest::finish`] can still seal the accepted prefix with media loss.
     pub fn push(&mut self, data: &[u8], now: SystemTime) -> Result<Update, IngestError> {
-        let exceeded = {
-            let Ok(mut input) = self.input.lock() else {
-                return Ok(Update::default());
-            };
-            if input.terminal {
-                return Err(IngestError::InputFinished);
-            }
-            if let Some(error) = &self.startup_error {
-                return Err(error.clone());
-            }
-            if input.limit_exceeded {
-                return Err(IngestError::InputLimitExceeded);
-            }
-            if input.start > 0 {
-                let start = input.start;
-                input.buf.drain(..start);
-                input.start = 0;
-            }
-            if input
-                .buf
-                .len()
-                .checked_add(data.len())
-                .is_none_or(|n| n > MAX_BUFFER)
-            {
-                input.limit_exceeded = true;
-                input.dropped = input.dropped.saturating_add(1);
-                true
-            } else {
-                input.buf.extend_from_slice(data);
-                input.starved = false;
-                false
-            }
-        };
-        if exceeded {
-            if self.waiting_for_startup_audio() {
-                return Err(self.refuse_startup(IngestError::InputLimitExceeded));
-            }
-            if self.startup_replaying {
-                self.discard_startup_catchup(now);
-            }
-            self.release_failed_input();
+        if self.terminal {
+            return Err(IngestError::InputFinished);
+        }
+        if let Some(error) = &self.startup_error {
+            return Err(error.clone());
+        }
+        if self.limit_exceeded {
             return Err(IngestError::InputLimitExceeded);
         }
         self.pending = Update::default();
-        if let Err(error) = self.drain(now, false) {
+        if self.waiting_keyframe
+            && let Err(error) = self.recover_concert_startup(now)
+        {
             return Err(
                 if self.waiting_for_startup_audio() || self.startup_replaying {
                     self.refuse_startup(error)
@@ -1463,6 +1030,44 @@ impl TsIngest {
                     error
                 },
             );
+        }
+        let Some(mut demuxer) = self.demuxer.take() else {
+            self.limit_exceeded = true;
+            return Err(IngestError::InputLimitExceeded);
+        };
+        let pushed = demuxer.push(data, |event| self.handle_demux_event(event, now));
+        match pushed {
+            Ok(()) => {
+                self.demuxer = Some(demuxer);
+            }
+            Err(DemuxError::LimitExceeded) => {
+                self.demuxer_dropped = demuxer.dropped_packets();
+                self.limit_exceeded = true;
+                drop(demuxer);
+                if self.waiting_for_startup_audio() {
+                    return Err(self.refuse_startup(IngestError::InputLimitExceeded));
+                }
+                if self.startup_replaying {
+                    self.discard_startup_catchup(now);
+                }
+                self.release_failed_input();
+                return Err(IngestError::InputLimitExceeded);
+            }
+            Err(DemuxError::Finished) => {
+                self.demuxer_dropped = demuxer.dropped_packets();
+                self.terminal = true;
+                return Err(IngestError::InputFinished);
+            }
+            Err(DemuxError::Callback(error)) => {
+                self.demuxer = Some(demuxer);
+                return Err(
+                    if self.waiting_for_startup_audio() || self.startup_replaying {
+                        self.refuse_startup(error)
+                    } else {
+                        error
+                    },
+                );
+            }
         }
         self.report_startup(false);
         Ok(self.pending)
@@ -1477,16 +1082,13 @@ impl TsIngest {
     /// unaligned leftover bytes, and waits for a keyframe. Call it before
     /// pushing the first bytes after the gap.
     pub fn transport_gap(&mut self, now: SystemTime) {
-        {
-            let Ok(mut input) = self.input.lock() else {
-                return;
-            };
-            if input.terminal || input.limit_exceeded {
-                return;
-            }
-            input.dropped = input.dropped.saturating_add(1);
-            input.start = input.buf.len();
-            input.reset_pes = false;
+        if self.terminal || self.limit_exceeded {
+            return;
+        }
+        if let Some(demuxer) = &mut self.demuxer {
+            demuxer.transport_gap();
+        } else {
+            self.ingest_dropped = self.ingest_dropped.saturating_add(1);
         }
         self.quarantine_concert_lead();
         if !self.can_recover_concert_startup()
@@ -1496,15 +1098,6 @@ impl TsIngest {
                 || self.prelude.is_some())
         {
             self.interrupt_video_startup(now);
-        }
-        if let Some(pes) = self.pes.take() {
-            let mut feed = pes.into_ts_packet_reader();
-            feed.boundaries.clear();
-            feed.pending_bytes = 0;
-            feed.pending = None;
-            // The first packet per PID after the gap starts a new count.
-            feed.continuity.clear();
-            self.pes = Some(PesPacketReader::new(feed));
         }
         if !self.lead_needs_successor {
             self.discard_early_audio();
@@ -1546,15 +1139,11 @@ impl TsIngest {
     }
 
     fn finish_terminal(&mut self, now: SystemTime, trim: bool) -> Result<Update, IngestError> {
-        let failed = {
-            let mut input = self.input.lock().expect("input lock is private to ingest");
-            if input.terminal {
-                return Ok(Update::default());
-            }
-            input.terminal = true;
-            input.starved = false;
-            input.limit_exceeded
-        };
+        if self.terminal {
+            return Ok(Update::default());
+        }
+        self.terminal = true;
+        let failed = self.limit_exceeded;
         self.pending = Update::default();
         self.trim_audio_tail = trim;
         let result = if let Some(error) = &self.startup_error {
@@ -1562,7 +1151,7 @@ impl TsIngest {
         } else if failed {
             Ok(())
         } else {
-            self.drain(now, true).and_then(|()| {
+            self.finish_demuxer(now, trim).and_then(|()| {
                 self.recover_concert_startup(now)?;
                 if self.can_start_audio_epoch() && !self.lead_needs_successor {
                     self.start_audio_epoch(now)?;
@@ -1939,201 +1528,162 @@ impl TsIngest {
     }
 
     fn release_failed_input(&mut self) {
-        // Dropping the reader releases ALL private upstream PES Vecs at once,
-        // including previously advertised bounded reservations on other PIDs.
+        // Dropping the demuxer releases ALL buffered PES assemblies and
+        // pooled Vecs at once.
         self.discard_early_audio();
-        self.pes = None;
-        let mut input = self.input.lock().expect("input lock is private to ingest");
-        input.buf = Vec::new();
-        input.start = 0;
-        input.starved = false;
+        if let Some(demuxer) = self.demuxer.take() {
+            self.demuxer_dropped = demuxer.dropped_packets();
+        }
     }
 
-    fn drain(&mut self, now: SystemTime, terminal: bool) -> Result<(), IngestError> {
-        // transport_gap has no Update return. Repack the damaged GOP here
-        // so any newly sealed parts wake readers on this push or EOF.
+    fn finish_demuxer(&mut self, now: SystemTime, trim: bool) -> Result<(), IngestError> {
         if self.waiting_keyframe {
             self.recover_concert_startup(now)?;
         }
-        loop {
-            match self
-                .pes
-                .as_mut()
-                .expect("PES reader restored after reset")
-                .read_pes_packet()
-            {
-                Ok(Some(pes)) => {
-                    if terminal {
-                        let feed = self
-                            .pes
-                            .as_ref()
-                            .expect("PES reader present")
-                            .ts_packet_reader();
-                        // ReadPesPacket has now reached real EOF. All pending
-                        // returns, including unbounded video, need validation.
-                        let ended = feed.input.lock().map(|i| i.ended).unwrap_or(true);
-                        if ended && !feed.terminal_aac(&pes) {
-                            self.pending.media_loss |= (0xc0..=0xdf)
-                                .contains(&pes.header.stream_id.as_u8())
-                                && feed
-                                    .boundaries
-                                    .values()
-                                    .any(|b| b.header == pes.header && b.expected.is_some());
-                            continue;
-                        }
-                        if ended && !complete_adts(&pes.data) {
-                            // Keep any individually validated AAC prefix, but
-                            // never call a malformed/truncated ADTS tail clean.
-                            self.pending.media_loss = true;
-                        }
-                        if ended && pes.header.pts.is_none() {
-                            self.pending.media_loss = true;
-                            continue;
-                        }
-                    }
-                    self.on_pes(pes, now)?;
+        let Some(mut demuxer) = self.demuxer.take() else {
+            return Ok(());
+        };
+        let res = demuxer.finish(trim, |event| self.handle_demux_event(event, now));
+        self.demuxer_dropped = demuxer.dropped_packets();
+        self.demuxer = Some(demuxer);
+        match res {
+            Ok(report) => {
+                self.trimmed_audio_tail = report.trimmed_audio_tail;
+                if report.truncated_bounded_pes || report.partial_ts_bytes {
+                    self.pending.media_loss = true;
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    let limited = self.input.lock().map(|i| i.limit_exceeded).unwrap_or(false);
-                    if limited {
-                        if self.startup_replaying {
-                            self.discard_startup_catchup(now);
-                        }
-                        self.release_failed_input();
-                        return Err(IngestError::InputLimitExceeded);
+                Ok(())
+            }
+            Err(DemuxError::Callback(error)) => Err(error),
+            Err(DemuxError::LimitExceeded) => Err(IngestError::InputLimitExceeded),
+            Err(DemuxError::Finished) => Ok(()),
+        }
+    }
+
+    fn handle_demux_event(
+        &mut self,
+        event: DemuxEvent<'_>,
+        now: SystemTime,
+    ) -> Result<(), IngestError> {
+        match event {
+            DemuxEvent::Program(table) => {
+                let mut program = Program {
+                    seen: true,
+                    ..Program::default()
+                };
+                for stream in &table.streams {
+                    match stream.stream_type {
+                        StreamType::H264 => program.h264 = true,
+                        StreamType::AdtsAac => program.aac = true,
+                        StreamType::Hevc
+                        | StreamType::Mpeg1Video
+                        | StreamType::Mpeg2Video
+                        | StreamType::Mpeg4Video
+                        | StreamType::Av1 => program.other_video = true,
+                        _ => {}
                     }
-                    let (reset, cut) = self
-                        .input
-                        .lock()
-                        .map(|mut input| {
-                            (
-                                std::mem::take(&mut input.reset_pes),
-                                std::mem::take(&mut input.clock_cut),
-                            )
-                        })
-                        .unwrap_or_default();
-                    if reset {
-                        if !cut {
-                            self.quarantine_concert_lead();
-                            self.recover_concert_startup(now)?;
-                        }
-                        if self.waiting_for_startup_audio()
-                            || self.startup_replaying
-                            || self.waiting_for_concert_audio()
-                            || self.prelude.is_some()
-                        {
-                            self.interrupt_video_startup(now);
-                        }
-                        let mut feed = self
-                            .pes
-                            .take()
-                            .expect("PES reader present")
-                            .into_ts_packet_reader();
-                        feed.boundaries.clear();
-                        feed.pending_bytes = 0;
-                        self.pes = Some(PesPacketReader::new(feed));
-                        self.waiting_keyframe = true;
-                        if cut {
-                            // An explicit sender cut revokes both the held
-                            // picture and permission to bridge prior AAC.
-                            self.lead_needs_successor = false;
-                            self.last_concert_fallback = None;
-                            self.concert_resume_after = None;
-                            self.discard_early_audio();
-                            if let Some(prelude) = self.prelude.take() {
-                                self.commit_prelude_audio(prelude, now)?;
-                            }
-                            if let Some(muxer) = self.es.muxer_mut() {
-                                self.pending.merge(muxer.interrupt(now));
-                            }
-                            self.es.origin = None;
-                            self.es.sps = None;
-                            self.es.pps = None;
-                            if self.preserve_lead && self.es.declared == Some(TrackSet::AudioVideo)
-                            {
-                                // A video-first restart must establish a new
-                                // AAC config and open its part before AU one.
-                                self.es.audio = None;
-                            }
-                            self.pending.media_loss = true;
-                        } else {
-                            if !self.lead_needs_successor {
-                                self.discard_early_audio();
-                            }
-                            if let Some(muxer) = self.es.muxer_mut() {
-                                muxer.hold_next_gap();
-                            }
-                        }
-                        continue;
-                    }
-                    let starved = self.input.lock().map(|i| i.starved).unwrap_or(true);
-                    if starved {
-                        break;
-                    }
-                    if terminal && self.trim_audio_tail && self.truncated_audio_tail() {
-                        // After real EOF only the PES reader's end check can
-                        // fail: one PID's final bounded PES was cut short.
-                        self.trimmed_audio_tail = true;
-                        continue;
-                    }
-                    // The rest of a damaged picture can arrive as several
-                    // orphaned continuations. Only a validated, contiguous
-                    // AAC successor can release a quarantined prefix.
+                }
+                self.program = program;
+                Ok(())
+            }
+            DemuxEvent::Reset { clock_cut } => {
+                if !clock_cut {
                     self.quarantine_concert_lead();
+                    self.recover_concert_startup(now)?;
+                }
+                if self.waiting_for_startup_audio()
+                    || self.startup_replaying
+                    || self.waiting_for_concert_audio()
+                    || self.prelude.is_some()
+                {
+                    self.interrupt_video_startup(now);
+                }
+                self.waiting_keyframe = true;
+                if clock_cut {
+                    // An explicit sender cut revokes both the held picture and
+                    // permission to bridge prior AAC.
+                    self.lead_needs_successor = false;
+                    self.last_concert_fallback = None;
+                    self.concert_resume_after = None;
+                    self.discard_early_audio();
+                    if let Some(prelude) = self.prelude.take() {
+                        self.commit_prelude_audio(prelude, now)?;
+                    }
+                    if let Some(muxer) = self.es.muxer_mut() {
+                        self.pending.merge(muxer.interrupt(now));
+                    }
+                    self.es.origin = None;
+                    self.es.sps = None;
+                    self.es.pps = None;
+                    if self.preserve_lead && self.es.declared == Some(TrackSet::AudioVideo) {
+                        // A video-first restart must establish a new AAC config
+                        // and open its part before AU one.
+                        self.es.audio = None;
+                    }
+                    self.pending.media_loss = true;
+                } else {
                     if !self.lead_needs_successor {
                         self.discard_early_audio();
                     }
-                    if self.waiting_for_startup_audio()
-                        || self.startup_replaying
-                        || self.waiting_for_concert_audio()
-                        || self.prelude.is_some()
-                    {
-                        self.recover_or_interrupt_startup(now)?;
-                    }
-                    if let Ok(mut input) = self.input.lock() {
-                        input.dropped += 1;
+                    if let Some(muxer) = self.es.muxer_mut() {
+                        muxer.hold_next_gap();
                     }
                 }
+                Ok(())
+            }
+            DemuxEvent::PacketDropped => {
+                // The rest of a damaged picture can arrive as several orphaned
+                // continuations. Only a validated, contiguous AAC successor can
+                // release a quarantined prefix.
+                self.quarantine_concert_lead();
+                if !self.lead_needs_successor {
+                    self.discard_early_audio();
+                }
+                if self.waiting_for_startup_audio()
+                    || self.startup_replaying
+                    || self.waiting_for_concert_audio()
+                    || self.prelude.is_some()
+                {
+                    self.recover_or_interrupt_startup(now)?;
+                }
+                Ok(())
+            }
+            DemuxEvent::Pes(pes) => {
+                if pes.header.stream_id.is_audio() {
+                    if pes.header.pts.is_none() {
+                        self.pending.media_loss = true;
+                        self.ingest_dropped = self.ingest_dropped.saturating_add(1);
+                        return Ok(());
+                    }
+                    if !complete_adts(pes.data) {
+                        // Keep any individually validated AAC prefix, but never
+                        // call a malformed/truncated ADTS tail clean.
+                        self.pending.media_loss = true;
+                        self.ingest_dropped = self.ingest_dropped.saturating_add(1);
+                    }
+                }
+                self.on_pes(&pes.header, pes.data, now)
             }
         }
-        Ok(())
     }
 
     fn program(&self) -> Program {
-        self.input.lock().map(|i| i.program).unwrap_or_default()
-    }
-
-    /// Input has ended and every bounded PES still short of its advertised
-    /// length is audio. Completed PES leave the boundary table, so these are
-    /// exactly the packets the PES reader rejects at EOF.
-    fn truncated_audio_tail(&self) -> bool {
-        let Some(feed) = self.pes.as_ref().map(PesPacketReader::ts_packet_reader) else {
-            return false;
-        };
-        let ended = feed.input.lock().map(|i| i.ended).unwrap_or(false);
-        let mut incomplete = feed
-            .boundaries
-            .values()
-            .filter(|b| b.expected.is_some_and(|n| b.received < n))
-            .peekable();
-        ended
-            && incomplete.peek().is_some()
-            && incomplete.all(|b| (0xc0..=0xdf).contains(&b.header.stream_id.as_u8()))
+        self.program
     }
 
     fn on_pes(
         &mut self,
-        pes: mpeg2ts::pes::PesPacket<Vec<u8>>,
+        header: &PesHeader,
+        data: &[u8],
         now: SystemTime,
     ) -> Result<(), IngestError> {
-        let id = pes.header.stream_id.as_u8();
-        let Some(pts) = pes.header.pts.map(|t| t.as_u64()) else {
+        let id = header.stream_id.as_u8();
+        let Some(pts) = header.pts.map(|t| t.as_u64()) else {
             return Ok(());
         };
         match id {
-            0xE0..=0xEF => self.on_video(pts, pes.header.dts.map(|t| t.as_u64()), &pes.data, now),
-            0xC0..=0xDF => self.on_audio(pts, &pes.data, now),
+            0xE0..=0xEF => self.on_video(pts, header.dts.map(|t| t.as_u64()), data, now),
+            0xC0..=0xDF => self.on_audio(pts, data, now),
             _ => Ok(()),
         }
     }
@@ -2896,11 +2446,14 @@ pub(crate) mod tests_support {
     }
 
     pub fn elementary(ts: &[u8], mut f: impl FnMut(Es)) {
-        let mut reader = PesPacketReader::new(TsPacketReader::new(ts));
+        let mut demux = Demuxer::with_defaults();
         let mut clock = Unwrapper::default();
-        while let Ok(Some(pes)) = reader.read_pes_packet() {
+        let mut emit = |ev: DemuxEvent<'_>| {
+            let DemuxEvent::Pes(pes) = ev else {
+                return;
+            };
             let Some(pts_raw) = pes.header.pts.map(|t| t.as_u64()) else {
-                continue;
+                return;
             };
             match pes.header.stream_id.as_u8() {
                 0xE0..=0xEF => {
@@ -2910,13 +2463,13 @@ pub(crate) mod tests_support {
                     f(Es::Video {
                         dts,
                         pts,
-                        annexb: pes.data,
+                        annexb: pes.data.to_vec(),
                     });
                 }
                 0xC0..=0xDF => {
                     let pts = clock.unwrap(pts_raw);
                     for (i, (config, payload)) in
-                        codec::adts_frames(&pes.data).into_iter().enumerate()
+                        codec::adts_frames(pes.data).into_iter().enumerate()
                     {
                         let step =
                             i64::from(AAC_FRAME_SAMPLES) * 90_000 / i64::from(config.sample_rate);
@@ -2929,7 +2482,64 @@ pub(crate) mod tests_support {
                 }
                 _ => {}
             }
+        };
+        let _ = demux.push(ts, |ev| {
+            emit(ev);
+            Ok::<(), ()>(())
+        });
+        // Unbounded video frames end at the next PUSI. In static fixtures,
+        // flush any final buffered video PES with a synthetic PUSI marker.
+        if let Some(prog) = demux.program().cloned() {
+            for stream in prog.streams {
+                if matches!(
+                    stream.stream_type,
+                    StreamType::H264
+                        | StreamType::Hevc
+                        | StreamType::Mpeg1Video
+                        | StreamType::Mpeg2Video
+                        | StreamType::Mpeg4Video
+                        | StreamType::Av1
+                ) {
+                    let mut flush_pkt = [0u8; crate::mpegts_kit::TS_PACKET_SIZE];
+                    let cc = demux
+                        .last_continuity(stream.pid)
+                        .map_or(0, |c| (c + 1) & 0x0f);
+                    let mut hdr = crate::mpegts_kit::PacketHeader::new(stream.pid);
+                    hdr.continuity_counter =
+                        crate::mpegts_kit::ContinuityCounter::from_u8(cc).unwrap_or_default();
+                    let pes_hdr = PesHeader {
+                        stream_id: crate::mpegts_kit::StreamId::VIDEO_MAIN,
+                        priority: false,
+                        data_alignment_indicator: false,
+                        copyright: false,
+                        original_or_copy: false,
+                        pts: None,
+                        dts: None,
+                        escr: None,
+                        header_data_length: 0,
+                    };
+                    if crate::mpegts_kit::write_pes_start(
+                        &mut flush_pkt,
+                        hdr,
+                        None,
+                        &pes_hdr,
+                        0,
+                        &[],
+                    )
+                    .is_ok()
+                    {
+                        let _ = demux.push(&flush_pkt, |ev| {
+                            emit(ev);
+                            Ok::<(), ()>(())
+                        });
+                    }
+                }
+            }
         }
+        let _ = demux.finish(false, |ev| {
+            emit(ev);
+            Ok::<(), ()>(())
+        });
     }
 }
 
@@ -2938,43 +2548,27 @@ mod tests {
     use super::*;
     use crate::muxer::LEADING_GAPS;
 
+    const TS_SIZE: usize = 188;
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/testsrc-3s.ts");
 
-    /// The maintained reader's many small reads see exactly the packet last
-    /// posted, from its start: nothing before the first post, nothing past
-    /// its end, and nothing left over from a packet that was replaced
-    /// before it was read through.
     #[test]
-    fn the_slot_serves_the_last_posted_packet_from_its_start() {
-        let (writer, mut reader) = SlotReader::new();
-        let mut out = [0u8; 300];
-        assert_eq!(reader.read(&mut out).expect("read"), 0, "before any post");
-
-        let mut first = [0u8; TS_SIZE];
-        first.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
-        writer.post(&first).expect("post");
-        let mut got = Vec::new();
-        for want in [1, 3, 0, 7, 100, 300] {
-            let n = reader.read(&mut out[..want]).expect("read");
-            got.extend_from_slice(&out[..n]);
+    fn demuxer_splits_arbitrary_chunks_without_extra_allocation_loss() {
+        let mut demux = Demuxer::with_defaults();
+        let mut packets = 0usize;
+        for chunk in FIXTURE.chunks(17) {
+            demux
+                .push(chunk, |ev| -> Result<(), ()> {
+                    if matches!(ev, DemuxEvent::Pes(_)) {
+                        packets += 1;
+                    }
+                    Ok(())
+                })
+                .expect("chunk");
         }
-        assert_eq!(got, first, "small reads, then the rest and no more");
-        assert_eq!(reader.read(&mut out).expect("read"), 0, "exhausted");
-
-        // Replaced half read, twice over: only the last one is seen.
-        let second = [0xaa; TS_SIZE];
-        let third = [0x55; TS_SIZE];
-        writer.post(&first).expect("post");
-        assert_eq!(reader.read(&mut out[..90]).expect("read"), 90);
-        writer.post(&second).expect("post");
-        writer.post(&third).expect("post");
-        assert_eq!(reader.read(&mut out).expect("read"), TS_SIZE);
-        assert_eq!(out[..TS_SIZE], third);
-        assert_eq!(reader.read(&mut out).expect("read"), 0);
-
-        // The same packet posted again is a new packet.
-        writer.post(&third).expect("post");
-        assert_eq!(reader.read(&mut out).expect("read"), TS_SIZE);
+        demux.finish(true, |_| Ok::<(), ()>(())).expect("finish");
+        assert!(packets > 0);
+        assert_eq!(demux.dropped_packets(), 0);
+        assert_eq!(demux.pending_bytes(), 0);
     }
 
     fn ingest_in_chunks(chunk: usize) -> TsIngest {

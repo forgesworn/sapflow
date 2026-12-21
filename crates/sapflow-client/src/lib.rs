@@ -5,6 +5,7 @@
 
 pub mod media;
 pub mod mpegts;
+pub mod mpegts_kit;
 pub mod queue;
 pub mod session;
 pub mod srt;

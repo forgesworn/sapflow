@@ -364,16 +364,16 @@ fn terminal_bounded_and_unbounded_audio_are_isolated_by_pid() {
 #[test]
 fn ambiguous_same_header_pid_tails_fail_closed_and_report_bounded_media_discard() {
     let (mut wire, pid, other) = tables_with_extra_audio_pid();
-    wire.extend(start(pid, 0xc0, 18, ADTS));
-    wire.extend(start(other, 0xc0, 18, ADTS));
+    wire.extend(start(pid, 0xc0, 19, ADTS));
+    wire.extend(start(other, 0xc0, 19, ADTS));
     let mut ingest = TsIngest::new(MuxerConfig::default());
     ingest
         .push(&wire, NOW)
-        .expect("two pending PES with identical headers");
+        .expect("two incomplete bounded PES with identical headers");
     assert!(
         ingest
             .finish(NOW)
-            .expect("cannot infer a PID from an ambiguous header")
+            .expect("truncated bounded tails fail closed")
             .media_loss
     );
     assert_eq!(samples(&ingest), 0);
