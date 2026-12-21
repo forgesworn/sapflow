@@ -1,5 +1,5 @@
-//! Initialisation for AVC and either AAC or Opus. Version-one time fields keep
-//! a recording header the same length when the final duration becomes known.
+//! Initialisation for AVC, HEVC or AV1 and either AAC or Opus. Version-one time
+//! fields keep a recording header the same length when the final duration becomes known.
 use super::{
     Error, Track,
     write::{Cursor, reserve_slice},
@@ -19,6 +19,62 @@ pub struct Avc<'a> {
     pub sps: &'a [u8],
     /// One picture parameter set including the NAL header.
     pub pps: &'a [u8],
+}
+
+/// Sample entry four-character code for HEVC video tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HevcSampleEntry {
+    /// `hvc1`: parameter sets live only in `hvcC` (required by Apple HLS).
+    Hvc1,
+    /// `hev1`: parameter sets may also repeat inside sample payloads.
+    Hev1,
+}
+
+/// HEVC configuration supplied by the encoder (`HEVCDecoderConfigurationRecord`).
+#[derive(Clone, Copy, Debug)]
+pub struct Hevc<'a> {
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// Sample entry kind (`hvc1` or `hev1`).
+    pub sample_entry: HevcSampleEntry,
+    /// Raw `HEVCDecoderConfigurationRecord` (`hvcC` box body).
+    pub hvcc: &'a [u8],
+}
+
+/// AV1 configuration supplied by the encoder (`AV1CodecConfigurationRecord`).
+#[derive(Clone, Copy, Debug)]
+pub struct Av1<'a> {
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// Raw `AV1CodecConfigurationRecord` (`av1C` box body).
+    pub av1c: &'a [u8],
+}
+
+/// Video codec configuration for [`Init::with_tracks`].
+#[derive(Clone, Copy, Debug)]
+pub enum VideoConfig<'a> {
+    /// H.264 / AVC (`avc1` + `avcC`).
+    Avc(Avc<'a>),
+    /// HEVC / H.265 (`hvc1`/`hev1` + `hvcC`).
+    Hevc(Hevc<'a>),
+    /// AV1 (`av01` + `av1C`).
+    Av1(Av1<'a>),
+}
+
+/// Audio codec configuration for [`Init::with_tracks`].
+#[derive(Clone, Copy, Debug)]
+pub enum AudioConfig {
+    /// MPEG-4 Audio / AAC (`mp4a` + `esds`).
+    Aac(Aac),
+    /// 48 kHz mono or stereo Opus (`Opus` + `dOps`).
+    Opus {
+        /// Output channel count (`1` or `2`).
+        channels: u8,
+    },
 }
 
 const RATES: [u32; 13] = [
@@ -127,7 +183,9 @@ pub enum Presentation {
 
 #[derive(Debug, Clone, Copy)]
 enum Codec<'a> {
-    Video(Avc<'a>),
+    Avc(Avc<'a>),
+    Hevc(Hevc<'a>),
+    Av1(Av1<'a>),
     Audio(Aac),
     Opus(u8),
 }
@@ -287,9 +345,9 @@ const AUDIO_ROLL_TAIL: [u8; 110] = {
     b
 };
 
-// avc1(86) + avcC prefix(16)
-const AVC1_PREFIX: [u8; 102] = {
-    let mut b = [0u8; 102];
+// VisualSampleEntry(86) shared by avc1, hvc1, hev1 and av01
+const VISUAL_ENTRY_PREFIX: [u8; 86] = {
+    let mut b = [0u8; 86];
     put_atom(&mut b, 0, b"avc1", 0);
     put_u64(&mut b, 8, 1); // data reference
     put_u32(&mut b, 36, 72 << 16);
@@ -297,6 +355,13 @@ const AVC1_PREFIX: [u8; 102] = {
     put_u16(&mut b, 48, 1);
     put_u16(&mut b, 82, 24);
     put_u16(&mut b, 84, u16::MAX);
+    b
+};
+
+// avc1(86) + avcC prefix(16)
+const AVC1_PREFIX: [u8; 102] = {
+    let mut b = [0u8; 102];
+    copy_at(&mut b, 0, &VISUAL_ENTRY_PREFIX);
     put_atom(&mut b, 86, b"avcC", 0);
     b[94] = 1;
     b[98] = 0xff;
@@ -378,7 +443,7 @@ impl<'a> Stream<'a> {
     #[inline]
     fn id(&self) -> Track {
         match self.codec {
-            Codec::Video(_) => Track::Video,
+            Codec::Avc(_) | Codec::Hevc(_) | Codec::Av1(_) => Track::Video,
             Codec::Audio(_) | Codec::Opus(_) => Track::Audio,
         }
     }
@@ -391,7 +456,9 @@ impl<'a> Stream<'a> {
     #[inline]
     fn entry_len(&self) -> u32 {
         match self.codec {
-            Codec::Video(v) => 86 + 19 + v.sps.len() as u32 + v.pps.len() as u32,
+            Codec::Avc(v) => 86 + 19 + v.sps.len() as u32 + v.pps.len() as u32,
+            Codec::Hevc(h) => 86 + 8 + h.hvcc.len() as u32,
+            Codec::Av1(a) => 86 + 8 + a.av1c.len() as u32,
             Codec::Audio(_) => 36 + 39,
             Codec::Opus(_) => 36 + 19,
         }
@@ -437,7 +504,7 @@ impl<'a> Stream<'a> {
         put_u32(prefix, 261, 16 + entry_len);
 
         match self.codec {
-            Codec::Video(v) => {
+            Codec::Avc(v) => {
                 put_u32(prefix, 104, u32::from(v.width) << 16);
                 put_u32(prefix, 108, u32::from(v.height) << 16);
 
@@ -457,6 +524,42 @@ impl<'a> Stream<'a> {
                 pps_head[0] = 1;
                 put_u16(pps_head, 1, v.pps.len() as u16);
                 out.put(v.pps);
+
+                out.put_array(&VIDEO_TAIL);
+            }
+            Codec::Hevc(h) => {
+                put_u32(prefix, 104, u32::from(h.width) << 16);
+                put_u32(prefix, 108, u32::from(h.height) << 16);
+
+                let entry = out.take_array::<86>();
+                *entry = VISUAL_ENTRY_PREFIX;
+                let fourcc = match h.sample_entry {
+                    HevcSampleEntry::Hvc1 => b"hvc1",
+                    HevcSampleEntry::Hev1 => b"hev1",
+                };
+                put_atom(entry, 0, fourcc, entry_len);
+                put_u16(entry, 32, h.width);
+                put_u16(entry, 34, h.height);
+
+                let hvcc = out.take_array::<8>();
+                put_atom(hvcc, 0, b"hvcC", 8 + h.hvcc.len() as u32);
+                out.put(h.hvcc);
+
+                out.put_array(&VIDEO_TAIL);
+            }
+            Codec::Av1(a) => {
+                put_u32(prefix, 104, u32::from(a.width) << 16);
+                put_u32(prefix, 108, u32::from(a.height) << 16);
+
+                let entry = out.take_array::<86>();
+                *entry = VISUAL_ENTRY_PREFIX;
+                put_atom(entry, 0, b"av01", entry_len);
+                put_u16(entry, 32, a.width);
+                put_u16(entry, 34, a.height);
+
+                let av1c = out.take_array::<8>();
+                put_atom(av1c, 0, b"av1C", 8 + a.av1c.len() as u32);
+                out.put(a.av1c);
 
                 out.put_array(&VIDEO_TAIL);
             }
@@ -515,7 +618,11 @@ impl<'a> Init<'a> {
         audio: Option<Aac>,
         presentation: Presentation,
     ) -> Result<Self, Error> {
-        Self::with_audio(video, audio.map(Codec::Audio), presentation)
+        Self::with_tracks(
+            video.map(VideoConfig::Avc),
+            audio.map(AudioConfig::Aac),
+            presentation,
+        )
     }
 
     /// A 48 kHz mono or stereo Opus track, optionally alongside AVC.
@@ -526,39 +633,73 @@ impl<'a> Init<'a> {
         channels: u8,
         presentation: Presentation,
     ) -> Result<Self, Error> {
-        if !(1..=2).contains(&channels) {
-            return Err(Error::Config);
-        }
-        Self::with_audio(video, Some(Codec::Opus(channels)), presentation)
+        Self::with_tracks(
+            video.map(VideoConfig::Avc),
+            Some(AudioConfig::Opus { channels }),
+            presentation,
+        )
     }
 
-    fn with_audio(
-        video: Option<Avc<'a>>,
-        audio: Option<Codec<'a>>,
+    /// Build an initialisation segment for AVC, HEVC or AV1 video paired with AAC or Opus.
+    pub fn with_tracks(
+        video: Option<VideoConfig<'a>>,
+        audio: Option<AudioConfig>,
         presentation: Presentation,
     ) -> Result<Self, Error> {
         if video.is_none() && audio.is_none() {
             return Err(Error::Empty);
         }
-        if let Some(v) = video
-            && (v.width == 0
-                || v.height == 0
-                || v.sps.len() < 4
-                || v.sps.len() > u16::MAX as usize
-                || v.pps.is_empty()
-                || v.pps.len() > u16::MAX as usize
-                || v.sps[0] & 0x9f != 7
-                || v.pps[0] & 0x9f != 8)
-        {
-            return Err(Error::Config);
-        }
+        let video_codec = match video {
+            None => None,
+            Some(VideoConfig::Avc(v)) => {
+                if v.width == 0
+                    || v.height == 0
+                    || v.sps.len() < 4
+                    || v.sps.len() > u16::MAX as usize
+                    || v.pps.is_empty()
+                    || v.pps.len() > u16::MAX as usize
+                    || v.sps[0] & 0x9f != 7
+                    || v.pps[0] & 0x9f != 8
+                {
+                    return Err(Error::Config);
+                }
+                Some(Codec::Avc(v))
+            }
+            Some(VideoConfig::Hevc(h)) => {
+                if h.width == 0 || h.height == 0 || !valid_hvcc(h.hvcc) {
+                    return Err(Error::Config);
+                }
+                Some(Codec::Hevc(h))
+            }
+            Some(VideoConfig::Av1(a)) => {
+                if a.width == 0
+                    || a.height == 0
+                    || a.av1c.len() < 5
+                    || a.av1c.len() > u16::MAX as usize
+                    || a.av1c[0] != 0x81
+                {
+                    return Err(Error::Config);
+                }
+                Some(Codec::Av1(a))
+            }
+        };
+        let audio_codec = match audio {
+            None => None,
+            Some(AudioConfig::Aac(a)) => Some(Codec::Audio(a)),
+            Some(AudioConfig::Opus { channels }) => {
+                if !(1..=2).contains(&channels) {
+                    return Err(Error::Config);
+                }
+                Some(Codec::Opus(channels))
+            }
+        };
         let (ve, ae) = match presentation {
             Presentation::Edited {
                 audio: ae,
                 video: ve,
             } => {
                 if !matches!(
-                    audio,
+                    audio_codec,
                     Some(Codec::Audio(Aac {
                         rate: 48000,
                         channels: 1,
@@ -568,18 +709,19 @@ impl<'a> Init<'a> {
                 ) {
                     return Err(Error::Config);
                 }
-                if ve.is_some() != video.is_some() {
+                if ve.is_some() != video_codec.is_some() {
                     return Err(Error::Timing);
+                }
+                if ve.is_some() && !matches!(video_codec, Some(Codec::Avc(_))) {
+                    return Err(Error::Config);
                 }
                 (ve, Some(ae))
             }
             _ => (None, None),
         };
         let tracks = [
-            video
-                .map(|v| Stream::new(Codec::Video(v), ve))
-                .transpose()?,
-            audio.map(|a| Stream::new(a, ae)).transpose()?,
+            video_codec.map(|c| Stream::new(c, ve)).transpose()?,
+            audio_codec.map(|c| Stream::new(c, ae)).transpose()?,
         ];
         let duration = match presentation {
             Presentation::Live => None,
@@ -673,4 +815,37 @@ impl<'a> Init<'a> {
             put_u32(trex, 12, s.id() as u32);
         }
     }
+}
+
+fn valid_hvcc(hvcc: &[u8]) -> bool {
+    if hvcc.len() < 23 || hvcc.len() > u16::MAX as usize || hvcc[0] != 1 {
+        return false;
+    }
+    let num_arrays = usize::from(hvcc[22]);
+    if num_arrays > 32 {
+        return false;
+    }
+    let mut pos = 23usize;
+    for _ in 0..num_arrays {
+        let Some(hdr) = hvcc.get(pos..pos + 3) else {
+            return false;
+        };
+        pos += 3;
+        let count = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
+        if count > 32 {
+            return false;
+        }
+        for _ in 0..count {
+            let Some(lb) = hvcc.get(pos..pos + 2) else {
+                return false;
+            };
+            let len = usize::from(u16::from_be_bytes([lb[0], lb[1]]));
+            pos += 2;
+            if len == 0 || pos + len > hvcc.len() {
+                return false;
+            }
+            pos += len;
+        }
+    }
+    true
 }

@@ -2252,7 +2252,7 @@ impl TsIngest {
         let mut touched_startup = self.startup_replaying;
         let result = (|| {
             let mut elapsed_samples = 0i64;
-            for (config, payload) in codec::adts_frames(data) {
+            for (config, payload) in codec::adts_frames_iter(data) {
                 if self.concert_audio && payload.is_empty() {
                     self.pending.media_loss = true;
                     continue;
@@ -2411,18 +2411,13 @@ fn complete_adts(mut data: &[u8]) -> bool {
         return false;
     }
     while !data.is_empty() {
-        let Ok(header) = adts_reader::AdtsHeader::from_bytes(data) else {
+        let Ok(header) = crate::bitstream_kit::aac::parse_adts_header(data) else {
             return false;
         };
-        let length = usize::from(header.frame_length());
-        if length == 0
-            || length > data.len()
-            || header.number_of_raw_data_blocks_in_frame() != 1
-            || header.payload().is_err()
-        {
+        if header.frame_len == 0 || header.frame_len > data.len() || header.raw_data_blocks != 1 {
             return false;
         }
-        data = &data[length..];
+        data = &data[header.frame_len..];
     }
     true
 }

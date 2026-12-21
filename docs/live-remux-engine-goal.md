@@ -207,6 +207,26 @@ handling across modern live codecs:
   are clean for 20 minutes, `sapflow-hls` and `sapflow-client` have zero
   third-party container or bitstream parser crates in normal dependencies, and
   M1 paired runs show no regression.
+- **Status (2026-12-21, done):** `forgesworn/bitstream-kit` v0.1.0 (`fbc1208`)
+  and `forgesworn/fmp4-kit` v0.3.0 (`b1eb7d4`, adding `hvc1`/`hev1` `hvcC` and
+  `av01` `av1C`) are embedded via `scripts/sync-bitstream-kit.py` and
+  `scripts/sync-fmp4-kit.py`, with both standalone crates passing 34 builds
+  across 13 targets. `h264-reader` and `adts-reader` are removed from all normal
+  dependencies across `sapflow-hls`, `sapflow-client` and `sapflow`, leaving
+  zero third-party container or bitstream parser crates in normal runtime
+  trees (`THIRD_PARTY_LICENSES.txt` regenerated cleanly). Differential tests
+  (`400` random H.264 Annex-B cases, ADTS, HEVC `hvcC`, AV1 `av1C`, `framemd5`
+  decode), all `21/21` `sapflow-hls` golden digests, `small_parsers` regression
+  replay (`11` runs) and full workspace checks pass. Twenty-minute (`1,201 s`)
+  ASan fuzz campaigns completed clean with zero findings on `bitstream_kit_h264`
+  (`8,764,848` runs), `bitstream_kit_hevc` (`11,363,857`), `bitstream_kit_av1`
+  (`34,102,681`), `bitstream_kit_audio` (`78,346,664`) and `fmp4_kit_init`
+  (`63,699,719`). On Apple M4 Max (`6/6` alternating pairs), `h264-annexb`
+  improved `3.34x` over `h264-reader` (`3.440` vs `11.505 us/part`, warm
+  `ts-full` `14.689 us/part`) and `adts` improved `3.32x` over `adts-reader`
+  (`0.034` vs `0.113 us/part`); Linux Arm64 `LD_PRELOAD` allocs dropped from
+  `44.360` to `6.407` allocs/part on `h264-annexb` (`6.9x`) and `2.347` to
+  `0.000` on `adts`. See [bitstream-kit.md](bitstream-kit.md).
 
 ### M5: Modern live ingest and remux parity
 

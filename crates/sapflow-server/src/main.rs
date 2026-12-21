@@ -459,19 +459,11 @@ async fn open_outbox(dir: std::path::PathBuf) -> Option<Arc<recording_outbox::Ou
     }
 }
 
-/// The log filter: `RUST_LOG` if set, else `info`. h264-reader logs an error
-/// for every byte of a damaged or mid-frame Annex B stream and then carries
-/// on; a publisher that starts mid-frame produced thousands of lines a
-/// second. That source is off unless `RUST_LOG` names it.
+/// The log filter: `RUST_LOG` if set, else `info`.
 fn log_directives(rust_log: Option<&str>) -> String {
-    let base = match rust_log.map(str::trim) {
-        Some(v) if !v.is_empty() => v,
-        _ => "info",
-    };
-    if base.contains("h264_reader") {
-        base.to_string()
-    } else {
-        format!("{base},h264_reader::annexb=off")
+    match rust_log.map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => "info".to_string(),
     }
 }
 
@@ -497,18 +489,15 @@ mod log_tests {
     use super::log_directives;
 
     #[test]
-    fn h264_reader_noise_is_off_by_default() {
-        assert_eq!(log_directives(None), "info,h264_reader::annexb=off");
-        assert_eq!(log_directives(Some("  ")), "info,h264_reader::annexb=off");
-        assert_eq!(log_directives(Some("warn")), "warn,h264_reader::annexb=off");
+    fn default_log_directive_is_info() {
+        assert_eq!(log_directives(None), "info");
+        assert_eq!(log_directives(Some("  ")), "info");
+        assert_eq!(log_directives(Some("warn")), "warn");
     }
 
     #[test]
-    fn naming_h264_reader_in_rust_log_keeps_it() {
-        assert_eq!(
-            log_directives(Some("debug,h264_reader=error")),
-            "debug,h264_reader=error"
-        );
+    fn explicit_rust_log_is_preserved() {
+        assert_eq!(log_directives(Some("debug")), "debug");
     }
 }
 

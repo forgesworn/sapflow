@@ -12,8 +12,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use h264_reader::annexb::AnnexBReader;
+use h264_reader::nal::sps::SeqParameterSet as LegacySps;
+use h264_reader::nal::{
+    Nal as LegacyNal, NalHeader as LegacyNalHeader, RefNal as LegacyRefNal,
+    UnitType as LegacyUnitType,
+};
+use h264_reader::push::NalFragmentHandler;
 use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
 use mpeg2ts::ts::TsPacketReader;
+use sapflow_hls::bitstream_kit::{av1, hevc};
 use sapflow_hls::codec::{
     self, AAC_FRAME_SAMPLES, AacConfig, AccessUnit, H264Config, OPUS_SAMPLE_RATE, OpusConfig,
     opus_packet,
@@ -33,12 +41,16 @@ enum Stage {
     TsDemux,
     TsDemuxMpeg2ts,
     H264Annexb,
+    H264AnnexbLegacy,
     Adts,
+    AdtsLegacy,
     Avcc,
     Fmp4Write,
     TsFull,
     FlvFull,
     OpusFmp4,
+    HevcAnnexb,
+    Av1Obu,
 }
 
 impl Stage {
@@ -48,12 +60,16 @@ impl Stage {
             "ts-demux" => Ok(Self::TsDemux),
             "ts-demux-mpeg2ts" => Ok(Self::TsDemuxMpeg2ts),
             "h264-annexb" => Ok(Self::H264Annexb),
+            "h264-annexb-legacy" => Ok(Self::H264AnnexbLegacy),
             "adts" => Ok(Self::Adts),
+            "adts-legacy" => Ok(Self::AdtsLegacy),
             "avcc" => Ok(Self::Avcc),
             "fmp4-write" => Ok(Self::Fmp4Write),
             "ts-full" => Ok(Self::TsFull),
             "flv-full" => Ok(Self::FlvFull),
             "opus-fmp4" => Ok(Self::OpusFmp4),
+            "hevc-annexb" => Ok(Self::HevcAnnexb),
+            "av1-obu" => Ok(Self::Av1Obu),
             _ => Err(format!("unknown stage: {s}").into()),
         }
     }
@@ -63,6 +79,8 @@ struct Args {
     ts: Option<PathBuf>,
     flv: Option<PathBuf>,
     opus_raw: Option<PathBuf>,
+    hevc_ts: Option<PathBuf>,
+    av1_flv: Option<PathBuf>,
     stage: Stage,
     warmup: u32,
     rounds: u32,
@@ -76,6 +94,8 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         ts: None,
         flv: None,
         opus_raw: None,
+        hevc_ts: None,
+        av1_flv: None,
         stage: Stage::All,
         warmup: 2,
         rounds: 20,
@@ -90,6 +110,12 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             "--flv" => out.flv = Some(PathBuf::from(args.next().ok_or("missing --flv")?)),
             "--opus-raw" => {
                 out.opus_raw = Some(PathBuf::from(args.next().ok_or("missing --opus-raw")?))
+            }
+            "--hevc-ts" => {
+                out.hevc_ts = Some(PathBuf::from(args.next().ok_or("missing --hevc-ts")?))
+            }
+            "--av1-flv" => {
+                out.av1_flv = Some(PathBuf::from(args.next().ok_or("missing --av1-flv")?))
             }
             "--stage" => out.stage = Stage::parse(&args.next().ok_or("missing --stage")?)?,
             "--warmup" => out.warmup = args.next().ok_or("missing --warmup")?.parse()?,
@@ -108,7 +134,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             }
             "--help" => {
                 println!(
-                    "remux-hotpath-bench [--ts PATH] [--flv PATH] [--opus-raw PATH] [--stage all|ts-demux|ts-demux-mpeg2ts|h264-annexb|adts|avcc|fmp4-write|ts-full|flv-full|opus-fmp4] [--warmup 2] [--rounds 20] [--dump-ts-fmp4 PATH] [--dump-flv-fmp4 PATH] [--dump-opus-fmp4 PATH]"
+                    "remux-hotpath-bench [--ts PATH] [--flv PATH] [--opus-raw PATH] [--hevc-ts PATH] [--av1-flv PATH] [--stage all|ts-demux|ts-demux-mpeg2ts|h264-annexb|h264-annexb-legacy|adts|adts-legacy|avcc|fmp4-write|ts-full|flv-full|opus-fmp4|hevc-annexb|av1-obu] [--warmup 2] [--rounds 20] [--dump-ts-fmp4 PATH] [--dump-flv-fmp4 PATH] [--dump-opus-fmp4 PATH]"
                 );
                 std::process::exit(0);
             }
@@ -590,15 +616,138 @@ fn run_ts_stages(
         })?;
     }
 
+    if matches!(stage, Stage::H264AnnexbLegacy) {
+        struct LegacyUnits<'a> {
+            au: &'a mut AccessUnit,
+            pending: Vec<u8>,
+        }
+        impl LegacyUnits<'_> {
+            fn file(au: &mut AccessUnit, nal: &[u8]) {
+                let Some(&first) = nal.first() else {
+                    return;
+                };
+                let Ok(header) = LegacyNalHeader::new(first) else {
+                    return;
+                };
+                if nal.len() > 4 * 1024 * 1024 {
+                    return;
+                }
+                match header.nal_unit_type() {
+                    LegacyUnitType::SeqParameterSet => au.sps = Some(nal.to_vec()),
+                    LegacyUnitType::PicParameterSet => au.pps = Some(nal.to_vec()),
+                    LegacyUnitType::AccessUnitDelimiter
+                    | LegacyUnitType::EndOfSeq
+                    | LegacyUnitType::EndOfStream
+                    | LegacyUnitType::FillerData => {}
+                    t => {
+                        if t == LegacyUnitType::SliceLayerWithoutPartitioningIdr {
+                            au.idr = true;
+                        }
+                        if let Ok(len) = u32::try_from(nal.len()) {
+                            au.data.extend_from_slice(&len.to_be_bytes());
+                            au.data.extend_from_slice(nal);
+                        }
+                    }
+                }
+            }
+        }
+        impl NalFragmentHandler for LegacyUnits<'_> {
+            fn nal_fragment(&mut self, bufs: &[&[u8]], end: bool) {
+                if end
+                    && self.pending.is_empty()
+                    && let [whole] = bufs
+                {
+                    Self::file(self.au, whole);
+                    return;
+                }
+                for buf in bufs {
+                    self.pending.extend_from_slice(buf);
+                }
+                if end {
+                    Self::file(self.au, &self.pending);
+                    self.pending.clear();
+                }
+            }
+        }
+        report_stage("h264-annexb-legacy", warmup, rounds, ts_parts, |_| {
+            let mut bytes = 0u64;
+            let mut hasher = Sha256::new();
+            let mut cfg_once = false;
+            for (_, _, payload) in &extracted.video_pes {
+                let mut au = AccessUnit::default();
+                let mut reader = AnnexBReader::for_fragment_handler(LegacyUnits {
+                    au: &mut au,
+                    pending: Vec::with_capacity(payload.len()),
+                });
+                reader.push(black_box(payload));
+                reader.reset();
+                if !cfg_once && let (Some(sps), Some(pps)) = (&au.sps, &au.pps) {
+                    let nal = LegacyRefNal::new(sps, &[], true);
+                    if let Ok(parsed) = LegacySps::from_bits(nal.rbsp_bits())
+                        && let Ok((w, h)) = parsed.pixel_dimensions()
+                        && let (Some(w), Some(h)) = (u16::try_from(w).ok(), u16::try_from(h).ok())
+                    {
+                        let _ = pps;
+                        hasher.update(w.to_be_bytes());
+                        hasher.update(h.to_be_bytes());
+                        cfg_once = true;
+                    }
+                }
+                bytes += au.data.len() as u64;
+                hasher.update([u8::from(au.idr)]);
+                hasher.update((au.data.len() as u32).to_be_bytes());
+            }
+            Ok((bytes, hasher.finalize().into()))
+        })?;
+    }
+
     if matches!(stage, Stage::All | Stage::Adts) {
         report_stage("adts", warmup, rounds, ts_parts, |_| {
             let mut bytes = 0u64;
             let mut hasher = Sha256::new();
             for (_, payload) in &extracted.audio_pes {
-                let frames = black_box(codec::adts_frames(black_box(payload)));
-                for (cfg, frame) in frames {
+                for (cfg, frame) in codec::adts_frames_iter(black_box(payload)) {
                     bytes += frame.len() as u64;
                     hasher.update(cfg.audio_specific_config());
+                    hasher.update((frame.len() as u16).to_be_bytes());
+                }
+            }
+            Ok((bytes, hasher.finalize().into()))
+        })?;
+    }
+
+    if matches!(stage, Stage::AdtsLegacy) {
+        report_stage("adts-legacy", warmup, rounds, ts_parts, |_| {
+            let mut bytes = 0u64;
+            let mut hasher = Sha256::new();
+            for (_, payload) in &extracted.audio_pes {
+                let mut rest = black_box(payload.as_slice());
+                let mut out = Vec::new();
+                while !rest.is_empty() {
+                    let Ok(hdr) = adts_reader::AdtsHeader::from_bytes(rest) else {
+                        break;
+                    };
+                    let flen = usize::from(hdr.frame_length());
+                    if flen == 0
+                        || flen > rest.len()
+                        || hdr.number_of_raw_data_blocks_in_frame() != 1
+                    {
+                        break;
+                    }
+                    let Ok(frame) = hdr.payload() else {
+                        break;
+                    };
+                    let sri = u8::from(hdr.sampling_frequency());
+                    let asc = ((u16::from(u8::from(hdr.audio_object_type())) << 11)
+                        | (u16::from(sri) << 7)
+                        | (u16::from(u8::from(hdr.channel_configuration())) << 3))
+                        .to_be_bytes();
+                    out.push((asc, frame));
+                    rest = &rest[flen..];
+                }
+                for (asc, frame) in black_box(out) {
+                    bytes += frame.len() as u64;
+                    hasher.update(asc);
                     hasher.update((frame.len() as u16).to_be_bytes());
                 }
             }
@@ -851,7 +1000,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 | Stage::TsDemux
                 | Stage::TsDemuxMpeg2ts
                 | Stage::H264Annexb
+                | Stage::H264AnnexbLegacy
                 | Stage::Adts
+                | Stage::AdtsLegacy
                 | Stage::Fmp4Write
                 | Stage::TsFull
         )
@@ -883,5 +1034,92 @@ fn main() -> Result<(), Box<dyn Error>> {
         let raw = fs::read(opus_path)?;
         run_opus_stage(&raw, args.warmup, args.rounds, args.dump_opus_fmp4.as_ref())?;
     }
+    if let Some(hevc_ts_path) = &args.hevc_ts
+        && matches!(args.stage, Stage::HevcAnnexb)
+    {
+        let ts = fs::read(hevc_ts_path)?;
+        let extracted = extract_ts(&ts)?;
+        report_stage(
+            "hevc-annexb",
+            args.warmup,
+            args.rounds,
+            extracted.video_pes.len() as u64,
+            |_| {
+                let mut bytes = 0u64;
+                let mut hasher = Sha256::new();
+                for (_, _, payload) in &extracted.video_pes {
+                    let mut irap = false;
+                    let mut unit_bytes = 0u64;
+                    for (hdr, nal) in hevc::iter_annexb_nals(black_box(payload)) {
+                        if hdr.is_irap() {
+                            irap = true;
+                        }
+                        if hdr.unit_type == hevc::nal_type::SPS
+                            && let Ok(sps) = hevc::parse_sps(nal)
+                            && let Ok((w, h)) = sps.pixel_dimensions()
+                        {
+                            hasher.update(w.to_be_bytes());
+                            hasher.update(h.to_be_bytes());
+                        }
+                        if hdr.is_vcl()
+                            || hdr.unit_type == hevc::nal_type::PREFIX_SEI
+                            || hdr.unit_type == hevc::nal_type::SUFFIX_SEI
+                        {
+                            unit_bytes += 4 + nal.len() as u64;
+                        }
+                    }
+                    bytes += unit_bytes;
+                    hasher.update([u8::from(irap)]);
+                    hasher.update(unit_bytes.to_be_bytes());
+                }
+                Ok((bytes, hasher.finalize().into()))
+            },
+        )?;
+    }
+
+    if let Some(av1_flv_path) = &args.av1_flv
+        && matches!(args.stage, Stage::Av1Obu)
+    {
+        let flv = fs::read(av1_flv_path)?;
+        let tags = parse_flv(&flv)?;
+        let video_tags: Vec<_> = tags
+            .into_iter()
+            .filter(|t| t.kind == 9 && t.body.len() > 5)
+            .collect();
+        report_stage(
+            "av1-obu",
+            args.warmup,
+            args.rounds,
+            video_tags.len() as u64,
+            |_| {
+                let mut bytes = 0u64;
+                let mut hasher = Sha256::new();
+                let mut seq = None;
+                for tag in &video_tags {
+                    let hdr = tag.body[0];
+                    if hdr & 0x80 == 0 {
+                        continue;
+                    }
+                    let ptype = hdr & 0x0f;
+                    let body = &tag.body[5..];
+                    if ptype == 0 {
+                        if let Ok(cfg) = av1::parse_av1c(body) {
+                            seq = Some(cfg.sequence_header);
+                            hasher.update(cfg.sequence_header.width.to_be_bytes());
+                            hasher.update(cfg.sequence_header.height.to_be_bytes());
+                        }
+                    } else if (ptype == 1 || ptype == 3)
+                        && let Ok(info) = av1::inspect_temporal_unit(black_box(body), seq.as_ref())
+                    {
+                        bytes += body.len() as u64;
+                        hasher.update([u8::from(info.keyframe)]);
+                        hasher.update((body.len() as u32).to_be_bytes());
+                    }
+                }
+                Ok((bytes, hasher.finalize().into()))
+            },
+        )?;
+    }
+
     Ok(())
 }

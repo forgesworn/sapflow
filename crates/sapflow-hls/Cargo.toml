@@ -23,12 +23,12 @@ testing = []
 [dependencies]
 sapflow-core = { path = "../sapflow-core", version = "=0.2.0-rc.1" }
 bytes = "1.12.1"
-adts-reader = "0.4.0"
-h264-reader = "0.10.0"
 tracing = "0.1.44"
 
 sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]
+adts-reader = "0.4.0"
+h264-reader = "0.10.0"
 mp4-atom = "0.17.1"
 mpeg2ts = "0.6.1"

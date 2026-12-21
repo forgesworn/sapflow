@@ -18,6 +18,13 @@ fn inspect_init(init: &sapflow_hls::fmp4_kit::read::ParsedInit<'_>) {
                 assert!(!cfg.raw.is_empty());
                 assert!((1..=4).contains(&cfg.nal_length_size));
             }
+            TrackCodec::Hevc(cfg) => {
+                assert!(!cfg.raw.is_empty());
+                assert!((1..=4).contains(&cfg.nal_length_size));
+            }
+            TrackCodec::Av1(cfg) => {
+                assert!(!cfg.raw.is_empty());
+            }
             TrackCodec::Aac(cfg) => {
                 let _ = (
                     cfg.channels,

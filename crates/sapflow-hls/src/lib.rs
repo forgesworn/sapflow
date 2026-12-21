@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+pub mod bitstream_kit;
 pub mod codec;
 pub mod flv;
 pub mod fmp4;
@@ -31,6 +32,9 @@ pub use tracks::TrackSet;
 
 #[cfg(test)]
 mod aac_golden_tests;
+
+#[cfg(test)]
+mod bitstream_diff_tests;
 
 #[cfg(test)]
 mod mpegts_diff_tests;

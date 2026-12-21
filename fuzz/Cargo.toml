@@ -357,3 +357,31 @@ path = "fuzz_targets/mpegts_kit_mux.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bitstream_kit_h264"
+path = "fuzz_targets/bitstream_kit_h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitstream_kit_hevc"
+path = "fuzz_targets/bitstream_kit_hevc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitstream_kit_av1"
+path = "fuzz_targets/bitstream_kit_av1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitstream_kit_audio"
+path = "fuzz_targets/bitstream_kit_audio.rs"
+test = false
+doc = false
+bench = false

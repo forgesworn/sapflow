@@ -516,8 +516,9 @@ fn v5_audio_block(frames: usize) -> Vec<u8> {
         }
         let mut data = pes.data.as_slice();
         while !data.is_empty() {
-            let header = adts_reader::AdtsHeader::from_bytes(data).expect("generated ADTS");
-            let bytes = usize::from(header.frame_length());
+            let header =
+                crate::bitstream_kit::aac::parse_adts_header(data).expect("generated ADTS");
+            let bytes = header.frame_len;
             output.extend_from_slice(&data[..bytes]);
             count += 1;
             if count == frames {

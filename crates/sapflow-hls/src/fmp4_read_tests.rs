@@ -21,6 +21,7 @@ use crate::fmp4_kit::read::{
     ParsedFragment, ParsedInit, TrackCodec, parse_fragment, parse_fragment_prefix, parse_init,
     parse_init_prefix,
 };
+use crate::fmp4_kit::{Av1, Hevc, HevcSampleEntry, Presentation, VideoConfig};
 use crate::recording_programme::{
     ObservedProgrammeSpan, ProgrammeGenerationEnd, ProgrammeWindowLedger, ProgrammeWindowStart,
     QueuedProgrammeFrames,
@@ -148,6 +149,29 @@ fn assert_init_parity(bytes: &[u8], expect_prefix_only: bool) -> (ParsedInit<'_>
                         .map(Vec::as_slice)
                         .unwrap_or_default()
                 );
+            }
+            (TrackCodec::Hevc(k), Codec::Hvc1(m)) => {
+                assert_eq!(k.configuration_version, m.hvcc.configuration_version);
+                assert_eq!(k.profile_idc, m.hvcc.general_profile_idc);
+                assert_eq!(k.level_idc, m.hvcc.general_level_idc);
+                assert_eq!(k.width, m.visual.width);
+                assert_eq!(k.height, m.visual.height);
+                assert!(!k.sps.is_empty() && !k.pps.is_empty());
+            }
+            (TrackCodec::Hevc(k), Codec::Hev1(m)) => {
+                assert_eq!(k.configuration_version, m.hvcc.configuration_version);
+                assert_eq!(k.profile_idc, m.hvcc.general_profile_idc);
+                assert_eq!(k.level_idc, m.hvcc.general_level_idc);
+                assert_eq!(k.width, m.visual.width);
+                assert_eq!(k.height, m.visual.height);
+                assert!(!k.sps.is_empty() && !k.pps.is_empty());
+            }
+            (TrackCodec::Av1(k), Codec::Av01(m)) => {
+                assert_eq!(k.seq_profile, m.av1c.seq_profile);
+                assert_eq!(k.seq_level_idx_0, m.av1c.seq_level_idx_0);
+                assert_eq!(k.width, m.visual.width);
+                assert_eq!(k.height, m.visual.height);
+                assert_eq!(k.config_obus, m.av1c.config_obus.as_slice());
             }
             (TrackCodec::Aac(k), Codec::Mp4a(m)) => {
                 assert_eq!(k.channels, m.audio.channel_count);
@@ -987,5 +1011,206 @@ fn write_fmp4_read_fuzz_seeds() {
         ("edge-size1-box", frag_size1),
     ] {
         fs::write(frag_dir.join(name), data).expect("write fragment seed");
+    }
+}
+
+#[test]
+fn ffmpeg_hevc_and_av1_fmp4_parity_and_framemd5_decode() {
+    for (codec_name, extra_args) in [
+        (
+            "hvc1",
+            vec![
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                "log-level=none:repeat-headers=1",
+            ],
+        ),
+        (
+            "hev1",
+            vec![
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hev1",
+                "-x265-params",
+                "log-level=none:repeat-headers=1",
+            ],
+        ),
+        ("av01", vec!["-c:v", "libsvtav1", "-preset", "12"]),
+    ] {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=25:d=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=0.4",
+        ]);
+        cmd.args(&extra_args);
+        cmd.args([
+            "-video_track_timescale",
+            "90000",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+        let out = cmd.output().expect("ffmpeg hevc/av1 mp4");
+        assert!(
+            out.status.success(),
+            "{codec_name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data = &out.stdout;
+
+        let (init, rest) = parse_init_prefix(data).expect("kit parse_init_prefix");
+        let vt = init.track(1).expect("video track");
+        let (rebuilt_init, first_frag) = match (&vt.codec, codec_name) {
+            (TrackCodec::Hevc(h), "hvc1" | "hev1") => {
+                assert_eq!(&h.sample_entry, codec_name.as_bytes());
+                assert_eq!((h.width, h.height), (160, 120));
+                let entry = if codec_name == "hvc1" {
+                    HevcSampleEntry::Hvc1
+                } else {
+                    HevcSampleEntry::Hev1
+                };
+                let init_built = crate::fmp4_kit::Init::with_tracks(
+                    Some(VideoConfig::Hevc(Hevc {
+                        width: h.width,
+                        height: h.height,
+                        sample_entry: entry,
+                        hvcc: h.raw,
+                    })),
+                    None,
+                    Presentation::Live,
+                )
+                .expect("hevc init")
+                .to_vec()
+                .expect("hevc init vec");
+                assert!(matches!(
+                    parse_init(&init_built)
+                        .expect("parse built hevc init")
+                        .track(1)
+                        .expect("track 1")
+                        .codec,
+                    TrackCodec::Hevc(_)
+                ));
+                let (frag, _) = parse_fragment_prefix(rest).expect("frag prefix");
+                (init_built, frag)
+            }
+            (TrackCodec::Av1(a), "av01") => {
+                assert_eq!((a.width, a.height), (160, 120));
+                let init_built = crate::fmp4_kit::Init::with_tracks(
+                    Some(VideoConfig::Av1(Av1 {
+                        width: a.width,
+                        height: a.height,
+                        av1c: a.raw,
+                    })),
+                    None,
+                    Presentation::Live,
+                )
+                .expect("av1 init")
+                .to_vec()
+                .expect("av1 init vec");
+                assert!(matches!(
+                    parse_init(&init_built)
+                        .expect("parse built av1 init")
+                        .track(1)
+                        .expect("track 1")
+                        .codec,
+                    TrackCodec::Av1(_)
+                ));
+                let (frag, _) = parse_fragment_prefix(rest).expect("frag prefix");
+                (init_built, frag)
+            }
+            (other, want) => panic!("codec mismatch {want}: {other:?}"),
+        };
+
+        // Re-mux first video fragment samples through fmp4_kit::Fragment and verify independent FFmpeg decode!
+        let v_traf = first_frag.track(1).expect("v traf");
+        let v_trun = v_traf.truns().next().expect("v trun");
+        let fb = init.track_defaults(1).map(|d| d.default_sample_size);
+        let slices: Vec<_> = first_frag
+            .sample_slices(v_traf, v_trun, fb)
+            .expect("sample_slices")
+            .collect();
+        let samples: Vec<_> = slices
+            .iter()
+            .enumerate()
+            .map(|(i, (s, bytes))| crate::fmp4_kit::Sample {
+                duration: s
+                    .duration
+                    .or(v_traf.tfhd.default_sample_duration)
+                    .unwrap_or(3600),
+                cts: s.cts.unwrap_or(0) as i32,
+                sync: i == 0,
+                data: bytes,
+            })
+            .collect();
+        let frag_bytes = crate::fmp4_kit::Fragment::new(
+            1,
+            &[crate::fmp4_kit::TrackRun {
+                track: crate::fmp4_kit::Track::Video,
+                base_time: 0,
+                samples: &samples,
+            }],
+            crate::fmp4_kit::AudioMode::Standard,
+        )
+        .expect("rebuilt fragment")
+        .to_vec()
+        .expect("rebuilt fragment vec");
+        let mut combined = rebuilt_init;
+        combined.extend_from_slice(&frag_bytes);
+
+        let dir = std::env::temp_dir().join(format!(
+            "sf-fmp4-m4-{}-{}.mp4",
+            codec_name,
+            std::process::id()
+        ));
+        fs::write(&dir, &combined).expect("write temp mp4");
+        let check = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                dir.to_str().expect("temp path utf8"),
+                "-f",
+                "framemd5",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg framemd5");
+        let _ = fs::remove_file(&dir);
+        assert!(
+            check.status.success(),
+            "framemd5 failed for {codec_name}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let decoded_lines = String::from_utf8_lossy(&check.stdout)
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count();
+        assert_eq!(
+            decoded_lines,
+            samples.len(),
+            "{codec_name} decoded frame count"
+        );
     }
 }
