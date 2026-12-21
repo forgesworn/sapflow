@@ -247,6 +247,26 @@ packaging, recording and verification:
   Enhanced RTMP into `sapflow`, outputs decode cleanly in FFmpeg and target
   players, every new parser has a clean 20-minute fuzz run, and the final
   FFmpeg scorecard is committed with reproducible commands and limitations.
+- **Status (2026-12-21, done):** Enhanced RTMP (`fourCcList`, `hvc1`, `av01`,
+  `Opus`, `avc1`, `mp4a`) and MPEG-TS (`StreamType::Hevc`, `StreamType::Av1`,
+  `StreamType::Opus` `0xBD`) are wired end to end across `sapflow-rtmp`,
+  `sapflow-hls` and `sapflow`, emitting RFC 6381 `CODECS` playlists, passing
+  `RuleCheck`, supporting mid-stream `HEVC -> AV1` codec epoch transitions and
+  recording clean fragmented MP4s. `modern_ingest_tests` and
+  `modern_end_to_end_tests` verify real FFmpeg HEVC+AAC, AV1+Opus and
+  H.264+Opus feeds over SRT and Enhanced RTMP with `framemd5` decode checks.
+  Reverse-proxy TLS termination via `SAPFLOW_RTMP_PROXY_ADDR` is retained for
+  RTMPS (preserving zero-TLS server deps and client IP throttling), and
+  outbound pull readers remain deferred. Twenty-minute (`1,201 s`) ASan fuzz
+  campaigns on `flv_ingest` (`1,530,872` runs), `ts_ingest` (`129,510` runs)
+  and `rtmp_session` (`3,358,174` runs) passed with zero findings. Across
+  paired alternating benchmarks on Apple M4 Max (`10` and `50` streams) and
+  Linux Arm64 (`10` streams), `sapflow` achieved `5.24x` faster `ts-full` on
+  M4 Max (`14.542` vs `76.169 us/part` M1) and `20.9x` fewer Linux allocations
+  (`15.040` vs `314.347` allocs/part), beating FFmpeg 8.1 cold readiness and
+  peak RSS across all six single-stream live codecs. See
+  [modern-live-remux-m5.md](modern-live-remux-m5.md) and
+  [ffmpeg-remux-scorecard-2026-12-21.md](ffmpeg-remux-scorecard-2026-12-21.md).
 
 ## Standing verification and delivery rules
 

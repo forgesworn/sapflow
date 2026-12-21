@@ -504,7 +504,36 @@ impl Session {
                     .and_then(|o| o.get("objectEncoding"))
                     .and_then(Value::as_number)
                     .unwrap_or(0.0);
+                let wants_ex_rtmp = object.is_some_and(|o| {
+                    o.get("fourCcList").is_some()
+                        || o.get("capsEx").is_some()
+                        || o.get("videoFourCcInfoMap").is_some()
+                        || o.get("audioFourCcInfoMap").is_some()
+                });
                 self.app = Some(app);
+                let mut props = vec![
+                    ("level".into(), Value::String("status".into())),
+                    (
+                        "code".into(),
+                        Value::String("NetConnection.Connect.Success".into()),
+                    ),
+                    (
+                        "description".into(),
+                        Value::String("Connection succeeded.".into()),
+                    ),
+                    ("objectEncoding".into(), Value::Number(encoding)),
+                ];
+                if wants_ex_rtmp {
+                    props.push((
+                        "fourCcList".into(),
+                        Value::StrictArray(
+                            ["avc1", "hvc1", "av01", "mp4a", "Opus"]
+                                .into_iter()
+                                .map(|c| Value::String(c.into()))
+                                .collect(),
+                        ),
+                    ));
+                }
                 self.command(
                     0,
                     &[
@@ -514,18 +543,7 @@ impl Session {
                             ("fmsVer".into(), Value::String("FMS/3,0,1,123".into())),
                             ("capabilities".into(), Value::Number(31.0)),
                         ]),
-                        Value::Object(vec![
-                            ("level".into(), Value::String("status".into())),
-                            (
-                                "code".into(),
-                                Value::String("NetConnection.Connect.Success".into()),
-                            ),
-                            (
-                                "description".into(),
-                                Value::String("Connection succeeded.".into()),
-                            ),
-                            ("objectEncoding".into(), Value::Number(encoding)),
-                        ]),
+                        Value::Object(props),
                     ],
                 );
             }
@@ -686,17 +704,15 @@ fn metadata(values: &[Value]) -> Result<Option<Event>, SessionError> {
             (false, true) => TrackSet::AudioOnly,
             (false, false) => return Err(bad()),
         };
-        for (key, enabled, id, alias) in [
-            ("videocodecid", *video, 7.0, "avc1"),
-            ("audiocodecid", *audio, 10.0, "mp4a"),
-        ] {
-            if let Some(value) = props.get(key)
-                && (!enabled
-                    || !matches!(value, Value::Number(n) if *n == id)
-                        && !matches!(value, Value::String(s) if s == alias))
-            {
-                return Err(bad());
-            }
+        if let Some(value) = props.get("videocodecid")
+            && (!*video || !valid_video_codec(value))
+        {
+            return Err(bad());
+        }
+        if let Some(value) = props.get("audiocodecid")
+            && (!*audio || !valid_audio_codec(value))
+        {
+            return Err(bad());
         }
         return Ok(Some(Event::Tracks { tracks }));
     }
@@ -705,6 +721,34 @@ fn metadata(values: &[Value]) -> Result<Option<Event>, SessionError> {
         Some(Value::Number(_) | Value::String(_))
     );
     Ok(Some(Event::Metadata { audio }))
+}
+
+fn valid_video_codec(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => {
+            *n == 7.0
+                || *n == 12.0
+                || *n == f64::from(u32::from_be_bytes(*b"avc1"))
+                || *n == f64::from(u32::from_be_bytes(*b"hvc1"))
+                || *n == f64::from(u32::from_be_bytes(*b"hev1"))
+                || *n == f64::from(u32::from_be_bytes(*b"av01"))
+        }
+        Value::String(s) => matches!(s.as_str(), "avc1" | "hvc1" | "hev1" | "av01"),
+        _ => false,
+    }
+}
+
+fn valid_audio_codec(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => {
+            *n == 10.0
+                || *n == 13.0
+                || *n == f64::from(u32::from_be_bytes(*b"mp4a"))
+                || *n == f64::from(u32::from_be_bytes(*b"Opus"))
+        }
+        Value::String(s) => matches!(s.as_str(), "mp4a" | "Opus" | "opus"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1284,6 +1328,97 @@ pub(crate) mod tests {
                 tracks: TrackSet::AudioOnly
             }))
         );
+        for ac in [
+            s("Opus"),
+            n(13.0),
+            n(f64::from(u32::from_be_bytes(*b"Opus"))),
+        ] {
+            let mut ex_audio = base();
+            ex_audio.push(("audiocodecid".into(), ac));
+            assert_eq!(
+                parse(ex_audio),
+                Ok(Some(Event::Tracks {
+                    tracks: TrackSet::AudioOnly
+                }))
+            );
+        }
+        for vc in [
+            s("hvc1"),
+            s("av01"),
+            n(12.0),
+            n(f64::from(u32::from_be_bytes(*b"hvc1"))),
+            n(f64::from(u32::from_be_bytes(*b"av01"))),
+        ] {
+            let ex_av = vec![
+                ("hasVideo".into(), Value::Boolean(true)),
+                ("hasAudio".into(), Value::Boolean(true)),
+                ("videocodecid".into(), vc),
+                ("audiocodecid".into(), s("Opus")),
+            ];
+            assert_eq!(
+                parse(ex_av),
+                Ok(Some(Event::Tracks {
+                    tracks: TrackSet::AudioVideo
+                }))
+            );
+        }
+        // Enhanced RTMP connect advertises fourCcList only when requested.
+        let mut c_legacy = Client::new();
+        let mut s_legacy = Session::new();
+        let _ = c_legacy.replies(&s_legacy.take_output());
+        s_legacy
+            .feed(&c_legacy.command(
+                0,
+                &[
+                    s("connect"),
+                    n(1.0),
+                    Value::Object(vec![("app".into(), s("live"))]),
+                ],
+            ))
+            .expect("legacy connect");
+        assert_eq!(all(&mut s_legacy), vec![]);
+        let legacy_msgs = c_legacy.replies(&s_legacy.take_output());
+        let legacy_vals = amf0::decode_all(
+            &legacy_msgs
+                .iter()
+                .find(|m| m.type_id == AMF0_COMMAND)
+                .expect("legacy connect reply")
+                .payload,
+        )
+        .expect("valid amf0 reply");
+        assert!(
+            legacy_vals[3].get("fourCcList").is_none(),
+            "legacy connect must omit fourCcList"
+        );
+        let mut c_ex = Client::new();
+        let mut s_ex = Session::new();
+        let _ = c_ex.replies(&s_ex.take_output());
+        s_ex.feed(&c_ex.command(
+            0,
+            &[
+                s("connect"),
+                n(1.0),
+                Value::Object(vec![
+                    ("app".into(), s("live")),
+                    (
+                        "fourCcList".into(),
+                        Value::StrictArray(vec![s("hvc1"), s("av01"), s("Opus")]),
+                    ),
+                ]),
+            ],
+        ))
+        .expect("enhanced connect");
+        assert_eq!(all(&mut s_ex), vec![]);
+        let ex_msgs = c_ex.replies(&s_ex.take_output());
+        let ex_vals = amf0::decode_all(
+            &ex_msgs
+                .iter()
+                .find(|m| m.type_id == AMF0_COMMAND)
+                .expect("enhanced connect reply")
+                .payload,
+        )
+        .expect("valid amf0 reply");
+        assert!(ex_vals[3].get("fourCcList").is_some());
         // Missing video fields and AAC sequence headers remain legacy hints,
         // never positive evidence that this publisher has no video track.
         assert_eq!(

@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use sapflow_core::fragment::FragmentQuota;
 
-use crate::codec::{AacConfig, AudioConfig, H264Config, OpusConfig, opus_packet};
+use crate::codec::{AacConfig, AudioConfig, H264Config, OpusConfig, VideoConfig, opus_packet};
 use crate::fmp4::{self, AUDIO_TRACK, Sample, TrackRun, VIDEO_TIMESCALE, VIDEO_TRACK};
 use crate::time::{duration_to_ticks, ticks_to_duration};
 use crate::{PartTiming, TargetDuration, TrackSet};
@@ -631,7 +631,7 @@ impl PayloadBuffers {
 pub struct Muxer {
     buffers: PayloadBuffers,
     cfg: MuxerConfig,
-    video: Option<H264Config>,
+    video: Option<VideoConfig>,
     audio: Option<AudioConfig>,
     audio_run: Option<AudioRun>,
     audio_end: Option<i64>,
@@ -760,7 +760,12 @@ impl Muxer {
     /// [`LEADING_GAPS`].
     pub fn new(cfg: MuxerConfig, video: H264Config, audio: Option<AacConfig>) -> Self {
         let init = fmp4::init_segment(&video, audio.as_ref());
-        Self::with_tracks(cfg, Some(video), audio.map(AudioConfig::Aac), init)
+        Self::with_tracks(
+            cfg,
+            Some(VideoConfig::H264(video)),
+            audio.map(AudioConfig::Aac),
+            init,
+        )
     }
 
     /// An explicit AAC-only declaration is required at ingest; an AAC sequence
@@ -800,12 +805,24 @@ impl Muxer {
         audio: Option<AudioConfig>,
         quota: Option<Arc<FragmentQuota>>,
     ) -> Result<Self, MuxError> {
+        Self::with_video_config(cfg, video.map(VideoConfig::H264), audio, quota)
+    }
+
+    /// A muxer for optional video (AVC, HEVC or AV1) and optional audio (AAC
+    /// or Opus), with or without a shared fragment budget. At least one track
+    /// is required, and audio-only needs supported audio.
+    pub fn with_video_config(
+        cfg: MuxerConfig,
+        video: Option<VideoConfig>,
+        audio: Option<AudioConfig>,
+        quota: Option<Arc<FragmentQuota>>,
+    ) -> Result<Self, MuxError> {
         if video.is_none() {
             Self::validate_audio(audio.ok_or(MuxError::InvalidTracks)?)?;
         } else if let Some(AudioConfig::Opus(opus)) = audio {
             Self::validate_opus(opus)?;
         }
-        let (init, charge) = fmp4::init_charged(
+        let (init, charge) = fmp4::init_charged_configs(
             video.as_ref(),
             audio.as_ref(),
             video.is_none().then_some(0),
@@ -892,7 +909,7 @@ impl Muxer {
 
     fn with_tracks(
         cfg: MuxerConfig,
-        video: Option<H264Config>,
+        video: Option<VideoConfig>,
         audio: Option<AudioConfig>,
         init: Bytes,
     ) -> Self {
@@ -1169,8 +1186,13 @@ impl Muxer {
         self.segments_released_early
     }
 
-    /// The current video configuration, or `None` for an audio-only epoch.
+    /// The current H.264 video configuration, or `None` for non-H.264 or audio-only epochs.
     pub fn video(&self) -> Option<&H264Config> {
+        self.video.as_ref().and_then(VideoConfig::h264)
+    }
+
+    /// The current video configuration (H.264, HEVC or AV1), or `None` for an audio-only epoch.
+    pub fn video_config(&self) -> Option<&VideoConfig> {
         self.video.as_ref()
     }
 
@@ -1236,6 +1258,16 @@ impl Muxer {
         audio: Option<AudioConfig>,
         now: SystemTime,
     ) -> Result<Update, MuxError> {
+        self.reconfigure_cut(video.map(VideoConfig::H264), audio, None, now)
+    }
+
+    /// [`Muxer::reconfigure_with_audio`] for AVC, HEVC or AV1 video.
+    pub fn reconfigure_with_configs(
+        &mut self,
+        video: Option<VideoConfig>,
+        audio: Option<AudioConfig>,
+        now: SystemTime,
+    ) -> Result<Update, MuxError> {
         self.reconfigure_cut(video, audio, None, now)
     }
 
@@ -1259,12 +1291,23 @@ impl Muxer {
         next_dts: i64,
         now: SystemTime,
     ) -> Result<Update, MuxError> {
+        self.reconfigure_cut(video.map(VideoConfig::H264), audio, Some(next_dts), now)
+    }
+
+    /// [`Muxer::reconfigure_with_audio_at`] for AVC, HEVC or AV1 video.
+    pub fn reconfigure_with_configs_at(
+        &mut self,
+        video: Option<VideoConfig>,
+        audio: Option<AudioConfig>,
+        next_dts: i64,
+        now: SystemTime,
+    ) -> Result<Update, MuxError> {
         self.reconfigure_cut(video, audio, Some(next_dts), now)
     }
 
     fn reconfigure_cut(
         &mut self,
-        video: Option<H264Config>,
+        video: Option<VideoConfig>,
         audio: Option<AudioConfig>,
         next_dts: Option<i64>,
         now: SystemTime,
@@ -1293,7 +1336,7 @@ impl Muxer {
         }
         // What is kept past the window is charged to the retention pool,
         // not the live budget, so it cannot refuse this init.
-        let (init, charge) = fmp4::init_charged(
+        let (init, charge) = fmp4::init_charged_configs(
             video.as_ref(),
             audio.as_ref(),
             video.is_none().then_some(0),
@@ -1316,7 +1359,7 @@ impl Muxer {
 
     fn replace_tracks(
         &mut self,
-        video: Option<H264Config>,
+        video: Option<VideoConfig>,
         audio: Option<AudioConfig>,
         data: Bytes,
         next_dts: Option<i64>,
@@ -2523,7 +2566,7 @@ impl Muxer {
         let frame = self.last_frame_ticks.filter(|t| *t > 0).unwrap_or_else(|| {
             self.video
                 .as_ref()
-                .and_then(|v| v.fps)
+                .and_then(VideoConfig::fps)
                 .filter(|fps| *fps >= 1.0)
                 .map_or(3000, |fps| {
                     (f64::from(VIDEO_TIMESCALE) / fps).round() as i64

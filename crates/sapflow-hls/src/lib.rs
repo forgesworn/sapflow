@@ -37,6 +37,9 @@ mod aac_golden_tests;
 mod bitstream_diff_tests;
 
 #[cfg(test)]
+mod modern_ingest_tests;
+
+#[cfg(test)]
 mod mpegts_diff_tests;
 
 #[cfg(test)]

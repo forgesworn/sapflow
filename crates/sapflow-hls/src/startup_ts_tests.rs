@@ -240,7 +240,10 @@ fn preinit_video_configuration_change_replaces_the_held_gop() {
     ts.startup_video(replacement[0].0, replacement[0].1, first, NOW)
         .expect("new IDR starts a bounded replacement GOP");
     assert_eq!(ts.startup.len(), 1);
-    assert_eq!(ts.startup.front().expect("new IDR").au.data, expected_first);
+    assert_eq!(
+        ts.startup.front().expect("new IDR").h264().data,
+        expected_first
+    );
     assert_eq!(ts.startup.front().expect("new IDR").dts, replacement[0].0);
     assert!(!ts.waiting_keyframe, "following AUs must still be retained");
     ts.on_video(
@@ -1848,9 +1851,10 @@ fn concert_configuration_change_queued_before_the_first_post_gap_aac_preserves_s
             ts.startup
                 .iter()
                 .map(|f| {
-                    f.au.data.capacity()
-                        + f.au.sps.as_ref().map_or(0, Vec::capacity)
-                        + f.au.pps.as_ref().map_or(0, Vec::capacity)
+                    let au = f.h264();
+                    au.data.capacity()
+                        + au.sps.as_ref().map_or(0, Vec::capacity)
+                        + au.pps.as_ref().map_or(0, Vec::capacity)
                 })
                 .sum::<usize>()
         );

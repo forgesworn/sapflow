@@ -363,6 +363,10 @@ def generate_fixtures(work: Path, ffmpeg: str, ffprobe: str) -> dict:
     clips.mkdir(parents=True, exist_ok=True)
     ts_path = clips / "clip-h264-aac.ts"
     flv_path = clips / "clip-h264-aac.flv"
+    hevc_ts_path = clips / "clip-hevc-aac.ts"
+    hevc_flv_path = clips / "clip-hevc-aac.flv"
+    av1_flv_path = clips / "clip-av1-opus.flv"
+    h264_opus_ts_path = clips / "clip-h264-opus.ts"
     mkv_opus = clips / "clip-h264-opus.mkv"
     opus_raw = clips / "clip-h264-opus.sfopraw1"
 
@@ -405,6 +409,53 @@ def generate_fixtures(work: Path, ffmpeg: str, ffprobe: str) -> dict:
             "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
             "-c:a", "libopus", "-ac", "2", "-b:a", "128k", "-frame_duration", "20",
             "-f", "matroska", str(mkv_opus),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:d=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=30",
+            "-c:v", "libx265", "-preset", "ultrafast",
+            "-x265-params", "keyint=30:min-keyint=30:scenecut=0:bframes=0:open-gop=0:repeat-headers=1",
+            "-pix_fmt", "yuv420p",
+            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+            "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+            "-f", "mpegts", str(hevc_ts_path),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-loglevel", "error", "-y",
+            "-i", str(hevc_ts_path), "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            "-f", "flv", str(hevc_flv_path),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:d=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=30",
+            "-c:v", "libsvtav1", "-preset", "12", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "libopus", "-ac", "2", "-b:a", "128k", "-frame_duration", "20",
+            "-f", "flv", str(av1_flv_path),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:d=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=30",
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+            "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30",
+            "-sc_threshold", "0", "-bf", "0",
+            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+            "-c:a", "libopus", "-ac", "2", "-b:a", "128k", "-frame_duration", "20",
+            "-f", "mpegts", str(h264_opus_ts_path),
         ],
         check=True,
     )
@@ -471,10 +522,18 @@ def generate_fixtures(work: Path, ffmpeg: str, ffprobe: str) -> dict:
     return {
         "ts": ts_path,
         "flv": flv_path,
+        "hevc_ts": hevc_ts_path,
+        "hevc_flv": hevc_flv_path,
+        "av1_flv": av1_flv_path,
+        "h264_opus_ts": h264_opus_ts_path,
         "mkv_opus": mkv_opus,
         "opus_raw": opus_raw,
         "ts_bytes": ts_path.stat().st_size,
         "flv_bytes": flv_path.stat().st_size,
+        "hevc_ts_bytes": hevc_ts_path.stat().st_size,
+        "hevc_flv_bytes": hevc_flv_path.stat().st_size,
+        "av1_flv_bytes": av1_flv_path.stat().st_size,
+        "h264_opus_ts_bytes": h264_opus_ts_path.stat().st_size,
         "mkv_opus_bytes": mkv_opus.stat().st_size,
     }
 
@@ -542,6 +601,7 @@ def run_w1_live_trial(
     warmup_secs: int,
     verify_decode: bool,
     ffprobe: str,
+    audio_codec: str = "aac",
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"sf-w1-{protocol}-{treatment}-") as td:
         work = Path(td)
@@ -598,14 +658,16 @@ def run_w1_live_trial(
                         if time.monotonic() > deadline:
                             raise RuntimeError("sapflow HTTP listen timeout")
                         time.sleep(0.05)
+                time.sleep(0.1)
             else:
                 if protocol == "srt":
+                    bsf = ["-bsf:a", "aac_adtstoasc"] if audio_codec == "aac" else []
                     if has_srt:
                         srv, _ = spawn(
                             [
                                 ffmpeg, "-nostdin", "-loglevel", "error",
                                 "-i", f"srt://127.0.0.1:{media_port}?mode=listener&latency=200000",
-                                "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                                "-c", "copy", *bsf,
                                 "-f", "hls", "-hls_segment_type", "fmp4",
                                 "-hls_time", "1", "-hls_list_size", "24",
                                 "-hls_flags", "delete_segments+independent_segments+temp_file",
@@ -622,7 +684,7 @@ def run_w1_live_trial(
                         pipe_r, pipe_w = os.pipe()
                         tx, _ = spawn(
                             [
-                                srt_tx, "-q",
+                                srt_tx, "-q", "-c", "1316",
                                 f"srt://:{media_port}?mode=listener&latency=200",
                                 "file://con",
                             ],
@@ -634,7 +696,7 @@ def run_w1_live_trial(
                             [
                                 ffmpeg, "-nostdin", "-loglevel", "error",
                                 "-f", "mpegts", "-i", "pipe:0",
-                                "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                                "-c", "copy", *bsf,
                                 "-f", "hls", "-hls_segment_type", "fmp4",
                                 "-hls_time", "1", "-hls_list_size", "24",
                                 "-hls_flags", "delete_segments+independent_segments+temp_file",
@@ -669,26 +731,25 @@ def run_w1_live_trial(
             if protocol == "srt":
                 if not srt_tx:
                     raise RuntimeError("srt-live-transmit missing for SRT publisher")
-                p_r, p_w = os.pipe()
-                pub_ff, _ = spawn(
+                pub_udp = free_port(socket.SOCK_DGRAM)
+                spawn(
                     [
-                        ffmpeg, "-nostdin", "-loglevel", "error",
-                        "-re", "-stream_loop", "-1", "-i", str(clip),
-                        "-c", "copy", "-f", "mpegts", "pipe:1",
-                    ],
-                    "pub-ff",
-                    stdout=p_w,
-                )
-                os.close(p_w)
-                pub_tx, _ = spawn(
-                    [
-                        srt_tx, "-q", "file://con",
+                        srt_tx, "-q", f"udp://127.0.0.1:{pub_udp}",
                         f"srt://127.0.0.1:{media_port}?streamid=publish:live/event-bench",
                     ],
                     "pub-srt",
-                    stdin=p_r,
                 )
-                os.close(p_r)
+                time.sleep(0.15)
+                pub_start = time.monotonic()
+                spawn(
+                    [
+                        ffmpeg, "-nostdin", "-loglevel", "error",
+                        "-re", "-stream_loop", "-1", "-i", str(clip),
+                        "-c", "copy", "-f", "mpegts",
+                        f"udp://127.0.0.1:{pub_udp}?pkt_size=1316",
+                    ],
+                    "pub-ff",
+                )
             else:
                 spawn(
                     [
@@ -731,7 +792,15 @@ def run_w1_live_trial(
                 time.sleep(0.05)
 
             if first_seg_s is None:
-                raise RuntimeError(f"{treatment} {protocol} timed out waiting for first segment")
+                tails = []
+                for p in sorted(work.glob("*.log")):
+                    t = p.read_text(errors="replace").strip()
+                    if t:
+                        tails.append(f"=== {p.name} ===\n" + "\n".join(t.splitlines()[-10:]))
+                detail = ("\n" + "\n".join(tails)) if tails else ""
+                raise RuntimeError(
+                    f"{treatment} {protocol} timed out waiting for first segment ({clip.name}){detail}"
+                )
 
             # Warm-up window before steady-state measurement.
             time.sleep(warmup_secs)
@@ -1180,6 +1249,8 @@ def run_w3_micro(
                 "--ts", str(fixtures["ts"]),
                 "--flv", str(fixtures["flv"]),
                 "--opus-raw", str(fixtures["opus_raw"]),
+                "--hevc-ts", str(fixtures["hevc_ts"]),
+                "--av1-flv", str(fixtures["av1_flv"]),
                 "--stage", "all",
                 "--warmup", "2",
                 "--rounds", str(rounds),
@@ -1194,18 +1265,22 @@ def run_w3_micro(
         ts_decode = verify_ffmpeg_decode(ffmpeg, ffprobe, dump_ts)
         flv_decode = verify_ffmpeg_decode(ffmpeg, ffprobe, dump_flv)
 
-        # Also measure FFmpeg file-to-file remux CPU/wall on the same TS & FLV clips.
+        # Also measure FFmpeg file-to-file remux CPU/wall on the same clips.
         ff_remux = {}
-        for kind, src_path, in_fmt in [
-            ("ts_to_fmp4", fixtures["ts"], "mpegts"),
-            ("flv_to_fmp4", fixtures["flv"], "flv"),
+        for kind, src_path, in_fmt, need_bsf in [
+            ("ts_to_fmp4", fixtures["ts"], "mpegts", True),
+            ("flv_to_fmp4", fixtures["flv"], "flv", False),
+            ("hevc_ts_to_fmp4", fixtures["hevc_ts"], "mpegts", True),
+            ("hevc_flv_to_fmp4", fixtures["hevc_flv"], "flv", False),
+            ("av1_flv_to_fmp4", fixtures["av1_flv"], "flv", False),
+            ("h264_opus_ts_to_fmp4", fixtures["h264_opus_ts"], "mpegts", False),
         ]:
             out_mp4 = work / f"ff-{kind}.mp4"
             samples_wall = []
             samples_cpu = []
             for _ in range(5):
                 t0 = time.monotonic()
-                extra = ["-bsf:a", "aac_adtstoasc"] if in_fmt == "mpegts" else []
+                extra = ["-bsf:a", "aac_adtstoasc"] if need_bsf else []
                 p = subprocess.Popen(
                     [
                         ffmpeg, "-nostdin", "-loglevel", "error", "-y",
@@ -1258,6 +1333,8 @@ def run_w3_micro(
                             "--ts", str(fixtures["ts"]),
                             "--flv", str(fixtures["flv"]),
                             "--opus-raw", str(fixtures["opus_raw"]),
+                            "--hevc-ts", str(fixtures["hevc_ts"]),
+                            "--av1-flv", str(fixtures["av1_flv"]),
                             "--stage", name,
                             "--warmup", "1",
                             "--rounds", str(r_n),
@@ -1406,59 +1483,45 @@ def main() -> None:
         }
 
         if "w1" in selected:
-            print("[w1] running SRT live remux pairs...", file=sys.stderr, flush=True)
-            srt_pairs = []
-            for idx, (first, second) in enumerate(alternating_order("sapflow", "ffmpeg", args.w1_pairs)):
-                pair = {}
-                for t in (first, second):
-                    pair[t] = run_w1_live_trial(
-                        t, "srt", args.sapflow, ffmpeg, srt_tx, has_srt,
-                        fixtures["ts"], args.w1_secs, 6, idx == 0, ffprobe,
-                    )
-                srt_pairs.append(pair)
-
-            print("[w1] running RTMP live remux pairs...", file=sys.stderr, flush=True)
-            rtmp_pairs = []
-            for idx, (first, second) in enumerate(alternating_order("sapflow", "ffmpeg", args.w1_pairs)):
-                pair = {}
-                for t in (first, second):
-                    pair[t] = run_w1_live_trial(
-                        t, "rtmp", args.sapflow, ffmpeg, srt_tx, has_srt,
-                        fixtures["flv"], args.w1_secs, 6, idx == 0, ffprobe,
-                    )
-                rtmp_pairs.append(pair)
+            w1_cases = [
+                ("srt_live", "srt", "ts", "aac", "SRT H.264+AAC"),
+                ("rtmp_live", "rtmp", "flv", "aac", "RTMP H.264+AAC"),
+                ("hevc_srt_live", "srt", "hevc_ts", "aac", "SRT HEVC+AAC"),
+                ("hevc_rtmp_live", "rtmp", "hevc_flv", "aac", "Enhanced RTMP HEVC+AAC"),
+                ("av1_opus_rtmp_live", "rtmp", "av1_flv", "opus", "Enhanced RTMP AV1+Opus"),
+                ("h264_opus_srt_live", "srt", "h264_opus_ts", "opus", "SRT H.264+Opus"),
+            ]
+            w1 = {}
+            w1_summary = {}
+            for key, proto, clip_key, acodec, label in w1_cases:
+                print(f"[w1] running {label} live remux pairs...", file=sys.stderr, flush=True)
+                pairs = []
+                for idx, (first, second) in enumerate(alternating_order("sapflow", "ffmpeg", args.w1_pairs)):
+                    pair = {}
+                    for t in (first, second):
+                        pair[t] = run_w1_live_trial(
+                            t, proto, args.sapflow, ffmpeg, srt_tx, has_srt,
+                            fixtures[clip_key], args.w1_secs, 6, idx == 0, ffprobe,
+                            audio_codec=acodec,
+                        )
+                    pairs.append(pair)
+                summary = {
+                    "cold_first_segment_s": summarise_pairs(pairs, "cold_first_segment_s", "sapflow", "ffmpeg"),
+                    "cpu_pct": summarise_pairs(pairs, "cpu_pct", "sapflow", "ffmpeg"),
+                    "peak_rss_mib": summarise_pairs(pairs, "peak_rss_mib", "sapflow", "ffmpeg"),
+                }
+                w1[key] = {"pairs": pairs, "summary": summary}
+                w1_summary[key] = summary
 
             print("[w1] running H.264+Opus fMP4 batch pairs...", file=sys.stderr, flush=True)
             opus_res = run_w1_opus_batch(
                 args.hotpath_bench, ffmpeg, ffprobe,
                 fixtures["opus_raw"], fixtures["mkv_opus"], args.w1_pairs,
             )
-
-            w1 = {
-                "srt_live": {
-                    "pairs": srt_pairs,
-                    "summary": {
-                        "cold_first_segment_s": summarise_pairs(srt_pairs, "cold_first_segment_s", "sapflow", "ffmpeg"),
-                        "cpu_pct": summarise_pairs(srt_pairs, "cpu_pct", "sapflow", "ffmpeg"),
-                        "peak_rss_mib": summarise_pairs(srt_pairs, "peak_rss_mib", "sapflow", "ffmpeg"),
-                    },
-                },
-                "rtmp_live": {
-                    "pairs": rtmp_pairs,
-                    "summary": {
-                        "cold_first_segment_s": summarise_pairs(rtmp_pairs, "cold_first_segment_s", "sapflow", "ffmpeg"),
-                        "cpu_pct": summarise_pairs(rtmp_pairs, "cpu_pct", "sapflow", "ffmpeg"),
-                        "peak_rss_mib": summarise_pairs(rtmp_pairs, "peak_rss_mib", "sapflow", "ffmpeg"),
-                    },
-                },
-                "opus_batch": opus_res,
-            }
+            w1["opus_batch"] = opus_res
+            w1_summary["opus_batch"] = opus_res["summary"]
             results["workloads"]["w1"] = w1
-            results["summary"]["w1"] = {
-                "srt_live": w1["srt_live"]["summary"],
-                "rtmp_live": w1["rtmp_live"]["summary"],
-                "opus_batch": opus_res["summary"],
-            }
+            results["summary"]["w1"] = w1_summary
 
         if "w2" in selected:
             w2 = {}

@@ -2,9 +2,14 @@
 
 use crate::bitstream_kit;
 pub use crate::bitstream_kit::aac::AAC_FRAME_SAMPLES;
+use crate::bitstream_kit::av1::{
+    Obus, SequenceHeader as Av1SequenceHeader, av1c_encoded_len, is_keyframe_frame_header,
+    obu_type, parse_av1c, parse_sequence_header, write_av1c,
+};
 use crate::bitstream_kit::h264::{
     NalUnitType, is_direct_avcc, iter_annexb_nals, parse_avcc, parse_sps,
 };
+use crate::bitstream_kit::hevc;
 pub use crate::bitstream_kit::opus::{OPUS_MAX_PACKET_SAMPLES, OPUS_SAMPLE_RATE};
 
 /// AAC as described by an ADTS header or `AudioSpecificConfig`.
@@ -224,6 +229,389 @@ pub fn access_unit(annexb: &[u8]) -> AccessUnit {
         }
     }
     au.data = nals.into_length_prefixed();
+    au
+}
+
+/// HEVC / H.265 track configuration (`hvc1` sample entry in fMP4 and HLS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HevcConfig {
+    /// Canonical 4-byte-length `HEVCDecoderConfigurationRecord` (`hvcC`).
+    pub hvcc: Vec<u8>,
+    /// Picture width in pixels, from the SPS.
+    pub width: u16,
+    /// Picture height in pixels, from the SPS.
+    pub height: u16,
+    /// Frame rate if known.
+    pub fps: Option<f64>,
+    /// Pre-formatted RFC 6381 codec string (e.g. `hvc1.1.6.L93.b0`).
+    pub codec: String,
+}
+
+impl HevcConfig {
+    /// Parses a wire `hvcC` record and normalises its length prefix to 4 bytes.
+    pub fn from_hvcc(hvcc: &[u8]) -> Option<Self> {
+        let (cfg, _) = Self::hvcc_decoder_config(hvcc)?;
+        Some(cfg)
+    }
+
+    /// Parses a wire `hvcC` record, returning the canonical 4-byte config and
+    /// the wire `nal_length_size` carried by the input stream.
+    pub fn hvcc_decoder_config(record: &[u8]) -> Option<(Self, usize)> {
+        let parsed = hevc::parse_hvcc(record).ok()?;
+        let sps = hevc::parse_sps(parsed.sps).ok()?;
+        let (w, h) = sps.pixel_dimensions().ok()?;
+        let width = u16::try_from(w).ok().filter(|&v| v > 0)?;
+        let height = u16::try_from(h).ok().filter(|&v| v > 0)?;
+        let mut cbuf = [0u8; 64];
+        let codec = sps.ptl.format_codec_string(b"hvc1", &mut cbuf).to_owned();
+        let canonical =
+            if parsed.nal_length_size == 4 && record.get(21).is_some_and(|b| (b & 0x03) == 3) {
+                record.to_vec()
+            } else {
+                let need = hevc::hvcc_encoded_len(parsed.vps, parsed.sps, parsed.pps).ok()?;
+                let mut buf = vec![0u8; need];
+                hevc::write_hvcc(parsed.vps, parsed.sps, parsed.pps, true, &mut buf).ok()?;
+                buf
+            };
+        Some((
+            Self {
+                hvcc: canonical,
+                width,
+                height,
+                fps: None,
+                codec,
+            },
+            parsed.nal_length_size,
+        ))
+    }
+
+    /// Builds an `hvc1` config from Annex-B / raw VPS, SPS and PPS NAL units.
+    pub fn from_parameter_sets(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Self> {
+        let need = hevc::hvcc_encoded_len(vps, sps, pps).ok()?;
+        let mut buf = vec![0u8; need];
+        hevc::write_hvcc(vps, sps, pps, true, &mut buf).ok()?;
+        Self::from_hvcc(&buf)
+    }
+
+    /// Matches raw VPS, SPS and PPS bytes against the stored `hvcC` sets.
+    pub fn matches_parameter_sets(&self, vps: &[u8], sps: &[u8], pps: &[u8]) -> bool {
+        let Ok(parsed) = hevc::parse_hvcc(&self.hvcc) else {
+            return false;
+        };
+        parsed.vps == vps && parsed.sps == sps && parsed.pps == pps
+    }
+
+    /// RFC 6381 codec string, e.g. `hvc1.1.6.L93.b0`.
+    pub fn codec_string(&self) -> String {
+        self.codec.clone()
+    }
+}
+
+/// AV1 track configuration (`av01` sample entry in fMP4 and HLS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Av1Config {
+    /// Complete `AV1CodecConfigurationRecord` (`av1C`).
+    pub av1c: Vec<u8>,
+    /// Parsed `SequenceHeader` from `configOBUs`.
+    pub sequence_header: Av1SequenceHeader,
+    /// Picture width in pixels.
+    pub width: u16,
+    /// Picture height in pixels.
+    pub height: u16,
+    /// Frame rate if known.
+    pub fps: Option<f64>,
+    /// Pre-formatted RFC 6381 codec string (e.g. `av01.0.04M.08`).
+    pub codec: String,
+}
+
+impl Av1Config {
+    /// Parses a wire `av1C` record.
+    pub fn from_av1c(av1c: &[u8]) -> Option<Self> {
+        let parsed = parse_av1c(av1c).ok()?;
+        let width = u16::try_from(parsed.sequence_header.width)
+            .ok()
+            .filter(|&v| v > 0)?;
+        let height = u16::try_from(parsed.sequence_header.height)
+            .ok()
+            .filter(|&v| v > 0)?;
+        let mut cbuf = [0u8; 16];
+        let codec = parsed
+            .sequence_header
+            .format_codec_string(&mut cbuf)
+            .to_owned();
+        Some(Self {
+            av1c: av1c.to_vec(),
+            sequence_header: parsed.sequence_header,
+            width,
+            height,
+            fps: None,
+            codec,
+        })
+    }
+
+    /// Builds an `Av1Config` from a raw `OBU_SEQUENCE_HEADER` slice (including its OBU header and size).
+    pub fn from_sequence_header_obu(seq_obu: &[u8]) -> Option<Self> {
+        let mut iter = Obus::new(seq_obu);
+        let obu = iter.next()?;
+        if iter.next().is_some()
+            || iter.had_error()
+            || obu.header.obu_type != obu_type::SEQUENCE_HEADER
+        {
+            return None;
+        }
+        let seq = parse_sequence_header(obu.payload).ok()?;
+        let need = av1c_encoded_len(obu.raw).ok()?;
+        let mut av1c = vec![0u8; need];
+        write_av1c(&seq, obu.raw, &mut av1c).ok()?;
+        Self::from_av1c(&av1c)
+    }
+
+    /// RFC 6381 codec string, e.g. `av01.0.04M.08`.
+    pub fn codec_string(&self) -> String {
+        self.codec.clone()
+    }
+}
+
+/// Active video codec configuration carried by the muxer, fMP4 writer,
+/// playlist builder and recorder.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum VideoConfig {
+    /// H.264 / AVC (`avc1`).
+    H264(H264Config),
+    /// HEVC / H.265 (`hvc1`).
+    Hevc(HevcConfig),
+    /// AV1 (`av01`).
+    Av1(Av1Config),
+}
+
+impl VideoConfig {
+    /// The inner H.264 configuration, if this track is H.264.
+    pub fn h264(&self) -> Option<&H264Config> {
+        match self {
+            Self::H264(h) => Some(h),
+            Self::Hevc(_) | Self::Av1(_) => None,
+        }
+    }
+
+    /// The inner HEVC configuration, if this track is HEVC.
+    pub fn hevc(&self) -> Option<&HevcConfig> {
+        match self {
+            Self::Hevc(h) => Some(h),
+            Self::H264(_) | Self::Av1(_) => None,
+        }
+    }
+
+    /// The inner AV1 configuration, if this track is AV1.
+    pub fn av1(&self) -> Option<&Av1Config> {
+        match self {
+            Self::Av1(a) => Some(a),
+            Self::H264(_) | Self::Hevc(_) => None,
+        }
+    }
+
+    /// Picture width in pixels.
+    pub fn width(&self) -> u16 {
+        match self {
+            Self::H264(v) => v.width,
+            Self::Hevc(v) => v.width,
+            Self::Av1(v) => v.width,
+        }
+    }
+
+    /// Picture height in pixels.
+    pub fn height(&self) -> u16 {
+        match self {
+            Self::H264(v) => v.height,
+            Self::Hevc(v) => v.height,
+            Self::Av1(v) => v.height,
+        }
+    }
+
+    /// Known frame rate, if carried by the configuration.
+    pub fn fps(&self) -> Option<f64> {
+        match self {
+            Self::H264(v) => v.fps,
+            Self::Hevc(v) => v.fps,
+            Self::Av1(v) => v.fps,
+        }
+    }
+
+    /// RFC 6381 codec string (`avc1...`, `hvc1...` or `av01...`).
+    pub fn codec_string(&self) -> String {
+        match self {
+            Self::H264(v) => v.codec_string(),
+            Self::Hevc(v) => v.codec_string(),
+            Self::Av1(v) => v.codec_string(),
+        }
+    }
+}
+
+impl From<H264Config> for VideoConfig {
+    fn from(v: H264Config) -> Self {
+        Self::H264(v)
+    }
+}
+
+impl From<HevcConfig> for VideoConfig {
+    fn from(v: HevcConfig) -> Self {
+        Self::Hevc(v)
+    }
+}
+
+impl From<Av1Config> for VideoConfig {
+    fn from(v: Av1Config) -> Self {
+        Self::Av1(v)
+    }
+}
+
+/// One HEVC access unit, converted to 4-byte length-prefixed form with
+/// parameter sets and access-unit delimiters extracted.
+#[derive(Debug, Default)]
+pub struct HevcAccessUnit {
+    /// NAL units with 4-byte big-endian lengths (VCL + SEI only).
+    pub data: Vec<u8>,
+    /// Whether the access unit holds an IRAP slice (`16..=21`).
+    pub idr: bool,
+    /// VPS NAL unit found in the access unit, if any.
+    pub vps: Option<Vec<u8>>,
+    /// SPS NAL unit found in the access unit, if any.
+    pub sps: Option<Vec<u8>>,
+    /// PPS NAL unit found in the access unit, if any.
+    pub pps: Option<Vec<u8>>,
+}
+
+/// Splits an HEVC Annex-B buffer into one 4-byte length-prefixed access unit.
+pub fn hevc_access_unit(annexb: &[u8]) -> HevcAccessUnit {
+    let mut au = HevcAccessUnit::default();
+    let mut nals = NalList::new();
+    for (hdr, nal) in hevc::iter_annexb_nals(annexb) {
+        match hdr.unit_type {
+            hevc::nal_type::VPS => au.vps = Some(nal.to_vec()),
+            hevc::nal_type::SPS => au.sps = Some(nal.to_vec()),
+            hevc::nal_type::PPS => au.pps = Some(nal.to_vec()),
+            hevc::nal_type::AUD
+            | hevc::nal_type::EOS
+            | hevc::nal_type::EOB
+            | hevc::nal_type::FD => {}
+            _ if hdr.is_vcl()
+                || hdr.unit_type == hevc::nal_type::PREFIX_SEI
+                || hdr.unit_type == hevc::nal_type::SUFFIX_SEI =>
+            {
+                if hdr.is_irap() {
+                    au.idr = true;
+                }
+                nals.push(nal);
+            }
+            _ => {}
+        }
+    }
+    au.data = nals.into_length_prefixed();
+    au
+}
+
+/// Checks whether a complete 4-byte length-prefixed HEVC buffer holds only VCL and SEI.
+pub(crate) fn direct_hvcc(data: &[u8], length_size: usize) -> Option<bool> {
+    hevc::is_direct_hvcc(data, length_size)
+}
+
+/// Normalises a length-prefixed HEVC sample (`length_size` `1..=4`) into 4-byte form.
+pub fn hevc_access_unit_hvcc(data: &[u8], length_size: usize) -> HevcAccessUnit {
+    let mut au = HevcAccessUnit::default();
+    if !(1..=4).contains(&length_size) {
+        return au;
+    }
+    let mut nals = NalList::new();
+    for (hdr, nal) in hevc::iter_length_prefixed_nals(data, length_size) {
+        match hdr.unit_type {
+            hevc::nal_type::VPS => au.vps = Some(nal.to_vec()),
+            hevc::nal_type::SPS => au.sps = Some(nal.to_vec()),
+            hevc::nal_type::PPS => au.pps = Some(nal.to_vec()),
+            hevc::nal_type::AUD
+            | hevc::nal_type::EOS
+            | hevc::nal_type::EOB
+            | hevc::nal_type::FD => {}
+            _ if hdr.is_vcl()
+                || hdr.unit_type == hevc::nal_type::PREFIX_SEI
+                || hdr.unit_type == hevc::nal_type::SUFFIX_SEI =>
+            {
+                if hdr.is_irap() {
+                    au.idr = true;
+                }
+                nals.push(nal);
+            }
+            _ => {}
+        }
+    }
+    au.data = nals.into_length_prefixed();
+    au
+}
+
+/// One AV1 temporal unit normalised for AV1-ISOBMFF `mdat` (temporal delimiter stripped).
+#[derive(Debug, Default)]
+pub struct Av1AccessUnit {
+    /// Sample payload bytes without `OBU_TEMPORAL_DELIMITER`.
+    pub data: Vec<u8>,
+    /// Whether this temporal unit contains a random-access keyframe.
+    pub keyframe: bool,
+    /// Updated Sequence Header OBU + parsed metadata if an inline sequence header appeared.
+    pub sequence_header: Option<(Vec<u8>, Av1SequenceHeader)>,
+}
+
+/// Inspects an AV1 OBU temporal unit and strips `OBU_TEMPORAL_DELIMITER` (`2`).
+pub fn av1_access_unit(data: &[u8], current_seq: Option<&Av1SequenceHeader>) -> Av1AccessUnit {
+    let mut au = Av1AccessUnit::default();
+    let mut active_seq = current_seq.copied();
+    let mut keep_len = 0usize;
+    let mut has_frame = false;
+    let mut iter = Obus::new(data);
+    for obu in &mut iter {
+        if obu.header.obu_type == obu_type::TEMPORAL_DELIMITER {
+            continue;
+        }
+        keep_len = keep_len.saturating_add(obu.raw.len());
+        match obu.header.obu_type {
+            obu_type::SEQUENCE_HEADER => {
+                let Ok(parsed) = parse_sequence_header(obu.payload) else {
+                    return Av1AccessUnit::default();
+                };
+                active_seq = Some(parsed);
+                if au.sequence_header.is_none() {
+                    au.sequence_header = Some((obu.raw.to_vec(), parsed));
+                }
+            }
+            obu_type::FRAME | obu_type::FRAME_HEADER => {
+                has_frame = true;
+                if let Some(seq) = active_seq.as_ref()
+                    && let Ok(true) = is_keyframe_frame_header(obu.payload, seq)
+                {
+                    au.keyframe = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if iter.had_error() || !has_frame || keep_len == 0 {
+        return Av1AccessUnit::default();
+    }
+    if keep_len == data.len() {
+        au.data = data.to_vec();
+        return au;
+    }
+    // Single Temporal Delimiter at offset 0 (common FFmpeg/SVT-AV1 FLV shape): one slice copy.
+    if let Some(tail) = data.strip_prefix(&[0x12, 0x00])
+        && keep_len == tail.len()
+    {
+        au.data = tail.to_vec();
+        return au;
+    }
+    let mut out = Vec::with_capacity(keep_len);
+    for obu in Obus::new(data) {
+        if obu.header.obu_type != obu_type::TEMPORAL_DELIMITER {
+            out.extend_from_slice(obu.raw);
+        }
+    }
+    au.data = out;
     au
 }
 
@@ -574,5 +962,48 @@ mod tests {
         let au = access_unit(&[0, 0, 0, 1, 0x41, 0x9a, 0x00, 0x10]);
         assert!(!au.idr);
         assert_eq!(au.data, vec![0, 0, 0, 4, 0x41, 0x9a, 0x00, 0x10]);
+    }
+
+    #[test]
+    fn hevc_and_av1_configs_and_access_units() {
+        let vps = [
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x95, 0x98, 0x09,
+        ];
+        let sps = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x1e, 0xa0, 0x14, 0x20, 0x79, 0x65, 0x95, 0x9a, 0x49, 0x32, 0xbc,
+            0x05, 0xa0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x21,
+        ];
+        let pps = [0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40];
+        let cfg = HevcConfig::from_parameter_sets(&vps, &sps, &pps).expect("valid hevc");
+        assert!(cfg.matches_parameter_sets(&vps, &sps, &pps));
+        assert!(cfg.codec_string().starts_with("hvc1."));
+
+        let mut annexb = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &[0x26, 0x01, 0xaf, 0x01]] {
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(nal);
+        }
+        let au = hevc_access_unit(&annexb);
+        assert!(au.idr);
+        assert_eq!(au.vps.as_deref(), Some(&vps[..]));
+        assert_eq!(au.sps.as_deref(), Some(&sps[..]));
+        assert_eq!(au.pps.as_deref(), Some(&pps[..]));
+        assert_eq!(au.data, vec![0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x01]);
+        assert_eq!(direct_hvcc(&au.data, 4), Some(true));
+
+        let seq_obu = [
+            0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb4, 0xff, 0x70, 0x0b, 0xe0, 0x01,
+        ];
+        let av1 = Av1Config::from_sequence_header_obu(&seq_obu).expect("valid av1");
+        assert!(av1.codec_string().starts_with("av01."));
+        let mut tu = vec![0x12, 0x00];
+        tu.extend_from_slice(&seq_obu);
+        tu.extend_from_slice(&[0x32, 0x02, 0x10, 0x00]); // frame OBU shown keyframe header
+        let au = av1_access_unit(&tu, Some(&av1.sequence_header));
+        assert!(au.keyframe);
+        assert!(!au.data.starts_with(&[0x12, 0x00]));
+        assert_eq!(au.data.len(), tu.len() - 2);
     }
 }

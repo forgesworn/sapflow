@@ -507,3 +507,17 @@ run against temporary corpus copies):
   `20,711` executions in `61` s (`339` exec/s, `cov: 1925`, `ft: 7341`, peak RSS `419` MiB), `0` crashes, `0` leaks, `0` timeouts.
 - `mpegts_kit_mux` (`mpegts-kit` `6f5ec15`, `-max_total_time=1200 -max_len=4096`):
   `110,273,227` executions in `1,201` s (`91,817` exec/s, `cov: 523`, `ft: 665`, peak RSS `198` MiB), `0` crashes, `0` leaks, `0` timeouts.
+
+### Milestone 5 Enhanced RTMP and MPEG-TS ingest (`flv_ingest`, `ts_ingest`, `rtmp_session`)
+
+Seeded with temporary synthetic Enhanced RTMP (`fourCcList`, `hvc1`+`mp4a`,
+`av01`+`Opus`) and MPEG-TS (`HEVC`+`AAC`, `H.264`+`Opus`) inputs alongside all
+existing seeds and historical regression inputs.
+
+Local AddressSanitizer + overflow campaigns (`RUSTC_BOOTSTRAP=1 cargo fuzz build -O -a`,
+run concurrently with `-max_total_time=1200 -max_len=65536` against temporary
+seed copies on `db6fb52` + M5 changes):
+
+- `flv_ingest`: `1,530,872` executions in `1,201` s (`1,274` exec/s, `cov: 6420`, `ft: 21005`, peak RSS `453` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `ts_ingest`: `129,510` executions in `1,201` s (`107` exec/s, `cov: 2837`, `ft: 10614`, peak RSS `464` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `rtmp_session`: `3,358,174` executions in `1,201` s (`2,796` exec/s, `cov: 3225`, `ft: 12518`, peak RSS `511` MiB), `0` crashes, `0` leaks, `0` timeouts.

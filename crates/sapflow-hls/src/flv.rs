@@ -10,21 +10,31 @@ use std::time::SystemTime;
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::TrackSet;
-use crate::codec::{self, AacConfig};
+use crate::codec::{self, AacConfig, Av1Config, HevcConfig, OpusConfig, VideoConfig};
 use crate::ingest::{EsIngest, IngestError};
 use crate::muxer::{Muxer, MuxerConfig, Update};
 
 const CODEC_AVC: u8 = 7;
 const SOUND_AAC: u8 = 10;
+const SOUND_EX_HEADER: u8 = 9;
 /// A short contiguous AAC lead while waiting for this connection's IDR.
 /// The total payload budget stays at 8 KiB, even for a very late picture.
 const MAX_LEAD_PACKETS: usize = 8;
 const MAX_LEAD_BYTES: usize = 8192;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FlvAudioCodec {
+    #[default]
+    Aac,
+    Opus,
+}
+
 /// One RTMP publisher's media.
 pub struct FlvIngest {
     es: EsIngest,
     nal_length_size: usize,
+    hevc_length_size: usize,
+    audio_codec: FlvAudioCodec,
     last_ms: Option<u32>,
     /// Milliseconds on a 64-bit timeline (RTMP timestamps wrap at 2^32).
     base: i64,
@@ -90,6 +100,8 @@ impl FlvIngest {
         Self {
             es,
             nal_length_size: 4,
+            hevc_length_size: 4,
+            audio_codec: FlvAudioCodec::Aac,
             last_ms: None,
             base: 0,
             audio_only_asc_compatible: None,
@@ -110,11 +122,20 @@ impl FlvIngest {
 
     /// Carries on another connection's stream ([`EsIngest::resume`]).
     pub fn resume(cfg: MuxerConfig, muxer: Muxer) -> Self {
-        let expect_audio = muxer.audio().is_some();
+        let expect_audio = muxer.audio_config().is_some();
         let mut ingest = Self::new(cfg);
-        let (sealed, staged) = muxer.audio_units();
-        ingest.acknowledged = sealed;
-        ingest.offered = (staged == 0).then_some(sealed);
+        if muxer
+            .audio_config()
+            .and_then(codec::AudioConfig::opus)
+            .is_some()
+        {
+            ingest.audio_codec = FlvAudioCodec::Opus;
+            ingest.offered = None;
+        } else {
+            let (sealed, staged) = muxer.audio_units();
+            ingest.acknowledged = sealed;
+            ingest.offered = (staged == 0).then_some(sealed);
+        }
         ingest.es = EsIngest::resume(cfg, muxer);
         // An immutable served A/V initialization cannot provisionally become
         // video-only merely because this connection's AAC header comes later.
@@ -199,6 +220,12 @@ impl FlvIngest {
         if self.es.declared_tracks() == Some(TrackSet::AudioOnly) {
             return Err(IngestError::TrackConflict);
         }
+        let Some(&head) = tag.as_ref().first() else {
+            return Ok(Update::default());
+        };
+        if (head & 0x80) != 0 {
+            return self.ex_video_tag(ms, tag, now);
+        }
         let [head, packet_type, c0, c1, c2, body @ ..] = tag.as_ref() else {
             return Ok(Update::default());
         };
@@ -227,45 +254,173 @@ impl FlvIngest {
                         let au = codec::access_unit_avcc(body, self.nal_length_size);
                         (au.idr, self.es.video(t, t + cts, au, now)?)
                     };
-                if idr
-                    && !self.es.waiting_for_idr()
-                    && let Some(muxer) = self.es.muxer_mut()
-                {
-                    if let Some(&(last, _)) = self.lead.back() {
-                        let step = muxer.audio().map(|config| {
-                            (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate.max(1))
-                        });
-                        if step.is_some_and(|ms| t.saturating_sub(last) == (i64::from(ms) + 1) * 90)
-                        {
-                            self.rounded_idr = Some((t, now));
-                        } else {
-                            muxer.prepend_startup_audio(t, &mut self.lead, now)?;
-                            self.lead.clear();
-                        }
-                    }
-                    // Audio can also arrive between the IDR and its successor.
-                    muxer.prepare_startup_audio(now);
-                }
+                self.after_video_keyframe(t, idr, now)?;
                 Ok(update)
             }
             _ => Ok(Update::default()),
         }
     }
 
-    // Called only after validating the five-byte FLV header and the AVC
-    // body. Avoid pinning unused capacity supplied by an arbitrary caller.
+    fn ex_video_tag(
+        &mut self,
+        ms: u32,
+        tag: Cow<'_, [u8]>,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
+        let slice = tag.as_ref();
+        let Some((hdr, after_hdr)) = slice.split_first_chunk::<5>() else {
+            return Ok(Update::default());
+        };
+        let head = hdr[0];
+        let frame_type = (head >> 4) & 0x07;
+        let packet_type = head & 0x0f;
+        // Command/metadata frames (e.g. Enhanced RTMP colorInfo) and sequence
+        // end carry no coded media.
+        if frame_type == 5 || packet_type == 2 || packet_type == 4 {
+            return Ok(Update::default());
+        }
+        let fourcc = &hdr[1..5];
+        match fourcc {
+            b"avc1" => match packet_type {
+                0 => {
+                    let _ = self.timeline(ms);
+                    if let Some((sps, pps, len)) = codec::avc_decoder_config(after_hdr) {
+                        self.es.parameter_sets(Some(sps), Some(pps));
+                        self.nal_length_size = len;
+                    }
+                    Ok(Update::default())
+                }
+                1 | 3 => {
+                    let (header_len, cts, body) = if packet_type == 1 {
+                        let Some((c, rest)) = after_hdr.split_first_chunk::<3>() else {
+                            return Ok(Update::default());
+                        };
+                        let raw =
+                            (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+                        (8usize, i64::from(((raw << 8) as i32) >> 8) * 90, rest)
+                    } else {
+                        (5usize, 0i64, after_hdr)
+                    };
+                    let t = self.timeline(ms) * 90;
+                    self.abandon_rounded_lead();
+                    let (idr, update) =
+                        if let Some(idr) = codec::direct_avcc(body, self.nal_length_size) {
+                            let data = self.direct_payload_at(tag, header_len, idr);
+                            (idr, self.es.video_sample(t, t + cts, idr, data, now)?)
+                        } else {
+                            let au = codec::access_unit_avcc(body, self.nal_length_size);
+                            (au.idr, self.es.video(t, t + cts, au, now)?)
+                        };
+                    self.after_video_keyframe(t, idr, now)?;
+                    Ok(update)
+                }
+                _ => Ok(Update::default()),
+            },
+            b"hvc1" => match packet_type {
+                0 => {
+                    let _ = self.timeline(ms);
+                    if let Some((cfg, len)) = HevcConfig::hvcc_decoder_config(after_hdr) {
+                        self.hevc_length_size = len;
+                        self.es.set_video_config(VideoConfig::Hevc(cfg));
+                    }
+                    Ok(Update::default())
+                }
+                1 | 3 => {
+                    let (header_len, cts, body) = if packet_type == 1 {
+                        let Some((c, rest)) = after_hdr.split_first_chunk::<3>() else {
+                            return Ok(Update::default());
+                        };
+                        let raw =
+                            (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+                        (8usize, i64::from(((raw << 8) as i32) >> 8) * 90, rest)
+                    } else {
+                        (5usize, 0i64, after_hdr)
+                    };
+                    let t = self.timeline(ms) * 90;
+                    self.abandon_rounded_lead();
+                    let (idr, update) =
+                        if let Some(idr) = codec::direct_hvcc(body, self.hevc_length_size) {
+                            let data = self.direct_payload_at(tag, header_len, idr);
+                            (idr, self.es.video_sample(t, t + cts, idr, data, now)?)
+                        } else {
+                            let au = codec::hevc_access_unit_hvcc(body, self.hevc_length_size);
+                            (au.idr, self.es.hevc_video(t, t + cts, au, now)?)
+                        };
+                    self.after_video_keyframe(t, idr, now)?;
+                    Ok(update)
+                }
+                _ => Ok(Update::default()),
+            },
+            b"av01" => match packet_type {
+                0 => {
+                    let _ = self.timeline(ms);
+                    if let Some(cfg) = Av1Config::from_av1c(after_hdr) {
+                        self.es.set_video_config(VideoConfig::Av1(cfg));
+                    }
+                    Ok(Update::default())
+                }
+                // Enhanced RTMP AV1 carries no 3-byte CTS even for PacketType 1.
+                1 | 3 => {
+                    let t = self.timeline(ms) * 90;
+                    self.abandon_rounded_lead();
+                    let au = codec::av1_access_unit(after_hdr, self.es.av1_seq());
+                    let idr = au.keyframe;
+                    let update = self.es.av1_video(t, t, au, now)?;
+                    self.after_video_keyframe(t, idr, now)?;
+                    Ok(update)
+                }
+                _ => Ok(Update::default()),
+            },
+            _ => Err(IngestError::UnsupportedVideo),
+        }
+    }
+
+    fn after_video_keyframe(
+        &mut self,
+        t: i64,
+        idr: bool,
+        now: SystemTime,
+    ) -> Result<(), IngestError> {
+        if idr
+            && !self.es.waiting_for_idr()
+            && let Some(muxer) = self.es.muxer_mut()
+        {
+            if let Some(&(last, _)) = self.lead.back() {
+                let step = muxer.audio().map(|config| {
+                    (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate.max(1))
+                });
+                if step.is_some_and(|ms| t.saturating_sub(last) == (i64::from(ms) + 1) * 90) {
+                    self.rounded_idr = Some((t, now));
+                } else {
+                    muxer.prepend_startup_audio(t, &mut self.lead, now)?;
+                    self.lead.clear();
+                }
+            }
+            // Audio can also arrive between the IDR and its successor.
+            muxer.prepare_startup_audio(now);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn direct_payload(&mut self, tag: Cow<'_, [u8]>, idr: bool) -> Bytes {
+        self.direct_payload_at(tag, 5, idr)
+    }
+
+    // Called only after validating the FLV header prefix. Avoid pinning unused
+    // capacity supplied by an arbitrary caller.
+    fn direct_payload_at(&mut self, tag: Cow<'_, [u8]>, header_len: usize, idr: bool) -> Bytes {
         let tag = match tag {
             Cow::Owned(data) if data.capacity() == data.len() => {
                 // Advance the sole handle. Slicing it would briefly share
                 // ownership and allocate a reference count for every tag.
                 let mut payload = Bytes::from(data);
-                payload.advance(5);
+                payload.advance(header_len);
                 return payload;
             }
             other => other,
         };
-        let body = &tag[5..];
+        let body = &tag[header_len..];
         // Borrowed keyframes exceed the small packet buffers. Keep one
         // bounded workspace and rewind only after the last alias is gone.
         if idr && (16 * 1024 + 1..=128 * 1024).contains(&body.len()) {
@@ -336,7 +491,8 @@ impl FlvIngest {
         Some(delta)
     }
 
-    /// AAC media with explicit caller wall time and playlist/recording updates.
+    /// AAC or Enhanced RTMP Opus/AAC media with explicit caller wall time and
+    /// playlist/recording updates.
     pub fn audio_at(
         &mut self,
         ms: u32,
@@ -346,12 +502,68 @@ impl FlvIngest {
         if self.es.declared_tracks() == Some(TrackSet::VideoOnly) {
             return Err(IngestError::TrackConflict);
         }
+        let Some(&head) = tag.first() else {
+            return Ok(Update::default());
+        };
+        if head >> 4 == SOUND_EX_HEADER {
+            return self.ex_audio_at(ms, tag, now);
+        }
         let [head, packet_type, body @ ..] = tag else {
             return Ok(Update::default());
         };
         if head >> 4 != SOUND_AAC {
             return Ok(Update::default());
         }
+        self.handle_aac_audio(ms, *packet_type, body, now)
+    }
+
+    fn ex_audio_at(&mut self, ms: u32, tag: &[u8], now: SystemTime) -> Result<Update, IngestError> {
+        let Some((hdr, body)) = tag.split_first_chunk::<5>() else {
+            return Ok(Update::default());
+        };
+        let packet_type = hdr[0] & 0x0f;
+        match &hdr[1..5] {
+            b"mp4a" => self.handle_aac_audio(ms, packet_type, body, now),
+            b"Opus" => match packet_type {
+                0 => {
+                    let head = crate::bitstream_kit::opus::parse_opus_head(body)
+                        .map_err(|_| IngestError::InvalidAudio)?;
+                    let cfg = OpusConfig::new(head.channels).ok_or(IngestError::InvalidAudio)?;
+                    self.audio_codec = FlvAudioCodec::Opus;
+                    self.offered = None;
+                    self.lead.clear();
+                    self.rounded_idr = None;
+                    self.es.opus_head_config(cfg)?;
+                    self.es.set_expect_audio(true);
+                    Ok(Update::default())
+                }
+                1 if !body.is_empty() => {
+                    if self.audio_codec != FlvAudioCodec::Opus
+                        && self.es.known_audio_config().is_none()
+                    {
+                        self.audio_codec = FlvAudioCodec::Opus;
+                        self.offered = None;
+                    }
+                    let t = self
+                        .timeline(ms)
+                        .checked_mul(90)
+                        .ok_or(IngestError::InvalidTimestamp)?;
+                    self.es.opus_at(t, body, now)
+                }
+                2 | 4 => Ok(Update::default()),
+                _ => Ok(Update::default()),
+            },
+            _ => Ok(Update::default()),
+        }
+    }
+
+    fn handle_aac_audio(
+        &mut self,
+        ms: u32,
+        packet_type: u8,
+        body: &[u8],
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
         match packet_type {
             0 => {
                 if let Some(config) = AacConfig::from_audio_specific_config(body) {
@@ -391,6 +603,13 @@ impl FlvIngest {
     /// Only AAC is used; anything else is ignored. This pre-release
     /// entry point now returns resource refusal; callers must handle it.
     pub fn audio(&mut self, ms: u32, tag: &[u8]) -> Result<(), IngestError> {
+        let Some(&head) = tag.first() else {
+            return Ok(());
+        };
+        if head >> 4 == SOUND_EX_HEADER {
+            let _ = self.ex_audio_at(ms, tag, SystemTime::UNIX_EPOCH)?;
+            return Ok(());
+        }
         let [head, packet_type, body @ ..] = tag else {
             return Ok(());
         };

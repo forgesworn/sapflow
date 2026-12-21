@@ -11,6 +11,8 @@ mod http_lite;
 #[cfg(test)]
 mod log_capture;
 mod media_body;
+#[cfg(test)]
+mod modern_end_to_end_tests;
 mod own_http;
 mod publish;
 mod publish_auth;
