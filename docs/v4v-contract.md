@@ -55,6 +55,41 @@ content-type: application/json
   `PREDEFINED:402` (throttled, by sapflow or the app, or a limit on
   publishers or memory) or `PREDEFINED:503` (the app did not answer usably).
   RTMP refusals are `NetStream.Publish.Denied`.
+- After authorising and admitting an RTMP publisher, sapflow may return
+  `Started publishing. SF1:<epoch>:<count>` as the `description` of
+  `NetStream.Publish.Start`. The opaque epoch is 16 fresh random bytes as
+  32 lowercase hex digits per live stream. It survives a reconnect within
+  grace, including a change between A/V and audio only. Expiry, a fresh
+  stream, server restart, protocol change, revocation or changed app
+  admission starts a new epoch at zero. The unsigned
+  decimal 64-bit count acknowledges complete, nonempty raw AAC tags
+  sealed into media parts before this connection. It excludes codec
+  headers, provisional pre-keyframe audio and partial messages. If a
+  hole makes the acknowledged prefix ambiguous, the hint is suppressed.
+  This confirms packaging only. Acknowledged packets may still be lost
+  before recording or delivery. The epoch conveys no publishing authority.
+  A publisher must treat a missing or malformed hint, a changed epoch or
+  a count outside its own retained range as unknown continuation.
+- A boolean `sf1Close` set to true alongside the SF1 description advertises
+  a final count on a clean publisher close. After sending the matching
+  close command, keep reading until the reply or the closing deadline.
+  A partial interleaved message, invalid media or a transport cut cannot
+  earn a clean close. With older SF1 origins the absence of this field
+  means ordinary closes have no promised receipt.
+- For a negotiated close or graceful server shutdown, the currently
+  admitted publisher may receive a final `onStatus` on its message stream, with
+  level `status`, code `NetStream.Publish.Notify` and description
+  `Stopped publishing. SF1:<epoch>:<count>`. The server seals its last AAC
+  part first. The cumulative count includes the terminal drain and
+  excludes partial tags and bytes still in flight. It has the same
+  packaging-only meaning as the start count. A server shutdown during
+  a live recording still leaves that recording incomplete. Replaced and revoked owners receive no final count.
+  Delivery is best effort within the stop deadline. The server sends FIN
+  and briefly drains input without ingesting it. A publisher should close
+  promptly and trust a final count only for its own matching stream and
+  epoch within its known sent range. A missing receipt leaves the final
+  prefix unknown. The next server starts a fresh epoch and retains no
+  continuation state.
 - A stage that admits can still be refused after the app's answer, by
   sapflow's own limits. That includes a new stage when sapflow's media
   memory would be too full for it (the streams' expected windows at 80% of
@@ -278,10 +313,12 @@ muxer covered by holding the picture requires no timeline correction.
 
 Entries are in ascending order and limited to 32. An unknown entry also
 covers any suffix the writer could not track within that limit. The outbox
-preserves the timeline when resending a finished recording. A crash before
-finalisation can still leave playable fragments, whose gap map cannot be
-recovered from their output timestamps alone. An absent field means there is
-no timeline report.
+preserves the timeline when resending a finished recording. An interrupted
+recording can carry the map through its last verified checkpoint. If further
+whole fragments survive, a final `skippedMs: null` marks the start of the
+unverified remainder. At the 32-entry limit the last entry becomes unknown.
+An absent field means there is no timeline report. The output timestamps
+alone cannot establish source continuity.
 
 v4v reads `health.bitrateKbps` (Studio's bitrate and its lagging and
 unstable thresholds) and leaves the stage's status alone for an event name
@@ -331,6 +368,11 @@ stream at once, with no grace:
 
 With recording off, no `recordSegmentComplete` follows.
 
+A final RTMP receipt shares the shutdown deadline. The server allows at
+most 350 ms for all publishers together. Each socket gets up to 250 ms
+for the status, FIN and draining at most 1 MiB of trailing input. The
+recording writers and callbacks continue in parallel.
+
 sapflow waits up to 7.5 s for its files and callbacks, then exits, inside
 Docker's default 10 s stop timeout. A file still being written or a callback
 still unanswered by then (one being retried while v4v is down, say, or a
@@ -368,6 +410,20 @@ while encoders connect:
   whole fragment is not reported.
 - A file that has gone, or is older than `SAPFLOW_RECORD_DELETE_AFTER`, is
   not reported, and what it owed is forgotten.
+
+After the first gap is inside a whole fragment, the recording worker flushes
+and syncs the MP4 before atomically replacing its open outbox entry. It
+coalesces changes and retries at least two seconds apart. With no further
+cuts it refreshes the checkpoint on the next part after 30 seconds. Files
+without gaps have no extra syncs. Each file still uses one private entry of
+at most 8 KiB. Finalisation replaces the checkpoint with the finished result.
+
+Recovery checks that the opened recording still has the same device and
+inode, and that the saved byte boundary, fragment count and media duration
+agree with the whole MP4 fragments there. A mismatch, including a restored
+copy with a different file identity, omits the map. The duration continues
+to include every whole fragment. The checkpoint contains no media, and its
+file identity and byte count stay private to the outbox.
 
 Each owed callback is stored with a format version. Entries with a gap map
 use version 2 and entries without one use version 1. Version 2 can add fields
@@ -473,6 +529,14 @@ reason, so the file before such a stretch can read another code (say
 `incomplete`. A resumed file can also lack its own epoch's first seconds,
 when the roll came back after those parts had left retention; its reason
 is still `epoch-rate`.
+
+Taking over a quiet RTMP publisher that has yet to close cleanly marks
+the recording incomplete with `end-of-input-loss` unless a prior reason
+applies. Its sealed AAC count can still be exact. A rejected batch may
+already have started a new codec epoch. In that case the writer keeps
+the old file separate and continues under the new initialisation, with
+the ingest failure reflected in recording state.
+
 Receivers must handle unknown future reason codes without rendering untrusted
 provider text. Failed or unsynchronised files still produce no completion. Do not infer an old file's topology from the latest live
 session, and do not equate a finalised epoch file with a complete-show replay.

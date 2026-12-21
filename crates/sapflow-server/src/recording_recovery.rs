@@ -34,6 +34,8 @@
 //!   file ([`sapflow_hls::fmp4::recorded_prefix`]). The file is never
 //!   rewritten, truncated or copied: players stop at its partial last
 //!   fragment, if it has one. A file with no whole fragment is not reported.
+//!   A checkpoint can supply the gaps through a validated synced prefix.
+//!   Any later whole fragments have an unknown source clock.
 //! - An entry whose recording has gone, or is older than
 //!   `SAPFLOW_RECORD_DELETE_AFTER`, is removed and not sent. One that cannot
 //!   be read is left alone, with a warning, until expiry removes it.
@@ -43,16 +45,18 @@
 //! is opened without following a symbolic link at its end.
 
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use sapflow_core::{RecordingTracks, StreamPath};
+use sapflow_hls::fmp4::{RecordedPrefix, recorded_prefix};
 use tokio::time::Instant;
 
 use crate::callback::{Callbacks, Delivery, completion_body};
-use crate::recorder::{IncompleteReason, duration_ms};
-use crate::recording_outbox::{Outbox, OutboxEntry, ReadError};
+use crate::recorder::{IncompleteReason, duration_ms, remember_gap};
+use crate::recording_outbox::{Entry, Outbox, OutboxEntry, ReadError, RecordingGap};
 
 /// The least time between two recovered callbacks.
 pub const INTERVAL: Duration = Duration::from_secs(1);
@@ -151,7 +155,7 @@ enum Prepared {
     Send {
         path: StreamPath,
         body: Bytes,
-        entry: crate::recording_outbox::Entry,
+        entry: Box<Entry>,
         interrupted: bool,
     },
     Drop {
@@ -308,7 +312,7 @@ async fn send_one(
             body,
             entry,
             interrupted,
-        } => (path, body, entry, interrupted),
+        } => (path, body, *entry, interrupted),
     };
     let next = Instant::now() + interval;
     let file = entry.file.clone();
@@ -331,6 +335,43 @@ async fn send_one(
         Delivery::Failed => Sent::Failed,
         Delivery::Unreachable => Sent::Unreachable,
     }
+}
+
+/// An older checkpoint remains useful when more whole fragments survived.
+/// Check its exact boundary with the same bounded header scan. Never extend
+/// a known source clock into the suffix, nor guess from a partial fragment.
+fn interrupted_gaps(
+    entry: &Entry,
+    recording: &mut std::fs::File,
+    meta: &std::fs::Metadata,
+    prefix: RecordedPrefix,
+) -> std::io::Result<Vec<RecordingGap>> {
+    let Some(saved) = entry.timeline_checkpoint.as_deref() else {
+        return Ok(Vec::new());
+    };
+    if saved.device != meta.dev()
+        || saved.inode != meta.ino()
+        || saved.bytes > prefix.bytes
+        || saved.fragments > prefix.fragments
+    {
+        return Ok(Vec::new());
+    }
+    let covered = if saved.bytes == prefix.bytes {
+        prefix
+    } else {
+        recorded_prefix(recording, saved.bytes, entry.audio_rate)?
+    };
+    if covered.bytes != saved.bytes
+        || covered.fragments != saved.fragments
+        || duration_ms(covered.media_end) != saved.duration_ms
+    {
+        return Ok(Vec::new());
+    }
+    let mut gaps = saved.recording_gaps.clone();
+    if saved.duration_ms < duration_ms(prefix.media_end) {
+        remember_gap(&mut gaps, RecordingGap::bounded(saved.duration_ms, None));
+    }
+    Ok(gaps)
 }
 
 fn prepare(
@@ -395,18 +436,16 @@ fn prepare(
         return drop("recording expired");
     }
     let interrupted = entry.finished.is_none();
-    let (complete, reason, duration) = match &entry.finished {
+    let recovered;
+    let (complete, reason, duration, gaps) = match &entry.finished {
         Some(finished) => (
             finished.complete,
             finished.reason.clone(),
             finished.duration_ms,
+            &finished.recording_gaps,
         ),
         None => {
-            let prefix = match sapflow_hls::fmp4::recorded_prefix(
-                &mut recording,
-                meta.len(),
-                entry.audio_rate,
-            ) {
+            let prefix = match recorded_prefix(&mut recording, meta.len(), entry.audio_rate) {
                 Ok(prefix) => prefix,
                 Err(_) => {
                     return Prepared::Leave {
@@ -417,10 +456,19 @@ fn prepare(
             if prefix.fragments == 0 {
                 return drop("nothing decodable");
             }
+            recovered = match interrupted_gaps(&entry, &mut recording, &meta, prefix) {
+                Ok(gaps) => gaps,
+                Err(_) => {
+                    return Prepared::Leave {
+                        why: "recording cannot be read",
+                    };
+                }
+            };
             (
                 false,
                 Some(IncompleteReason::ServerInterrupted.as_str().to_owned()),
                 duration_ms(prefix.media_end),
+                &recovered,
             )
         }
     };
@@ -432,10 +480,7 @@ fn prepare(
         entry.scoped.as_ref(),
         complete,
         reason.as_deref(),
-        entry
-            .finished
-            .as_ref()
-            .map_or(&[], |finished| finished.recording_gaps.as_slice()),
+        gaps,
     ) else {
         return Prepared::Leave {
             why: "callback body refused",
@@ -444,7 +489,7 @@ fn prepare(
     Prepared::Send {
         path,
         body,
-        entry,
+        entry: Box::new(entry),
         interrupted,
     }
 }

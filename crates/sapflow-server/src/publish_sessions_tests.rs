@@ -1,5 +1,5 @@
 //! Integration of the real durable store, authority and runtime lease gate.
-//! All credentials are synthetic; these tests create no media or sockets.
+//! All credentials and media fixtures are synthetic.
 
 use super::*;
 use crate::stream::{Claim, SourceKind};
@@ -546,6 +546,7 @@ async fn old_lease_and_delayed_registry_cleanup_cannot_touch_replacement_epoch_o
         .expect("second claim");
     assert!(resumed_generation > generation);
     assert!(!registry.terminate(&stream, generation));
+    assert!(!registry.interrupt_scoped(&stream, generation));
     first.released(false);
     first.protocol_stopped();
     assert!(matches!(first.with_open(|| ()), Err(Error::Denied)));
@@ -584,6 +585,7 @@ async fn old_lease_and_delayed_registry_cleanup_cannot_touch_replacement_epoch_o
         .expect("third claim");
     assert!(!Arc::ptr_eq(&stream, &replacement));
     assert!(!registry.terminate(&stream, resumed_generation));
+    assert!(!registry.interrupt_scoped(&stream, resumed_generation));
     assert!(matches!(
         manager.revoke(SID, revoke(SID, 1, 99)).await,
         Err(Error::Conflict)
@@ -1082,9 +1084,236 @@ async fn fresh_publication_request(
 }
 
 #[tokio::test]
+async fn an_unbound_reconnect_cannot_hide_a_held_recording_from_the_control_gate() {
+    use crate::publish::terminal_tests::recording_samples;
+    const MEDIA: &[u8] = include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts");
+    for cut in ["revoke", "expire", "failed", "replace", "abandoned"] {
+        let scratch = Scratch::new();
+        let manager = scratch.open(true).await;
+        let expires = prepare(&manager).await;
+        let (mut app, mut callbacks) = fresh_media_app(&manager);
+        let config = &mut Arc::get_mut(&mut app).expect("sole fixture").config;
+        config.recordings = Some(scratch.0.join("recordings"));
+        config.record_min_free = 0;
+        let mut old = fresh_publication(&app).await;
+        feed_generated(&mut old, MEDIA);
+        let lease = old.scoped_lease().expect("original lease");
+        let held = old.stream.clone();
+        let prefix = held.lock().prefix.clone();
+        old.end();
+        lease.protocol_stopped();
+        assert_eq!(manager.status(SID).await.expect("held").state, "held");
+
+        // Simulate a lost admission result, then another admission between
+        // durable reservation and claim_scoped. Neither has a registry claim.
+        drop(manager.admit(&request(SID)).await.expect("lost admission"));
+        let pending = manager
+            .admit(&attempt_request("0123456789abcdef0123456789abcdef"))
+            .await
+            .expect("pending claim");
+        let status = manager.status(SID).await.expect("not bound yet");
+        assert_eq!(status.connection_epoch, 3);
+        assert!(status.connection_attempt_id.is_none() && status.fresh_media.is_none());
+        assert!(app.streams.get(EVENT).is_some());
+        let pending = (cut != "abandoned").then_some(pending);
+        match cut {
+            "revoke" => {
+                manager
+                    .revoke(SID, revoke(SID, 1, 2))
+                    .await
+                    .expect("revoke");
+            }
+            "expire" => {
+                manager
+                    .0
+                    .clock
+                    .forced_now
+                    .store(expires + 1, Ordering::Release);
+                manager.expire().await.expect("expire");
+            }
+            "failed" => manager.poison(),
+            _ => {
+                manager
+                    .put(NEXT_SID, put(NEXT_SID, 2, 1, expires), MAX_BPS)
+                    .await
+                    .expect("new event generation");
+            }
+        }
+        assert!(app.streams.get(EVENT).is_none(), "{cut}");
+        assert!(held.lock().closed, "{cut}");
+        let replace = matches!(cut, "replace" | "abandoned");
+        if replace {
+            let mut next = fresh_publication_request(&app, &request(NEXT_SID)).await;
+            assert!(!Arc::ptr_eq(&next.stream, &held));
+            assert_ne!(next.stream.lock().prefix, prefix);
+            assert!(next.stream.lock().media.is_none());
+            if let Some(pending) = pending {
+                assert!(matches!(pending.with_open(|| ()), Err(Error::Denied)));
+                pending.released(false);
+                pending.protocol_stopped();
+            }
+            assert!(matches!(lease.with_open(|| ()), Err(Error::Denied)));
+            feed_generated(&mut next, MEDIA);
+            assert_eq!(
+                manager.status(NEXT_SID).await.expect("replacement").state,
+                "live"
+            );
+            manager
+                .revoke(NEXT_SID, revoke(NEXT_SID, 2, 2))
+                .await
+                .expect("stop replacement");
+            next.end();
+        }
+        let mut files = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while files.len() < 1 + usize::from(replace) {
+                let item = callbacks.recv().await.expect("completion");
+                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+                if body["event"] == "recordSegmentComplete" {
+                    files.push(body);
+                }
+            }
+        })
+        .await
+        .expect("held writer closed");
+        files.sort_by_key(|body| body["eventGeneration"].as_u64());
+        assert_eq!(files[0]["sessionId"], SID);
+        assert_eq!(files[0]["connectionEpoch"], 1);
+        assert!(recording_samples(&files[0]) > 0);
+        if replace {
+            assert_eq!(files[1]["sessionId"], NEXT_SID);
+            assert_ne!(files[1]["recordingId"], files[0]["recordingId"]);
+            assert_eq!(recording_samples(&files[1]), recording_samples(&files[0]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gate_or_store_failure_interrupts_both_live_recordings_before_cancellation() {
+    use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
+    const SECOND: &str = "event-other-stage";
+    const MEDIA: &[u8] = include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts");
+    for store_failure in [false, true] {
+        let scratch = Scratch::new();
+        let manager = scratch.open(true).await;
+        let expires = prepare(&manager).await;
+        let mut other = put(NEXT_SID, 1, 1, expires);
+        other.event_id = SECOND.into();
+        other.stream_path = format!("live/{SECOND}");
+        other.idempotency_key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into();
+        manager
+            .put(NEXT_SID, other, MAX_BPS)
+            .await
+            .expect("second stage");
+        let request = PublishRequest::parse_srt_stream_id(&format!(
+            "publish:live/{SECOND}:{NEXT_SID}:{PASSWORD}"
+        ))
+        .expect("second publisher");
+        let (mut app, mut callbacks) = fresh_media_app(&manager);
+        let config = &mut Arc::get_mut(&mut app).expect("sole fixture").config;
+        config.recordings = Some(scratch.0.join("recordings"));
+        config.record_min_free = 0;
+        let mut a = fresh_publication(&app).await;
+        let mut b = fresh_publication_request(&app, &request).await;
+        feed_generated(&mut a, MEDIA);
+        feed_generated(&mut b, MEDIA);
+        assert_eq!(fresh_events(&mut callbacks), ["publish", "publish"]);
+        if store_failure {
+            // The final AAC alone will roll B to a second file at the
+            // control cut. Both open epochs must report the interruption.
+            let lease = b.scoped_lease().expect("first connection");
+            b.end();
+            lease.protocol_stopped();
+            assert_eq!(fresh_events(&mut callbacks), ["unpublish"]);
+            b = fresh_publication_request(&app, &request).await;
+            feed_generated(&mut b, &one(ADTS44));
+        }
+        let first = a.scoped_lease().expect("first lease");
+        let second = b.scoped_lease().expect("other lease");
+        let cancel_a = first.cancellation();
+        let cancel_b = second.cancellation();
+        if store_failure {
+            fs::write(scratch.config().store, b"corrupt metadata").expect("inject fault");
+            assert!(matches!(
+                manager
+                    .put(SID, put(SID, 1, 2, expires + 10_000), MAX_BPS)
+                    .await,
+                Err(Error::Unavailable)
+            ));
+        } else {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = a.push(|_, _| panic!("synthetic failure inside a scoped ingest"));
+            }));
+            assert!(panic.is_err());
+        }
+        // No intervening gate read, push or lease release should be needed
+        // for a quiet publisher to learn of the failure.
+        assert!(*cancel_a.borrow() && *cancel_b.borrow());
+        assert!(app.streams.get(EVENT).is_none());
+        assert!(app.streams.get(SECOND).is_none());
+        assert!(b.push(|_, _| panic!("media after cutoff")).is_err());
+        assert!(matches!(manager.status(SID).await, Err(Error::Unavailable)));
+        a.end();
+        b.end();
+        first.protocol_stopped();
+        second.protocol_stopped();
+        let mut ids = Vec::new();
+        let files = if store_failure { 3 } else { 2 };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ids.len() < files {
+                let item = callbacks.recv().await.expect("completion");
+                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+                if body["event"] != "recordSegmentComplete" {
+                    assert_eq!(body["event"], "unpublish");
+                    continue;
+                }
+                assert_eq!(body["recordingState"], "incomplete");
+                assert_eq!(body["recordingReason"], "ingest-error");
+                let samples = recording_samples(&body);
+                assert!(samples > 0, "preserved a real accepted prefix");
+                if body["connectionEpoch"] == 2 {
+                    assert_eq!(samples, 1, "preserved terminal AAC");
+                }
+                ids.push((
+                    body["sessionId"].as_str().expect("scope").to_owned(),
+                    body["connectionEpoch"].as_u64().expect("epoch"),
+                ));
+            }
+        })
+        .await
+        .expect("writer completion");
+        ids.sort();
+        let mut expected = vec![(SID.to_owned(), 1), (NEXT_SID.to_owned(), 1)];
+        if store_failure {
+            expected.push((NEXT_SID.to_owned(), 2));
+        }
+        assert_eq!(ids, expected);
+    }
+}
+
+#[tokio::test]
 async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs_on_loss() {
     use crate::publish::terminal_tests::{ADTS44, one, recording_samples};
-    for truncated in [false, true] {
+    use crate::recorder::IncompleteReason::{
+        IngestDiscard, IngestError, IngestQueueFull, ListenerStopped, OverRate, Protocol,
+        StaleMedia, TransportDrop, TransportTimeout,
+    };
+    // A fault on connection 1 marks only its file. On connection 2
+    // it must also reach the file created by the terminal AAC packet.
+    for (truncated, fault) in [
+        (false, None),
+        (true, None),
+        (false, Some((1, TransportTimeout))),
+        (false, Some((2, TransportTimeout))),
+        (false, Some((2, TransportDrop))),
+        (false, Some((2, StaleMedia))),
+        (false, Some((2, ListenerStopped))),
+        (false, Some((2, IngestQueueFull))),
+        (false, Some((2, OverRate))),
+        (false, Some((2, Protocol))),
+        (false, Some((2, IngestDiscard))),
+        (false, Some((2, IngestError))),
+    ] {
         let scratch = Scratch::new();
         let manager = scratch.open(true).await;
         prepare(&manager).await;
@@ -1094,6 +1323,7 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         config.record_min_free = 0;
         let mut old = fresh_publication(&app).await;
         let old_lease = old.scoped_lease().expect("old scope");
+        let delayed_timeout = old.loss_notice();
         let first_epoch = manager
             .status(SID)
             .await
@@ -1103,6 +1333,9 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
             &mut old,
             include_bytes!("../../sapflow-hls/tests/fixtures/testsrc-3s.ts"),
         );
+        if let Some((_, reason)) = fault.filter(|(epoch, _)| *epoch == first_epoch) {
+            delayed_timeout.mark_incomplete(reason);
+        }
         old.end();
         old_lease.protocol_stopped();
         let mut next = fresh_publication(&app).await;
@@ -1118,6 +1351,23 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
             wire.extend(&one(ADTS44)[376..426]);
         }
         feed_generated(&mut next, &wire);
+        delayed_timeout.mark_incomplete(TransportTimeout);
+        if let Some((_, reason)) = fault.filter(|(epoch, _)| *epoch == second_epoch) {
+            if reason == IngestError {
+                // A fatal push can leave the final bounded AAC PES queued.
+                // Its format change will be reported only by finish().
+                assert!(matches!(
+                    next.push(|_, _| Err(sapflow_hls::IngestError::TrackConflict)),
+                    Err(crate::publish::PushError::Ingest(_))
+                ));
+            } else if reason == IngestDiscard {
+                // A mid-stream WHIP mark belongs to the current writer only.
+                next.loss_notice().mark_current_incomplete(reason);
+            } else {
+                next.loss_notice().mark_incomplete(reason);
+                next.loss_notice().mark_incomplete(ListenerStopped);
+            }
+        }
         assert!(
             manager
                 .status(SID)
@@ -1155,10 +1405,24 @@ async fn revoked_terminal_drain_uses_exact_successor_scope_and_marks_both_epochs
         for body in &recordings {
             assert_eq!(body["sessionId"], SID);
             assert_eq!(body["eventGeneration"], 1);
+            let affected = fault.filter(|(epoch, reason)| {
+                if *reason == IngestDiscard {
+                    body["connectionEpoch"] == first_epoch
+                } else {
+                    *epoch == second_epoch || Some(*epoch) == body["connectionEpoch"].as_u64()
+                }
+            });
             assert_eq!(
                 body["recordingState"],
-                if truncated { "incomplete" } else { "finalised" }
+                if truncated || affected.is_some() {
+                    "incomplete"
+                } else {
+                    "finalised"
+                }
             );
+            if let Some((_, reason)) = affected {
+                assert_eq!(body["recordingReason"], reason.as_str());
+            }
         }
         assert_ne!(recordings[0]["recordingId"], recordings[1]["recordingId"]);
         assert_eq!(
@@ -1797,6 +2061,101 @@ async fn active_attempt_echo_is_runtime_only_and_a_fresh_revision_cannot_restore
         .expect("authoritative refresh");
     assert_eq!(refreshed.state, "prepared");
     assert!(refreshed.connection_attempt_id.is_none() && refreshed.fresh_media.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keepalives_without_media_timeout_an_active_srt_recording() {
+    use crate::publish::terminal_tests::recording_samples;
+    use crate::srt_own::app_key_tests::{Encoder, key, origin};
+    use sapflow_srt::crypto::KeySize::Aes256;
+    let scratch = Scratch::new();
+    let manager = scratch.open(true).await;
+    prepare(&manager).await;
+    let (mut app, mut callbacks) = fresh_media_app(&manager);
+    let config = &mut Arc::get_mut(&mut app).expect("unshared app fixture").config;
+    config.control = Some(scratch.config());
+    config.recordings = Some(scratch.0.join("recordings"));
+    config.record_min_free = 0;
+    let (addr, server) = origin(&app);
+    let stream_id = format!("publish:live/{EVENT}:{SID}:{PASSWORD}");
+    let mut live = Encoder::call_as(addr, &stream_id, Some(key(TRANSPORT_SECRET, Aes256))).await;
+    assert!(live.connected, "{:?}", live.closed);
+    live.send_media().await;
+    live.pump(Duration::from_secs(1)).await;
+    assert_eq!(manager.status(SID).await.expect("streaming").state, "live");
+    live.pump(crate::srt::IDLE + Duration::from_secs(1)).await;
+    assert_eq!(
+        live.closed,
+        Some(sapflow_srt::CallerCloseReason::PeerClosed)
+    );
+    let receipt = manager.status(SID).await.expect("timeout");
+    assert_eq!((receipt.protocol, receipt.state), ("stopped", "held"));
+    manager.revoke(SID, revoke(SID, 1, 2)).await.expect("close");
+    let body = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let item = callbacks.recv().await.expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            if body["event"] == "recordSegmentComplete" {
+                break body;
+            }
+        }
+    })
+    .await
+    .expect("held writer closed");
+    server.abort();
+    let _ = server.await;
+    assert_eq!(body["recordingState"], "incomplete");
+    assert_eq!(body["recordingReason"], "srt-timeout");
+    assert!(recording_samples(&body) > 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_panic_and_idle_both_close_scoped_srt_without_another_media_packet() {
+    use crate::srt_own::app_key_tests::{Encoder, key, origin};
+    use sapflow_srt::crypto::KeySize::Aes256;
+    let scratch = Scratch::new();
+    let manager = scratch.open(true).await;
+    prepare(&manager).await;
+    let (mut app, _callbacks) = fresh_media_app(&manager);
+    let config = &mut Arc::get_mut(&mut app).expect("unshared app fixture").config;
+    config.control = Some(scratch.config());
+    config.recordings = Some(scratch.0.join("recordings"));
+    config.record_min_free = 0;
+    config.max_publishers = 1;
+    let (addr, server) = origin(&app);
+    let stream_id = format!("publish:live/{EVENT}:{SID}:{PASSWORD}");
+    let (fire, trigger) = tokio::sync::oneshot::channel();
+    crate::srt_own::PANIC_WORKER.set(Some(trigger));
+    let mut fault = Some(fire);
+
+    // Pump only keepalives. No Data event or peer shutdown can rescue a
+    // missed worker exit. Reconnecting also proves the sole slot was freed.
+    for epoch in 1..=2 {
+        let mut live =
+            Encoder::call_as(addr, &stream_id, Some(key(TRANSPORT_SECRET, Aes256))).await;
+        assert!(live.connected, "{:?}", live.closed);
+        assert_eq!(
+            manager.status(SID).await.expect("active").protocol,
+            "active"
+        );
+        if let Some(fire) = fault.take() {
+            live.pump(Duration::from_millis(1100)).await;
+            fire.send(()).expect("armed worker");
+            live.pump(Duration::from_secs(1)).await;
+        } else {
+            live.pump(crate::srt::IDLE + Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            live.closed,
+            Some(sapflow_srt::CallerCloseReason::PeerClosed)
+        );
+        let receipt = manager.status(SID).await.expect("stopped");
+        assert_eq!(receipt.connection_epoch, epoch);
+        assert_eq!((receipt.protocol, receipt.state), ("stopped", "prepared"));
+        assert!(app.streams.get(EVENT).is_none());
+    }
+    server.abort();
+    let _ = server.await;
 }
 
 /// The real SRT loop in scoped mode, with our encrypting caller. A caller

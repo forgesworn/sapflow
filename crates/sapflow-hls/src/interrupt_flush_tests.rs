@@ -316,6 +316,246 @@ fn aac_ingest() -> EsIngest {
     es
 }
 
+// The trun itself must meet the 85% floor, even if sound from the
+// preceding picture part plays across the start of this part.
+fn assert_real_aac_parts(m: &Muxer, rate: u32, first_sample: u64, expected_end: u64) {
+    let target = m.part_target().as_millis() as u64 * u64::from(rate);
+    let mut end = first_sample;
+    for entry in m.entries() {
+        let crate::muxer::Entry::Segment(segment) = entry else {
+            continue;
+        };
+        for (i, p) in segment.parts.iter().enumerate() {
+            let moof = Moof::decode(&mut p.data.as_ref()).expect("moof");
+            let Some(traf) = moof.traf.iter().find(|t| t.tfhd.track_id == AUDIO_TRACK) else {
+                continue;
+            };
+            assert_eq!(
+                traf.tfdt
+                    .as_ref()
+                    .expect("AAC clock")
+                    .base_media_decode_time,
+                end
+            );
+            let samples: u64 = traf
+                .trun
+                .iter()
+                .flat_map(|tr| tr.samples.iter())
+                .map(|s| u64::from(s.duration.expect("audio duration")))
+                .sum();
+            end += samples;
+            if m.part_tracks(p.id) != Some(TrackSet::AudioOnly) {
+                continue;
+            }
+            assert!(p.independent);
+            assert!(samples > 0 && samples * 1000 <= target);
+            if i + 1 < segment.parts.len() {
+                assert!(
+                    samples * 100_000 >= target * 85,
+                    "{rate} Hz, {} real samples below 85% of {:?}, advertised {:?}",
+                    samples,
+                    m.part_target(),
+                    p.duration
+                );
+            }
+        }
+    }
+    assert_eq!(end, expected_end);
+}
+
+// Every offset of the first AAC frame within its 1024-sample period,
+// including all phases reached by clocks starting together at zero.
+#[test]
+fn transport_phase_sweep_keeps_complete_audio_after_the_picture() {
+    for (fps, rate, index, part_ms, concert) in [
+        (60, 64_000, 2, 50, false),
+        (60, 32_000, 5, 85, false),
+        (50, 44_100, 4, 100, false),
+        (60, 44_100, 4, 100, false),
+        (60, 44_100, 4, 100, true),
+        (60, 48_000, 3, 100, false),
+        (30, 16_000, 8, 200, false),
+        (30, 16_000, 8, 200, true),
+        (30, 22_050, 7, 200, false),
+        (30, 24_000, 6, 200, false),
+        (30, 24_000, 6, 200, true),
+        (30, 44_100, 4, 200, false),
+        (30, 44_100, 4, 200, true),
+        (30, 48_000, 3, 200, false),
+        (30, 48_000, 3, 200, true),
+    ] {
+        let cfg = MuxerConfig {
+            part_min: Duration::from_millis(part_ms),
+            ..MuxerConfig::default()
+        };
+        let audio = AacConfig {
+            sample_rate: rate,
+            sample_rate_index: index,
+            ..crate::muxer::tests::aac()
+        };
+        for phase in 0..1024 {
+            let mut m = Muxer::new(cfg, crate::muxer::tests::video(), Some(audio));
+            if concert {
+                m.enable_concert_audio();
+            }
+            let mut i = 0;
+            let count = u64::from(rate) / 1024 + 24;
+            for k in 0..count {
+                let at = ((phase + k * 1024) * 90_000).div_ceil(u64::from(rate)) as i64;
+                while i < fps + 6 && i * 90_000 / fps <= at {
+                    let dts = i * 90_000 / fps;
+                    m.push_video(dts, dts, i % fps == 0, Bytes::from_static(b"v"), NOW)
+                        .expect("video frame");
+                    if i == 0 {
+                        m.prepare_startup_audio(NOW);
+                    }
+                    i += 1;
+                }
+                m.push_audio(at, Bytes::from_static(b"a"))
+                    .expect("AAC unit");
+                if concert && i == fps + 6 {
+                    m.hold_next_gap();
+                    m.advance_concert_audio().expect("live hold");
+                }
+            }
+            let mut watch = Watch::default();
+            watch.step(Some(&m));
+            m.hold_next_gap();
+            let update = m.interrupt(NOW);
+            assert_eq!(
+                (m.audio_units(), update.media_loss),
+                ((count, 0), false),
+                "{rate} Hz, {fps} fps, concert {concert}, phase {phase}"
+            );
+            watch.step(Some(&m));
+            assert_honest_parts(&m);
+            assert_real_aac_parts(&m, rate, phase, phase + count * 1024);
+            assert_runs_end_with_their_media(&m);
+        }
+    }
+}
+
+// The final picture part is too short to move its cut back to the AAC
+// boundary. The following independent parts must keep all received units.
+#[test]
+fn transport_straddler_keeps_the_audio_tail_and_recording_clock() {
+    for (fps, rate, index, pictures, count, missing) in [
+        (30, 16_000, 8, 36, 50, None),
+        (30, 22_050, 7, 42, 70, None),
+        (30, 24_000, 6, 36, 81, None),
+        (30, 48_000, 3, 36, 161, Some(57)),
+        (60, 48_000, 3, 132, 150, None),
+        (60, 44_100, 4, 84, 120, None),
+        (60, 44_100, 4, 102, 150, None),
+    ] {
+        let cfg = MuxerConfig {
+            part_min: Duration::from_millis(if fps == 60 { 100 } else { 200 }),
+            ..MuxerConfig::default()
+        };
+        let audio = AacConfig {
+            sample_rate: rate,
+            sample_rate_index: index,
+            ..crate::muxer::tests::aac()
+        };
+        for reconnect in [true, false] {
+            let mut m = Muxer::new(cfg, crate::muxer::tests::video(), Some(audio));
+            let mut expected = Vec::new();
+            let video = Bytes::from_static(b"v");
+            let stamp = |k: u64| (k * 1024 * 90_000).div_ceil(u64::from(rate)) as i64;
+            let mut i = 0;
+            for k in 0..count {
+                while i < pictures && i * 90_000 / fps <= stamp(k) {
+                    let at = i * 90_000 / fps;
+                    m.push_video(at, at, i % fps == 0, video.clone(), NOW)
+                        .expect("video frame");
+                    if i == 0 {
+                        m.prepare_startup_audio(NOW);
+                    }
+                    i += 1;
+                }
+                if Some(k) != missing {
+                    let bytes = k.to_be_bytes().to_vec();
+                    m.push_audio(stamp(k), Bytes::from(bytes.clone()))
+                        .expect("AAC unit");
+                    expected.push(bytes);
+                }
+            }
+            m.hold_next_gap();
+            let resume = if reconnect { 0 } else { 450_000 };
+            let update = if reconnect {
+                let up = m.interrupt(NOW);
+                m.push_video(0, 0, true, video.clone(), NOW)
+                    .expect("fresh IDR");
+                up
+            } else {
+                m.push_video(resume, resume, true, video.clone(), NOW)
+                    .expect("IDR after loss")
+            };
+            assert_eq!(
+                m.audio_units(),
+                (expected.len() as u64, 0),
+                "{rate} Hz, {fps} fps"
+            );
+            assert!(update.segment && !update.media_loss);
+            m.push_audio(resume, Bytes::from_static(b"new"))
+                .expect("new AAC");
+            assert!(!m.interrupt(NOW).media_loss);
+            expected.push(b"new".to_vec());
+            assert_eq!(track_samples(&m, AUDIO_TRACK), expected);
+            assert_honest_parts(&m);
+            assert_real_aac_parts(&m, rate, 0, (count + 1) * 1024);
+            assert_runs_end_with_their_media(&m);
+            playlist::RuleCheck::default()
+                .check(&playlist::media(&m, "p"))
+                .expect("valid held parts");
+
+            let mut origin = None;
+            let mut end = 0;
+            let mut played = 0;
+            let mut tails = 0;
+            let mut cuts = 0;
+            for p in parts(&m) {
+                played += ((p.duration.as_nanos() * 90_000 + 500_000_000) / 1_000_000_000) as u64;
+                let tail = m.part_tracks(p.id) == Some(TrackSet::AudioOnly);
+                if tail {
+                    assert!(p.independent);
+                    tails += 1;
+                }
+                if let Some(cut) = p.recording_cut {
+                    assert_eq!(cut.pts_90khz, stamp(count) as u64);
+                    assert_eq!(end, count * 1024);
+                    cuts += 1;
+                }
+                let (bytes, _) =
+                    crate::fmp4::rebase_part_for_file_timed(&p.data, Some(rate), &mut origin)
+                        .expect("recording fragment");
+                let moof = Moof::decode(&mut bytes.as_ref()).expect("recorded moof");
+                for track in moof.traf.iter().filter(|t| t.tfhd.track_id == AUDIO_TRACK) {
+                    assert_eq!(
+                        track
+                            .tfdt
+                            .as_ref()
+                            .expect("AAC base")
+                            .base_media_decode_time,
+                        end
+                    );
+                    for sample in track.trun.iter().flat_map(|r| r.samples.iter()) {
+                        end += u64::from(sample.duration.expect("sample duration"));
+                    }
+                }
+                if tail {
+                    // The first tail can begin with sound already
+                    // stored in the picture part. Its advertised end
+                    // must still coincide with its final AAC sample.
+                    assert_eq!(played, (end * 90_000).div_ceil(u64::from(rate)));
+                }
+            }
+            assert_eq!((cuts, end), (1, (count + 1) * 1024));
+            assert!(tails > 1);
+        }
+    }
+}
+
 /// The codec epoch change with the fixture in time order, then the end.
 #[test]
 fn an_epoch_change_keeps_every_video_and_aac_frame() {

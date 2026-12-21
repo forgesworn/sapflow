@@ -248,6 +248,113 @@ spent waiting. hls.js logs a change of discontinuity sequence and may jump
 forward to the live edge. A shorter stall (up to a second) shows as one
 frame held while audio plays on.
 
+## Concert audio over TS
+
+`SAPFLOW_TS_CONCERT_AUDIO=1` opts new mixed H.264/AAC programmes into
+a minimum four-second target duration. The default is off. The number of
+parts per segment can grow during a freeze. The part target still comes
+from the picture cadence and the playlist target stays fixed once
+published. A one-second GOP normally gives a two-second target. The
+four-second floor gives it room for three missed keyframes. Longer GOPs
+consume that allowance more quickly. A long initial segment can set a
+larger target.
+
+For a declared A/V programme the first complete AAC can arrive before
+a usable picture. After 160 ms of continuous audio, or earlier under
+byte pressure, the server can publish an AAC-only run. It can also
+recover complete audio from an interrupted, unpublished first GOP.
+Startup still has a one-second, 64-frame, 64 KiB AAC budget. Only the
+same connection, matching AAC configuration and adjacent timestamps
+can release queued sound from before a transport gap. An explicit TS
+clock cut revokes this permission. No picture is fabricated. If video
+arrives during the audio run, the provisional master bitrate includes
+video measured over intervals of at least half a second. Only a valid
+IDR and parameter sets can restart the picture.
+
+After startup the last picture can be held. AAC keeps advancing in
+independent parts under the same initialisation while waiting for an
+IDR. Part metadata describes the tracks actually present. The next IDR
+normally starts a new segment on the existing clock. The live hold
+leaves two AAC frames for interleaving, about 43 ms at 48 kHz. An IDR
+up to one second behind already sealed sound is skipped. Video can
+therefore wait another GOP while the audio clock keeps moving. If the IDR arrives
+ahead of the audio during the hold, the bounded startup queue can keep
+the picture for up to one second of media while the audio catches up.
+Video that exceeds the queue or crosses into another audio epoch may
+need a fresh IDR. At low AAC sample rates the part target can increase
+to fit a whole AAC frame with 2 ms of timestamp jitter.
+
+When a hold would exceed the segment limit, or the AAC clock breaks
+during the hold, the server can switch to a separate AAC run if whole samples fit the
+inherited part timing. Each change of tracks opens a new immutable HLS
+initialisation, a discontinuity and a separate recording file. An
+extended outage may therefore produce A/V, audio-only, then A/V files.
+Retain all files and use a player that handles track changes.
+
+During a separate audio-only run, the server keeps a bounded 160 ms lookahead
+to associate interleaved AAC with a returning picture. If a second
+mid-show fallback occurs within two minutes, the server waits for ten
+seconds without a transport or audio gap before trying video again.
+Repeated loss can therefore leave the programme in audio-only mode.
+When recording is enabled the server also checks the actual roll budget
+before restoring video. A fallback consumes its roll before a further
+return can be approved, even for back-to-back packets from the encoder.
+It needs credit for the return and, for a burst
+of two or more, another fallback. Refill requires elapsed media and
+wall time. The default burst is eight rolls with one regained per minute.
+This check preserves the configured limits. It cannot recover an
+already interrupted recording.
+
+A longer target can increase whole-segment latency and the bytes needed
+in the live window and retention pool. Byte and admission caps still
+apply. Test the player and budget at the intended bitrate. Neither mode
+recreates missing audio. Damaged audio, a large clock jump, a format
+change, incompatible part timing or an exhausted quota can still
+shorten the recording. Transport loss is reported even when all audio
+survives. Before first publication a displacement warning gives the
+complete AAC count, payload bytes and inclusive source PTS bounds in
+unwrapped 90 kHz ticks. The bounds can cover multiple gaps. They are
+not a repair recipe. Preserve the local master.
+
+Use one-second encoder keyframes for the following qualification profile.
+From a release build of `sapflow` and `srt-loss-proxy`, run these loopback
+checks with Python 3, FFmpeg including libx264, ffprobe and
+`srt-live-transmit`. The optional `--apple` check also requires macOS and
+the Swift compiler. Use separate free port ranges for concurrent checks.
+
+```sh
+python3 scripts/qualify-srt-audio.py --seconds 8 --case clean tail follow
+python3 scripts/qualify-srt-audio.py --concert --apple --seconds 8 --case music startup stall ending
+python3 scripts/qualify-srt-audio.py --concert --apple --player-h2 --seconds 15 --case startup late overflow capacity --stereo-kbps 192
+python3 scripts/qualify-srt-audio.py --concert --apple --player-h2 --seconds 60 --case series
+python3 scripts/qualify-srt-audio.py --concert --seconds 30 --case random libsrt
+```
+
+The generated stereo chirps identify each AAC payload in order. The
+series loses one IDR, then two consecutive IDRs, at 192 kbit/s AAC.
+The overflow and late cases damage five initial or mid-show IDRs.
+The capacity case repeats the mid-show loss with a two-roll burst and
+five-second refill. It requires continuous audio while the next video
+epoch waits for recording credit.
+The random test is diagnostic because retransmission timing and actual
+wire loss can differ between runs. The tail control loses the final
+SRT data packet, which can escape loss detection until another data
+packet follows. The follow case supplies a null TS datagram for this test.
+
+The Apple check fetches the held playlist, rejoins its actual fMP4
+fragments, compares their AAC payloads to the recording and decodes the
+result with AVAssetReader and FFmpeg. It estimates any leading trim on
+each channel independently. Compare the measured offsets with the intact
+control before interpreting a decoded PCM count difference as packet loss.
+The first playlist time measures server availability with 100 ms sampling.
+The optional `--player-h2` check runs muted AVPlayer against the real
+loopback HTTP/2 playlist. It requires Caddy, Apple silicon and an iOS 26
+simulator runtime. A disposable device set trusts an ephemeral test CA
+inside that simulator only. The script deletes and verifies removal of
+the simulator on exit. Playback checks measure sustained media-clock
+progress. Physical playback, audible continuity and glass-to-glass
+latency need separate tests.
+
 ## mediamtx behaviour worth not copying
 
 - **Per-viewer sessions.** Each viewer gets a session, a cookie-check 302

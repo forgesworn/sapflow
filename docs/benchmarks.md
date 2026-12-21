@@ -4,7 +4,7 @@ M4 in `GOALS.md`. Same machine, same encoder input, same simulated viewers.
 Reproduce with `scripts/bench.sh sapflow` and
 `MEDIAMTX=<path> scripts/bench.sh mediamtx`.
 
-For the newer native-branch HTTP worker screening, see
+For the native-branch HTTP worker screening, see
 [23 October M4 results](performance-results-2026-10-23.md).  It retains full
 scalar receipts and records the client ramp-window limitation.
 
@@ -2024,3 +2024,32 @@ keyframe time fell in five pairs. Scheduling, allocator state and cache reuse
 can affect these figures. They describe a local library workload. Server
 capacity, live latency, retained playlist memory and rankings against other
 engines require separate measurements.
+
+## Concert listeners
+
+Run `cargo build --release --locked -p sapflow -p sapflow-bench` then
+`python3 -B scripts/caddy-listeners.py` with Caddy and FFmpeg on PATH.
+Use `--smoke` for a short three-listener check. Each listener waits for
+playlist updates and downloads the media. The harness checks HTTP results,
+advancing parts and the longest interval between advances including both
+edges of the measurement. It uses temporary TLS material on loopback.
+
+On 20 December 2026 the concert changes based on `bcc1085` ran on one
+Apple Silicon M4 host. A generated 720p30 RTMP source supplied H.264 at
+2.5 Mb/s and AAC at 128 kb/s. Native Caddy served HTTP/2 over TLS to
+the native clients. Each run had a ten-second ramp and a 60-second
+measurement. All requested listeners were active.
+
+| Listeners | Requests | Errors | Longest gap | Playlist p99 | Segment p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 180,000 | 0 | 229 ms | 21.0 ms | 11.1 ms |
+| 750 | 540,552 | 0 | 590 ms | 36.5 ms | 29.2 ms |
+
+The earlier 750-listener run with a 1024 idle upstream pool returned
+23,980 errors and 25 listeners exceeded five seconds without advancing.
+A listener can have a blocking playlist request and a part request in
+flight together. With the pool increased to 2048, two 750-listener runs
+completed with zero errors. The table reports the repeat run. The pool
+controls reuse, with no guarantee of a particular audience capacity.
+Recheck on the intended network and proxy with realistic bandwidth,
+decoding, concurrent shows and a full show duration.

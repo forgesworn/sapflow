@@ -17,7 +17,7 @@ use crate::publish_sessions::ScopedLease;
 #[cfg(test)]
 use crate::recorder::Recorder;
 use crate::recorder::{IncompleteReason, RecorderFactory};
-use crate::stream::{Claim, ClaimError, LiveStream, Retirement, Source, SourceKind};
+use crate::stream::{Claim, ClaimError, Claimed, LiveStream, Retirement, Source, SourceKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -124,7 +124,10 @@ pub struct Publication {
     app: Arc<App>,
     pub stream: Arc<LiveStream>,
     generation: u64,
+    initial_progress: Option<([u8; 16], u64)>,
+    advertised_progress: bool,
     published: bool,
+    retired: bool,
     connected: Instant,
     last_health: Instant,
     /// The muxer's part counter at the last health report, to tell a stream
@@ -150,12 +153,19 @@ pub struct PublicationLoss {
     scope: Option<ScopedLease>,
 }
 impl PublicationLoss {
+    /// A terminal fault also applies to any codec change still queued.
     pub fn mark_incomplete(&self, reason: IncompleteReason) {
-        let mark = || {
-            self.stream
-                .session()
-                .mark_recording_incomplete(self.generation, reason)
-        };
+        self.with_session(|session| session.transport_loss(self.generation, reason));
+    }
+
+    /// An in-band loss is ordered with the media. Later epochs on a
+    /// continuing connection need not inherit this recording's damage.
+    pub fn mark_current_incomplete(&self, reason: IncompleteReason) {
+        self.with_session(|session| session.mark_recording_incomplete(self.generation, reason));
+    }
+
+    fn with_session(&self, action: impl FnOnce(&mut crate::stream::Session)) {
+        let mark = || action(&mut self.stream.session());
         if let Some(scope) = &self.scope {
             // Revoke/end and this notice share gate -> session lock order.
             // Authority cutoff itself is not evidence of a missing sample.
@@ -606,9 +616,14 @@ impl Publication {
         };
         let recorder_factory = Self::recorder_factory(app, &req.path, &callbacks);
         let mut recording = false;
-        let (stream, generation, claim) = app
+        let Claimed {
+            stream,
+            generation,
+            claim,
+            initial_progress,
+        } = app
             .streams
-            .claim_configured(
+            .claim_with_progress(
                 &req.path,
                 cfg,
                 kind,
@@ -651,10 +666,13 @@ impl Publication {
             app: app.clone(),
             stream,
             generation,
+            initial_progress,
+            advertised_progress: false,
             published: false,
             connected: now,
             last_health: now,
             health_progress: None,
+            retired: false,
             transport_dropped: None,
             rate: RateCap::new(max_bps, Duration::from_secs(5)),
             scope,
@@ -756,6 +774,27 @@ impl Publication {
         }
     }
 
+    /// Advertise the starting point captured at admission. Looking up the
+    /// live generation here could lose the offer during a concurrent stop.
+    pub(crate) fn advertise_rtmp(&mut self) -> Option<([u8; 16], u64)> {
+        self.advertised_progress = self.initial_progress.is_some();
+        self.initial_progress
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rtmp_progress(&self) -> Option<([u8; 16], u64)> {
+        self.stream.session().rtmp_progress(self.generation)
+    }
+
+    /// The generation may change as soon as retirement releases the
+    /// registry lock. Only return the receipt captured during that drain.
+    pub(crate) fn end_rtmp(mut self, client_finished: bool) -> Option<([u8; 16], u64)> {
+        let (epoch, units) = self.retire(client_finished)?;
+        let (advertised, initial) = self.initial_progress?;
+        (self.advertised_progress && epoch == advertised && units >= initial)
+            .then_some((epoch, units))
+    }
+
     /// Feeds media. An error means the publisher should be dropped.
     pub fn push(
         &mut self,
@@ -773,9 +812,16 @@ impl Publication {
         }
     }
 
+    pub(crate) fn push_rtmp_audio(&mut self, timestamp: u32, data: &[u8]) -> Result<(), PushError> {
+        self.push(|src, now| match src {
+            Source::Flv(f) => f.audio_at(timestamp, data, now),
+            Source::Ts(_) | Source::Es(_) => Ok(Default::default()),
+        })
+    }
+
     /// Whether this connection still owns its stream.
     fn owns(&self, session: &crate::stream::Session) -> bool {
-        session.owns_connection(self.generation)
+        session.owns_connection(self.generation) && !self.stream.poisoned()
     }
 
     fn push_open(
@@ -796,9 +842,25 @@ impl Publication {
         }
         let mut discarded = false;
         let result = self.stream.apply(|source, now| {
+            if let Source::Ts(ts) = source
+                && session.recorder_factory.is_some()
+            {
+                // A mixed batch can itself enter AAC fallback. The roll
+                // must be charged before a subsequent IDR spends credit.
+                let defer = ts.muxer().is_some_and(|m| {
+                    m.video().is_none()
+                        && !session.rolls.allows_concert_picture(m.published_media())
+                });
+                ts.defer_concert_picture(defer);
+            }
             let before = source.dropped_packets();
             let result = f(source, now);
             discarded = source.dropped_packets() != before;
+            // Video can seal audio too. Take only the muxer's confirmed
+            // prefix, under the same generation lock as the ingest.
+            if let Source::Flv(flv) = source {
+                session.accepted_rtmp_aac(flv.take_aac_receipts());
+            }
             result
         });
         if discarded {
@@ -807,7 +869,9 @@ impl Publication {
         let applied = match result {
             Ok(applied) => applied,
             Err(error) => {
-                session.mark_recording_incomplete(self.generation, IncompleteReason::IngestError);
+                // The terminal drain can still open a recording for
+                // media buffered before this rejected input.
+                session.transport_loss(self.generation, IncompleteReason::IngestError);
                 return Err(PushError::Ingest(error));
             }
         };
@@ -830,8 +894,7 @@ impl Publication {
                 ready_ms = self.connected.elapsed().as_millis() as u64,
                 "stream ready"
             );
-            self.callbacks.send(&self.stream.path, StreamEvent::Publish);
-            session.owe_unpublish(self.generation, self.callbacks.clone());
+            session.publish(&self.stream.path, &self.callbacks);
         }
         // A new init segment: the old recording ends here (its file is
         // finished and reported once its late audio is settled) and a new
@@ -869,6 +932,12 @@ impl Publication {
     fn report_health(&mut self) {
         let interval = self.app.config.health_interval;
         if interval.is_zero() || !self.published || self.last_health.elapsed() < interval {
+            return;
+        }
+        // Ingest released the session. A stop or takeover may already have
+        // queued its lifecycle event. Serialise this report with it too.
+        let session = self.stream.session();
+        if !self.owns(&session) {
             return;
         }
         let since_last = self.last_health.elapsed();
@@ -915,24 +984,29 @@ impl Publication {
 /// `reconnect_grace` so an encoder that comes back carries it on.
 impl Drop for Publication {
     fn drop(&mut self) {
+        if !self.retired {
+            self.retire(false);
+        }
+    }
+}
+impl Publication {
+    fn retire(&mut self, client_finished: bool) -> Option<([u8; 16], u64)> {
         let runtime = tokio::runtime::Handle::try_current();
-        let retirement =
-            self.app
-                .streams
-                .retire(&self.stream, self.generation, self.grace, runtime.is_ok());
+        let (retirement, receipt) = self.app.streams.retire_with_receipt(
+            &self.stream,
+            self.generation,
+            self.grace,
+            runtime.is_ok(),
+            client_finished,
+        );
+        self.retired = true;
         if matches!(retirement, Retirement::Stale) {
             if let Some(scope) = &self.scope {
                 scope.released(false);
             } else {
                 tracing::info!(path = %self.stream.path.as_path(), "replaced publisher closed");
             }
-            return;
-        }
-        // Unless a stop has sent it already (Registry::stop_all). Taken
-        // first, so the session lock is not held while it is queued.
-        let owed = self.stream.session().take_unpublish(self.generation);
-        if let Some(callbacks) = owed {
-            callbacks.send(&self.stream.path, StreamEvent::Unpublish);
+            return None;
         }
         // The last complete AAC PES can create the first servable part only
         // at EOF. Registry decides whether to hold after draining it.
@@ -966,6 +1040,7 @@ impl Drop for Publication {
         } else {
             tracing::info!(path = %self.stream.path.as_path(), "publisher left");
         }
+        receipt
     }
 }
 
@@ -1062,6 +1137,13 @@ pub(crate) mod loss_tests {
                 crate::srt::feed(publication, bytes).expect("generated fixture feed");
             }
         }
+        pub(super) fn expect_callback(&mut self, event: &str) {
+            let item = self.callbacks.try_recv().expect("already queued callback");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            assert_eq!(body["event"], event);
+            assert_eq!(body["sessionId"], self.scope.key().session_id.as_str());
+            assert_eq!(body["connectionEpoch"], self.scope.connection_epoch());
+        }
         pub async fn completion(&mut self, state: &str) -> serde_json::Value {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -1083,7 +1165,165 @@ pub(crate) mod loss_tests {
     }
 
     #[tokio::test]
-    async fn error_after_epoch_mutation_preserves_only_the_prior_recording_prefix() {
+    async fn a_panicking_drain_releases_the_path_and_syncs_the_incomplete_prefix_once() {
+        for terminate in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut owner = fixture.begin();
+            owner.grace = Duration::from_secs(60);
+            Fixture::feed(&mut owner);
+            fixture.expect_callback("publish");
+            let stream = owner.stream.clone();
+            stream.panic_on_finish.store(true, Ordering::Relaxed);
+            if terminate {
+                assert!(fixture.app.streams.terminate(&stream, owner.generation));
+                owner.end();
+            } else {
+                // Publication::drop can itself be running during an unwind.
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _owner = owner;
+                    panic!("synthetic connection task panic");
+                }));
+                assert!(failed.is_err());
+            }
+            assert!(fixture.app.streams.get("event-a").is_none());
+            assert!(stream.session().recorder.is_none());
+            fixture.expect_callback("unpublish");
+            let completion = fixture.completion("incomplete").await;
+            assert_eq!(completion["recordingReason"], "ingest-error");
+            assert!(fixture.callbacks.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn task_unwind_drains_a_healthy_tail_but_never_holds_or_finalises_it() {
+        let mut fixture = Fixture::new();
+        let mut owner = fixture.begin_kind(SourceKind::Flv);
+        owner.grace = Duration::from_secs(60);
+        owner.advertise_rtmp().expect("offer");
+        audio_batch(&mut owner);
+        fixture.expect_callback("publish");
+        let task = tokio::spawn(async move {
+            let _owner = owner;
+            panic!("synthetic failure outside the ingest locks");
+        });
+        assert!(task.await.expect_err("failed task").is_panic());
+        assert!(fixture.app.streams.get("event-a").is_none());
+        assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+        fixture.expect_callback("unpublish");
+        let body = fixture.completion("incomplete").await;
+        assert_eq!(body["recordingReason"], "ingest-error");
+        assert_eq!(super::terminal_tests::recording_samples(&body), 120);
+    }
+
+    fn audio_batch(owner: &mut Publication) {
+        owner
+            .push(|source, now| {
+                let Source::Flv(flv) = source else {
+                    unreachable!()
+                };
+                let mut update = flv.declare_tracks(sapflow_hls::TrackSet::AudioOnly, now)?;
+                update.merge(flv.audio_at(0, &[0xaf, 0, 0x11, 0x88], now)?);
+                let mut sample = [0x5a; 66];
+                sample[..2].copy_from_slice(&[0xaf, 1]);
+                for frame in 0..120u32 {
+                    update.merge(flv.audio_at(frame * 1024 / 48, &sample, now)?);
+                }
+                Ok(update)
+            })
+            .expect("one batch of 120 complete AAC tags");
+    }
+
+    #[tokio::test]
+    async fn a_caught_ingest_panic_blocks_later_pushes_and_receipts_even_on_server_stop() {
+        for stop in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut owner = fixture.begin_kind(SourceKind::Flv);
+            owner.grace = Duration::from_secs(60);
+            owner.advertise_rtmp().expect("offer");
+            audio_batch(&mut owner);
+            fixture.expect_callback("publish");
+            let stream = owner.stream.clone();
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = owner.push(|source, now| {
+                    let Source::Flv(flv) = source else {
+                        unreachable!()
+                    };
+                    flv.audio_at(2560, &[0xaf, 1, 2], now)?;
+                    panic!("synthetic ingest failure after parser mutation");
+                });
+            }));
+            assert!(failed.is_err());
+            assert!(stream.poisoned());
+            assert!(stream.connection_media(owner.generation).is_none());
+            assert!(owner.push_rtmp_audio(2581, &[0xaf, 1, 3]).is_err());
+            stream.panic_on_finish.store(true, Ordering::Relaxed);
+            if stop {
+                assert_eq!(fixture.app.streams.stop_all().live, 1);
+            }
+            assert_eq!(owner.end_rtmp(true), None);
+            assert!(stream.panic_on_finish.load(Ordering::Relaxed), "no retry");
+            assert!(fixture.app.streams.get("event-a").is_none());
+            assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+            fixture.expect_callback("unpublish");
+            let body = fixture.completion("incomplete").await;
+            let samples = super::terminal_tests::recording_samples(&body);
+            assert!((1..=120).contains(&samples), "queued prefix only");
+            assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_roll_panic_keeps_the_old_writer_until_a_racing_claim_closes_it() {
+        let mut fixture = Fixture::new();
+        let mut first = fixture.begin();
+        Fixture::feed(&mut first);
+        fixture.expect_callback("publish");
+        first.grace = Duration::from_secs(60);
+        first.end();
+        fixture.expect_callback("unpublish");
+        let mut owner = fixture.begin_kind(SourceKind::Flv);
+        let (epoch, _) = owner.advertise_rtmp().expect("offer");
+        let stream = owner.stream.clone();
+        stream.panic_on_roll.store(true, Ordering::Relaxed);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            audio_batch(&mut owner);
+        }));
+        assert!(failed.is_err());
+        assert!(!stream.panic_on_roll.load(Ordering::Relaxed));
+        assert!(stream.session().recorder.is_some(), "writer still owned");
+        fixture.expect_callback("publish");
+        let mut next = fixture.begin_kind(SourceKind::Flv);
+        assert!(!Arc::ptr_eq(&next.stream, &stream));
+        let receipt = next.advertise_rtmp().expect("new offer");
+        assert_ne!(receipt.0, epoch);
+        fixture.expect_callback("unpublish");
+        assert_eq!(owner.end_rtmp(true), None);
+        let body = fixture.completion("incomplete").await;
+        assert_eq!(body["recordingReason"], "ingest-error");
+        assert_eq!(next.end_rtmp(true), Some(receipt));
+        assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_owners_unwind_cannot_taint_a_resumed_recording() {
+        let mut fixture = Fixture::new();
+        let mut first = fixture.begin();
+        Fixture::feed(&mut first);
+        let mut next = fixture.begin();
+        assert!(Arc::ptr_eq(&first.stream, &next.stream));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _first = first;
+            panic!("synthetic failure in a superseded connection");
+        }));
+        assert!(failed.is_err());
+        Fixture::feed(&mut next);
+        next.end();
+        fixture.completion("finalised").await;
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 0);
+    }
+
+    #[tokio::test]
+    async fn error_after_epoch_mutation_preserves_the_prior_prefix_and_rolls_the_retry() {
         let mut fixture = Fixture::new();
         let mut old = fixture.begin();
         Fixture::feed(&mut old);
@@ -1110,6 +1350,7 @@ pub(crate) mod loss_tests {
             );
         }
         let mut replacement = fixture.begin_kind(SourceKind::Flv);
+        let (identity, _) = replacement.rtmp_progress().expect("new RTMP epoch");
         let mut restarted = false;
         assert!(
             replacement
@@ -1125,7 +1366,9 @@ pub(crate) mod loss_tests {
                         let ms = (u64::from(frame) * 1024 * 1000 / 44_100) as u32;
                         restarted |= flv.audio_at(ms, &sample, now)?.restarted;
                     }
-                    Err(sapflow_hls::IngestError::InvalidAudio)
+                    // A real in-batch configuration change is refused
+                    // after the new init and its media have been accepted.
+                    flv.audio_at(2787, &[0xaf, 0, 0x11, 0x90], now)
                 })
                 .is_err()
         );
@@ -1133,7 +1376,16 @@ pub(crate) mod loss_tests {
             restarted,
             "actual muxer changed before the later batch error"
         );
+        replacement.grace = Duration::from_secs(10);
         replacement.end();
+        assert!(
+            stream
+                .session()
+                .recorder
+                .as_ref()
+                .is_some_and(Recorder::is_accepting),
+            "failed batch cannot leave the old writer permanently closed on the new epoch"
+        );
         let body = fixture.completion("incomplete").await;
         let actual = std::fs::read(body["segmentPath"].as_str().expect("prefix path"))
             .expect("synced old prefix");
@@ -1141,7 +1393,32 @@ pub(crate) mod loss_tests {
             actual, expected,
             "new-epoch samples cannot enter the old-codec file"
         );
+        assert_eq!(body["recordingReason"], "ingest-error");
+        let mut retry = fixture.begin_kind(SourceKind::Flv);
+        assert_eq!(retry.rtmp_progress(), Some((identity, 120)));
+        retry
+            .push(|source, now| {
+                let Source::Flv(flv) = source else {
+                    unreachable!()
+                };
+                flv.declare_tracks(sapflow_hls::TrackSet::AudioOnly, now)
+            })
+            .expect("same layout");
+        retry
+            .push_rtmp_audio(0, &[0xaf, 0, 0x12, 0x10])
+            .expect("same ASC");
+        for frame in 0..24u32 {
+            retry
+                .push_rtmp_audio(frame * 1_024_000 / 44_100, &[0xaf, 1, 0x5b])
+                .expect("retry");
+        }
+        retry.end();
+        let newer = fixture.completion("incomplete").await;
+        assert_ne!(body["segmentPath"], newer["segmentPath"]);
+        assert_eq!(newer["recordingReason"], "ingest-error");
+        assert_eq!(super::terminal_tests::recording_samples(&newer), 120 + 24);
         assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 2);
     }
 
     #[tokio::test]
@@ -1296,8 +1573,16 @@ pub(crate) mod loss_tests {
     #[tokio::test]
     async fn a_new_connection_takes_over_and_the_old_one_stays_quiet() {
         let mut fixture = Fixture::new();
+        Arc::get_mut(&mut fixture.app)
+            .expect("sole App")
+            .config
+            .health_interval = Duration::from_secs(10);
         let mut old = fixture.begin();
         Fixture::feed(&mut old);
+        fixture.expect_callback("publish");
+        old.last_health -= Duration::from_secs(11);
+        old.report_health();
+        fixture.expect_callback("health");
         // A second connection with the same authority, before the first has
         // timed out, as when an encoder changes network.
         let mut new = fixture.begin();
@@ -1305,24 +1590,60 @@ pub(crate) mod loss_tests {
             crate::srt::feed(&mut old, &[0x47; 188]).map_err(|e| e.contains("newer connection")),
             Err(true)
         ));
-        let events = |fixture: &mut Fixture| {
-            let mut names = Vec::new();
-            while let Ok(item) = fixture.callbacks.try_recv() {
-                let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
-                names.push(body["event"].as_str().unwrap_or_default().to_owned());
-            }
-            names
-        };
-        let before = events(&mut fixture);
+        // The same report, due after the ingest lock passed to a new
+        // generation, must no longer speak for the stage.
+        old.last_health -= Duration::from_secs(11);
+        old.report_health();
         drop(old);
-        assert!(
-            !events(&mut fixture).contains(&"unpublish".to_owned()),
-            "the replaced connection sent unpublish (before: {before:?})"
-        );
+        assert!(fixture.callbacks.is_empty(), "takeover stays live");
         Fixture::feed(&mut new);
+        fixture.expect_callback("publish");
         assert!(new.stream.session().owns_connection(new.generation));
         new.end();
+        fixture.expect_callback("unpublish");
         fixture.completion("finalised").await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_takeover_ends_the_last_ready_scope_once_even_when_held() {
+        for terminate in [false, true] {
+            let mut fixture = Fixture::new();
+            let mut old = fixture.begin();
+            Fixture::feed(&mut old);
+            fixture.expect_callback("publish");
+            let middle = fixture.begin();
+            let mut quiet = fixture.begin();
+            quiet.grace = Duration::from_secs(60);
+            quiet.callbacks = fixture.app.callbacks.scoped(fixture_scope("a", 1, 1, 3));
+            assert!(!quiet.published);
+            assert!(fixture.callbacks.is_empty());
+            let stream = quiet.stream.clone();
+            let generation = quiet.generation;
+            let late = if terminate {
+                assert!(fixture.app.streams.terminate(&stream, generation));
+                Some(quiet)
+            } else {
+                quiet.end();
+                assert_eq!(stream.session().owner(), (generation, false));
+                assert!(fixture.app.streams.get("event-a").is_some());
+                None
+            };
+            fixture.expect_callback("unpublish");
+            drop(late);
+            drop(middle);
+            drop(old);
+            let stopped = fixture.app.streams.stop_all();
+            assert_eq!(stopped.live, 0);
+            assert_eq!(stopped.held, usize::from(!terminate));
+            let item = tokio::time::timeout(Duration::from_secs(3), fixture.callbacks.recv())
+                .await
+                .expect("bounded writer")
+                .expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
+            assert_eq!(body["event"], "recordSegmentComplete");
+            assert_eq!(body["recordingState"], "finalised");
+            assert!(fixture.callbacks.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1465,6 +1786,44 @@ mod publication_capacity_tests {
     async fn rtmp(app: &Arc<App>, key: &str) -> Result<Publication, Refusal> {
         let from = "127.0.0.1".parse().expect("loopback");
         Publication::begin_authorised(app, &keyed(key), SourceKind::Flv, from).await
+    }
+
+    #[tokio::test]
+    async fn app_authorised_progress_follows_only_an_identical_grant() {
+        use crate::publish_auth::stub::Answer;
+        const KEY: &str = "gig-key";
+        let (fixture, stub) = guarded_app(Answer::Password(KEY)).await;
+        let mut first = rtmp(&fixture.app, KEY).await.expect("holder");
+        let (epoch, _) = first.advertise_rtmp().expect("offer");
+        {
+            let mut session = first.stream.session();
+            session.accepted_rtmp_aac(Some(31));
+            session.backdate_input(Duration::from_secs(61));
+        }
+        let mut resumed = rtmp(&fixture.app, KEY).await.expect("same grant");
+        assert_eq!(resumed.advertise_rtmp(), Some((epoch, 31)));
+        resumed
+            .stream
+            .session()
+            .backdate_input(Duration::from_secs(61));
+        // The app may restrict by source address. Even when it admits
+        // this request, the new grant cannot inherit another grant's count.
+        let mut changed = Publication::begin_authorised(
+            &fixture.app,
+            &keyed(KEY),
+            SourceKind::Flv,
+            "127.0.0.2".parse().expect("loopback"),
+        )
+        .await
+        .expect("new grant");
+        assert!(Arc::ptr_eq(&first.stream, &changed.stream));
+        assert_eq!(rechecks(&stub), [false, false, false]);
+        let (next, count) = changed.advertise_rtmp().expect("new offer");
+        assert_ne!(next, epoch);
+        assert_eq!(count, 0);
+        assert_eq!(first.end_rtmp(true), None);
+        assert_eq!(resumed.end_rtmp(true), None);
+        assert_eq!(changed.end_rtmp(true), Some((next, 0)));
     }
 
     #[tokio::test]
@@ -1809,7 +2168,7 @@ mod publication_capacity_tests {
             .expect("recorded accepted prefix");
         let generation = old.generation;
         let queued = fixture.callbacks.len();
-        let new = Publication::begin(&fixture.app, &request("a"), SourceKind::Flv, from)
+        let mut new = Publication::begin(&fixture.app, &request("a"), SourceKind::Flv, from)
             .expect("same-path replacement while cap is full");
         assert!(Arc::ptr_eq(&old.stream, &new.stream));
         assert!(new.generation > generation);
@@ -1840,11 +2199,18 @@ mod publication_capacity_tests {
             Publication::begin(&fixture.app, &request("other"), SourceKind::Flv, from),
             Err(Refusal::PublisherLimit)
         ));
-        new.end();
+        fixture.expect_callback("publish");
+        let progress = new.rtmp_progress().expect("inherited receipt");
+        assert_eq!(progress.1, 64);
+        assert_eq!(new.advertise_rtmp(), Some(progress));
+        assert_eq!(new.end_rtmp(true), Some(progress));
+        fixture.expect_callback("unpublish");
         assert_eq!(fixture.app.streams.active_rtmp_publishers(), 0);
-        fixture.completion("finalised").await;
-        assert_eq!(fixture.scope.observations.counts().recordings_finalised, 1);
-        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 0);
+        let completion = fixture.completion("incomplete").await;
+        assert_eq!(completion["recordingReason"], "end-of-input-loss");
+        assert_eq!(super::terminal_tests::recording_samples(&completion), 64);
+        assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+        assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 1);
     }
 }
 

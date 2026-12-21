@@ -1,9 +1,9 @@
 // Adapted from ForgeSworn Foregather native packaging (MIT).
 // All Cargo builds reuse this checkout's target/. Only owned staging is removed.
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,copyFileSync,rmSync,existsSync,readdirSync,constants} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,copyFileSync,rmSync,existsSync,constants} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-import {join,basename,resolve} from 'node:path';
+import {join,basename} from 'node:path';
 import {createHash} from 'node:crypto';
 import {parseNativeBuildOptions,reserveNativeOutputRoot} from './native-build-options.mjs';
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -36,6 +36,12 @@ function buildTarget(target,env) {
   run('cargo',['build','--locked','-p','sapflow-ffi','--release','--target',target],env?{env:{...process.env,...env}}:{});
   return join(root,'target',target,'release');
 }
+function pack(kind,source,destination) {
+  const packed=join(staging,basename(destination));
+  run('python3',['-B','scripts/native-archive.py',kind,source,packed]);
+  if(!customOutputRoot&&kind==='sdk')rmSync(destination,{force:true});
+  copyFileSync(packed,destination,constants.COPYFILE_EXCL);
+}
 try {
   run('cargo',['build','--locked','-p','sapflow-ffi']);
   copyFileSync(join(root,'crates/sapflow-ffi/swift/Sapflow.swift'),join(staging,'Sapflow.swift'));
@@ -61,6 +67,7 @@ try {
     const libraries=[];
     for(const target of ['aarch64-apple-darwin','aarch64-apple-ios','aarch64-apple-ios-sim'])libraries.push('-library',join(buildTarget(target),'libsapflow_ffi.a'),'-headers',headers);
     run('xcodebuild',['-create-xcframework',...libraries,'-output',join(output,'SapflowFFI.xcframework')]);
+    run('python3',['-B','scripts/native-archive.py','xcframework',join(output,'SapflowFFI.xcframework')]);
     const sources=join(output,'Sources/Sapflow');mkdirSync(sources,{recursive:true});copyFileSync(join(staging,'Sapflow.swift'),join(sources,'Sapflow.swift'));
     writeFileSync(join(output,'Package.swift'),`// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name:"Sapflow",platforms:[.iOS(.v15),.macOS(.v12)],products:[.library(name:"Sapflow",targets:["Sapflow"])],targets:[.binaryTarget(name:"SapflowFFI",path:"SapflowFFI.xcframework"),.target(name:"Sapflow",dependencies:["SapflowFFI"])])\n`);
     run('swift',['build','--package-path',output,'--scratch-path',join(staging,'swift-build')]);
@@ -91,9 +98,8 @@ try {
     const consumerRules='-keep class dev.forgesworn.sapflow.** { *; }\n';
     writeFileSync(join(aar,'proguard.txt'),consumerRules);
     const meta=join(aar,'META-INF');mkdirSync(meta);copyFileSync(join(root,'LICENSE'),join(meta,'LICENSE'));run('python3',['scripts/third-party-licences.py','--package','sapflow-ffi','--output',join(meta,'THIRD_PARTY_LICENSES.txt')]);
-    const outputAar=join(output,`sapflow-${version}.aar`),packedAar=customOutputRoot?join(staging,`sapflow-${version}.aar`):outputAar;
-    run('zip',['-q','-r',packedAar,'.'],{cwd:aar});
-    if(customOutputRoot)copyFileSync(packedAar,outputAar,constants.COPYFILE_EXCL);
+    const outputAar=join(output,`sapflow-${version}.aar`);
+    pack('aar',aar,outputAar);
     if(run('unzip',['-p',outputAar,'proguard.txt'],{stdio:'pipe',encoding:'utf8'})!==consumerRules)throw Error('AAR consumer JNI rules differ');
     const packedClasses=run('unzip',['-p',join(output,`sapflow-${version}.aar`),'classes.jar'],{stdio:'pipe'});const installedClasses=join(staging,'installed-classes.jar');writeFileSync(installedClasses,packedClasses);
     run('kotlinc',['-language-version','2.2','-api-version','2.2',join(root,'tests/native/Consumer.kt'),'-cp',installedClasses,'-include-runtime','-jvm-target','1.8','-d',join(staging,'installed-consumer.jar')]);
@@ -107,14 +113,7 @@ try {
     const buildInfo={version,platform:mode,...(mode==='android'?{abis:selectedTargets.map(x=>x[1])}:{}),built:true,installedConsumerPassed:true,physicalDeviceQualified:false};
     writeFileSync(join(output,'build-info.json'),JSON.stringify(buildInfo,null,2)+'\n');
     const archive=join(packageRoot,`sapflow-${packageLabel}-${version}.zip`);
-    if(customOutputRoot) {
-      const packedArchive=join(staging,basename(archive));
-      run('zip',['-q','-r',packedArchive,basename(output)],{cwd:resolve(output,'..')});
-      copyFileSync(packedArchive,archive,constants.COPYFILE_EXCL);
-    } else {
-      rmSync(archive,{force:true});
-      run('zip',['-q','-r',archive,basename(output)],{cwd:resolve(output,'..')});
-    }
+    pack('sdk',output,archive);
     const checksum=createHash('sha256').update(readFileSync(archive)).digest('hex');
     writeFileSync(join(output,'verification.json'),JSON.stringify({...buildInfo,archive:basename(archive),sha256:checksum},null,2)+'\n');
     console.log(JSON.stringify({nativePackage:archive,sha256:checksum,physicalDeviceQualified:false}));

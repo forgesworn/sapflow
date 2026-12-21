@@ -214,8 +214,22 @@ struct Interrupted {
 }
 
 fn interrupted(scoped: bool, keep: usize, cut: bool) -> Interrupted {
+    interrupted_with_gap(scoped, keep, cut, None)
+}
+
+fn interrupted_with_gap(
+    scoped: bool,
+    keep: usize,
+    cut: bool,
+    gap: Option<RecordingCut>,
+) -> Interrupted {
     let scratch = Scratch::new("interrupted");
-    let (tracks, parts) = fixture_parts();
+    let (tracks, mut parts) = fixture_parts();
+    if gap.is_some() {
+        Arc::get_mut(&mut parts[5])
+            .expect("fixture owns part")
+            .recording_cut = gap;
+    }
     assert!(parts.len() > keep + 1, "{} parts", parts.len());
     let fed = keep + usize::from(cut);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -226,15 +240,15 @@ fn interrupted(scoped: bool, keep: usize, cut: bool) -> Interrupted {
     let scope = scoped.then(|| crate::publish_observer::fixture_scope("a", 1, 11, 3));
     let recorder;
     let queue;
+    let outbox = Arc::new(Outbox::open(&scratch.0).expect("outbox"));
     {
         let _context = runtime.enter();
-        let outbox = Arc::new(Outbox::open(&scratch.0).expect("outbox"));
         let (callbacks, rx) = match &scope {
             Some(scope) => crate::callback::test_queue(scope.clone(), 16),
             None => crate::callback::legacy_test_queue(16),
         };
         queue = rx;
-        let callbacks = callbacks.with_outbox(outbox);
+        let callbacks = callbacks.with_outbox(outbox.clone());
         let mut started = Recorder::start(&scratch.0, &path(), callbacks, 0);
         started.feed(tracks.clone(), parts[..fed].to_vec());
         recorder = started;
@@ -244,6 +258,12 @@ fn interrupted(scoped: bool, keep: usize, cut: bool) -> Interrupted {
     let file = loop {
         if let Some(file) = recordings_in(&scratch.0).pop()
             && prefix_of(&file).fragments == fed as u64
+            && (gap.is_none()
+                || outbox.list(1).expect("list").0.iter().any(|name| {
+                    outbox
+                        .read(name)
+                        .is_ok_and(|(entry, _)| entry.timeline_checkpoint.is_some())
+                }))
         {
             break file;
         }
@@ -252,6 +272,7 @@ fn interrupted(scoped: bool, keep: usize, cut: bool) -> Interrupted {
     };
     runtime.shutdown_timeout(Duration::from_secs(2));
     drop(recorder);
+    drop(outbox);
     assert!(queue.is_empty(), "a killed writer sends nothing");
     drop(queue);
     let (duration, end) = written(&tracks, &parts[..keep]);
@@ -318,6 +339,8 @@ fn a_killed_writer_is_reported_once_incomplete_with_its_decodable_duration() {
             let stored = entries(&dir);
             assert_eq!(stored.len(), 1);
             assert!(stored[0].finished.is_none(), "the writer never finished");
+            assert_eq!(stored[0].version, 1);
+            assert!(stored[0].timeline_checkpoint.is_none());
             let before = digest(&interrupted.file);
             block_on(async {
                 let receiver = Receiver::start(|_, _| Some(204)).await;
@@ -330,6 +353,7 @@ fn a_killed_writer_is_reported_once_incomplete_with_its_decodable_duration() {
                 assert_eq!(body["path"], "live/event-a");
                 assert_eq!(body["recordingState"], "incomplete");
                 assert_eq!(body["recordingReason"], "server-interrupted");
+                assert!(body.get("recordingGaps").is_none());
                 assert_eq!(
                     body["segmentPath"],
                     interrupted.file.display().to_string(),
@@ -377,6 +401,109 @@ fn a_killed_writer_is_reported_once_incomplete_with_its_decodable_duration() {
                 "the file is never rewritten"
             );
         }
+    }
+}
+
+fn recovered_body(interrupted: &Interrupted) -> serde_json::Value {
+    let before = digest(&interrupted.file);
+    let body = block_on(async {
+        let receiver = Receiver::start(|_, _| Some(204)).await;
+        let summary = restart(&interrupted.scratch.0, &receiver, Duration::from_millis(10)).await;
+        assert_eq!(summary.delivered, 1, "{summary:?}");
+        receiver.bodies().pop().expect("one completion")
+    });
+    assert_eq!(digest(&interrupted.file), before);
+    assert_eq!(body["recordingState"], "incomplete");
+    assert_eq!(body["recordingReason"], "server-interrupted");
+    assert_eq!(
+        body["segmentDuration"]
+            .as_str()
+            .expect("duration")
+            .parse::<f64>()
+            .expect("seconds"),
+        duration_ms(interrupted.duration) as f64 / 1000.0
+    );
+    assert!(body.get("timelineCheckpoint").is_none());
+    assert!(entries(&interrupted.scratch.0).is_empty());
+    body
+}
+
+#[test]
+fn interrupted_timeline_covers_only_synced_whole_fragments() {
+    for (scoped, skipped, keep, cut) in [
+        (true, Some(1250), 6, false),
+        (false, None, 6, true),
+        (true, Some(450), 8, true),
+        (false, Some(950), 5, true),
+    ] {
+        let interrupted = interrupted_with_gap(
+            scoped,
+            keep,
+            cut,
+            Some(RecordingCut {
+                pts_90khz: 45_000,
+                skipped: skipped.map(Duration::from_millis),
+            }),
+        );
+        let stored = entries(&interrupted.scratch.0);
+        assert_eq!(stored[0].version, 2);
+        assert!(stored[0].finished.is_none());
+        let saved = stored[0].timeline_checkpoint.as_ref().expect("checkpoint");
+        assert_eq!(saved.fragments, 6);
+        assert_eq!(saved.recording_gaps.len(), 1);
+        assert_eq!(saved.recording_gaps[0].skipped_ms, skipped);
+        let body = recovered_body(&interrupted);
+        if keep < 6 {
+            assert!(
+                body.get("recordingGaps").is_none(),
+                "partial checkpoint fragment"
+            );
+            continue;
+        }
+        let mut expected = saved.recording_gaps.clone();
+        if keep > 6 {
+            expected.push(RecordingGap::bounded(saved.duration_ms, None));
+        }
+        assert_eq!(
+            body["recordingGaps"],
+            serde_json::to_value(&expected).expect("json")
+        );
+    }
+}
+
+#[test]
+fn a_replaced_recording_or_inconsistent_checkpoint_cannot_supply_a_timeline() {
+    for fault in ["replacement", "bytes", "duration", "fragments"] {
+        let interrupted = interrupted_with_gap(
+            false,
+            8,
+            false,
+            Some(RecordingCut {
+                pts_90khz: 45_000,
+                skipped: Some(Duration::from_secs(2)),
+            }),
+        );
+        if fault == "replacement" {
+            let replacement = interrupted.file.with_extension("tmp");
+            std::fs::copy(&interrupted.file, &replacement).expect("copy");
+            std::fs::rename(&replacement, &interrupted.file).expect("replace");
+        } else {
+            let dir = &interrupted.scratch.0;
+            let mut entry = entries(dir).pop().expect("checkpoint");
+            let saved = entry.timeline_checkpoint.as_mut().expect("checkpoint");
+            match fault {
+                "bytes" => saved.bytes -= 1,
+                "duration" => saved.duration_ms += 1,
+                "fragments" => saved.fragments -= 1,
+                _ => unreachable!(),
+            }
+            Outbox::open(dir)
+                .expect("outbox")
+                .write(&entry)
+                .expect("fixture");
+        }
+        let body = recovered_body(&interrupted);
+        assert!(body.get("recordingGaps").is_none(), "{fault}");
     }
 }
 
@@ -509,6 +636,10 @@ fn a_finished_recording_whose_callback_was_lost_is_reported_once_as_it_was() {
         assert_eq!(live["recordingReason"], "media-loss");
         let stored = entries(&dir);
         assert_eq!(stored.len(), 1);
+        assert!(
+            stored[0].timeline_checkpoint.is_none(),
+            "finish supersedes the checkpoint"
+        );
         let recording_gaps: Vec<RecordingGap> =
             serde_json::from_value(live["recordingGaps"].clone()).expect("two gaps in live body");
         assert_eq!(recording_gaps.len(), 2);

@@ -967,7 +967,10 @@ impl Publisher {
                 if matches!(
                     code,
                     Some("NetStream.Unpublish.Success" | "NetStream.Publish.Stop")
-                ) {
+                ) || (code == Some("NetStream.Publish.Notify")
+                    && txn == 0.0
+                    && status.is_some_and(sf1_stop))
+                {
                     self.release(PublisherState::Closed);
                 } else if code != Some("NetStream.Publish.Start") {
                     return Err(ClientError::UnexpectedResponse);
@@ -1054,6 +1057,32 @@ impl Publisher {
         self.media_output_since_ms.get_or_insert(self.last_now_ms);
         Ok(())
     }
+}
+
+// Notify by itself is not a stop. Recognise Sapflow's terminal status on
+// this publish only. This client neither credits media nor retains a receipt.
+fn sf1_stop(status: &Value) -> bool {
+    if status.properties().is_none_or(|fields| fields.len() != 3)
+        || status.get("level").and_then(Value::as_str) != Some("status")
+    {
+        return false;
+    }
+    let Some((epoch, count)) = status
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("Stopped publishing. SF1:"))
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    epoch.len() == 32
+        && epoch
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && count.len() <= 20
+        && (count == "0" || !count.starts_with('0'))
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && count.parse::<u64>().is_ok()
 }
 
 fn exact_u32(bytes: &[u8]) -> Option<u32> {
@@ -1731,6 +1760,66 @@ mod tests {
             .feed(&wire(20, 0, &response("_result", 3.0, None, None), 128), 5)
             .expect("close reply");
         assert_eq!(publisher.state(), PublisherState::Closed);
+    }
+
+    #[test]
+    fn sf1_stop_closes_only_the_active_stream_without_crediting_media() {
+        fn notify(stream: u32, txn: f64, level: &str, description: &str) -> Vec<u8> {
+            let mut body = response(
+                "onStatus",
+                txn,
+                Some(("NetStream.Publish.Notify", level)),
+                None,
+            );
+            body.truncate(body.len() - 3);
+            body.extend_from_slice(b"\0\x0bdescription");
+            string(&mut body, description);
+            body.extend_from_slice(&[0, 0, 9]);
+            wire(20, stream, &body, 128)
+        }
+        let prefix = "Stopped publishing. SF1:0123456789abcdef0123456789abcdef:";
+        for finishing in [false, true] {
+            let mut publisher = client();
+            publish_independently(&mut publisher, 7);
+            publisher
+                .send_aac_config(&[0x11, 0x90])
+                .expect("queued config");
+            if finishing {
+                publisher.finish().expect("local close");
+            }
+            let count = if finishing { 0 } else { u64::MAX };
+            let bytes = notify(7, 0., "status", &format!("{prefix}{count}"));
+            for byte in bytes.chunks(1) {
+                publisher.feed(byte, 3).expect("fragmented stop");
+            }
+            assert_eq!(publisher.state(), PublisherState::Closed);
+            assert_eq!(publisher.queued_output_bytes(), 0);
+            assert_eq!(publisher.buffered_input_bytes(), 0);
+            assert_eq!(publisher.peer_acknowledged_bytes(), 0);
+            assert_eq!(publisher.next_deadline_ms(), None);
+        }
+        let valid = format!("{prefix}1");
+        for bytes in [
+            notify(0, 0., "status", &valid),
+            notify(8, 0., "status", &valid),
+            notify(7, 3., "status", &valid),
+            notify(7, 0., "warning", &valid),
+            notify(7, 0., "status", "Publisher is still sending"),
+            notify(7, 0., "status", "Stopped publishing. SF1:0000:1"),
+            notify(7, 0., "status", &valid.replace('a', "A")),
+            notify(7, 0., "status", prefix),
+            notify(7, 0., "status", &format!("{prefix}+1")),
+            notify(7, 0., "status", &format!("{prefix}01")),
+            notify(7, 0., "status", &format!("{prefix}18446744073709551616")),
+        ] {
+            let mut publisher = client();
+            publish_independently(&mut publisher, 7);
+            assert_eq!(
+                publisher.feed(&bytes, 3),
+                Err(ClientError::UnexpectedResponse)
+            );
+            assert_eq!(publisher.state(), PublisherState::Failed);
+        }
     }
 
     #[test]

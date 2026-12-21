@@ -1039,6 +1039,29 @@ async fn a_recording_through_a_stall_and_a_break_reports_its_media_duration() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_panic_after_a_cut_marks_the_writer_held_for_late_audio() {
+    const CHANGE: &[u8] = include_bytes!("../../sapflow-hls/tests/fixtures/resolution-change.ts");
+    let frames = audio_behind(elementary_frames(CHANGE), 300 * 90);
+    let cut = frames
+        .iter()
+        .position(|f| matches!(f, Frame::Video(dts, ..) if *dts == 309_840))
+        .expect("the change");
+    let mut run = EpochRun::new(crate::roll_budget::RollLimit::default());
+    let mut publisher = run.begin();
+    run.feed(&mut publisher, &frames[..=cut]).await;
+    assert!(publisher.stream.session().holds_outgoing());
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = publisher.push(|_, _| panic!("synthetic failure with late audio pending"));
+    }));
+    assert!(failed.is_err());
+    publisher.end();
+    assert!(run.app.streams.get("event-epochs").is_none());
+    run.drain_until_quiet(Duration::from_secs(2), Duration::from_secs(5))
+        .await;
+    assert_eq!(run.states(), [("incomplete".into(), "ingest-error".into())]);
+}
+
 /// A transport loss while the outgoing file is held for its late audio
 /// (here audio 300 ms behind, so five late frames are dropped): the
 /// transport mark goes to the recording current in stream order, the new

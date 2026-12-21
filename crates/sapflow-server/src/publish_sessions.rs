@@ -103,6 +103,9 @@ struct Grant {
     grace: Duration,
     observations: Arc<SessionObservations>,
     owner: Option<Arc<Owner>>,
+    // The last claim can still be held for reconnect while an admission
+    // owns an epoch but has no claim. For termination only, never receipts.
+    previous_binding: Option<Binding>,
 }
 struct Binding {
     registry: Weak<Registry>,
@@ -258,10 +261,7 @@ impl PublishSessions {
             Ok(state) => state,
             Err(poison) => {
                 let mut state = poison.into_inner();
-                state.usable = false;
-                for grant in state.grants.values_mut() {
-                    Self::stop_grant(grant);
-                }
+                Self::fail_closed(&mut state);
                 state
             }
         }
@@ -296,6 +296,9 @@ impl PublishSessions {
         Ok(draft)
     }
     fn stop_grant(grant: &mut Grant) {
+        Self::close_grant(grant, false);
+    }
+    fn close_grant(grant: &mut Grant, interrupted: bool) {
         grant.credentials = None;
         if let Some(owner) = &grant.owner {
             let _ = owner
@@ -304,17 +307,29 @@ impl PublishSessions {
             let _ = owner
                 .protocol
                 .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-            owner.cancel.send_replace(true);
-            if let Some(binding) = owner
+            let binding = owner
                 .binding
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                && let (Some(registry), Some(stream)) =
-                    (binding.registry.upgrade(), binding.stream.upgrade())
-            {
-                registry.terminate(&stream, binding.generation);
+                .or(grant.previous_binding.as_ref())
+                .and_then(|binding| {
+                    Some((
+                        binding.registry.upgrade()?,
+                        binding.stream.upgrade()?,
+                        binding.generation,
+                    ))
+                });
+            if let Some((registry, stream, generation)) = binding {
+                if interrupted {
+                    registry.interrupt_scoped(&stream, generation);
+                } else {
+                    registry.terminate(&stream, generation);
+                }
             }
+            // Admission is fenced by the gate. Wake the idle worker only
+            // after its recording status is safe from a racing retirement.
+            owner.cancel.send_replace(true);
         }
     }
     fn fence_draft(state: &mut State, draft: &Authority) {
@@ -324,12 +339,14 @@ impl PublishSessions {
             }
         }
     }
-    fn poison(&self) {
-        let mut state = self.gate();
+    fn fail_closed(state: &mut State) {
         state.usable = false;
         for grant in state.grants.values_mut() {
-            Self::stop_grant(grant);
+            Self::close_grant(grant, true);
         }
+    }
+    fn poison(&self) {
+        Self::fail_closed(&mut self.gate());
     }
     async fn save(&self, draft: &Authority) -> Result<(), Error> {
         let snapshot = draft.snapshot();
@@ -462,6 +479,7 @@ impl PublishSessions {
                         grace: Duration::from_millis(wire.reconnect_grace_ms.into()),
                         observations,
                         owner: None,
+                        previous_binding: None,
                     },
                 );
             }
@@ -775,6 +793,18 @@ impl PublishSessions {
                             held: AtomicBool::new(false),
                             binding: Mutex::new(None),
                         });
+                        // Do not lose the weak termination handle if this
+                        // reservation is dropped or refused before claim.
+                        // Several abandoned admissions can follow one hold.
+                        if let Some(previous) = grant.owner.as_ref()
+                            && let Some(binding) = previous
+                                .binding
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                        {
+                            grant.previous_binding = Some(binding);
+                        }
                         grant.owner = Some(owner.clone());
                         Ok(ScopedLease {
                             manager: self.clone(),
@@ -911,7 +941,16 @@ impl ScopedLease {
             }
             return Err(Error::Denied);
         }
-        Ok(f())
+        // Do not wait for another access to discover a poisoned gate. An
+        // idle neighbour could otherwise retire normally in the meantime.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => Ok(value),
+            Err(panic) => {
+                PublishSessions::fail_closed(&mut state);
+                drop(state);
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
     pub fn bind(&self, registry: &Arc<Registry>, stream: &Arc<LiveStream>, generation: u64) {
         *self.owner.binding.lock().unwrap_or_else(|e| e.into_inner()) = Some(Binding {

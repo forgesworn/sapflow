@@ -151,6 +151,15 @@ advertising. Use it when a delivery path cannot fetch parts quickly enough;
 the default remains `low-latency`. Both modes serve the same encoded media,
 segment timeline and codec changes.
 
+For a concert sent over SRT with H.264 and AAC, set
+`SAPFLOW_TS_CONCERT_AUDIO=1` on the server before starting the stream.
+This opt-in gives intact audio more room to survive damaged pictures. It
+sets a minimum four-second HLS target for a new mixed programme. Players
+that buffer in whole segments may start further behind live. If video
+is late or interrupted, audio can continue in a separate run. Each
+track change creates a new recording file. Keep all of them. See
+[concert audio limits and checks](docs/reference.md#concert-audio-over-ts).
+
 Resident presentations are limited by `SAPFLOW_MAX_PRESENTATIONS` (also
 `--max-presentations`), defaulting to four times `SAPFLOW_MAX_PUBLISHERS`,
 capped at 4,096 (64 by default). Both protocols share the domain. A stream

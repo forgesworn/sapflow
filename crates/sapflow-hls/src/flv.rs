@@ -4,6 +4,7 @@
 //! the AVC and AAC tag headers (a few bytes each) and their sequence headers.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::time::SystemTime;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -15,8 +16,9 @@ use crate::muxer::{Muxer, MuxerConfig, Update};
 
 const CODEC_AVC: u8 = 7;
 const SOUND_AAC: u8 = 10;
-/// At most one optional AAC access unit while waiting for the first IDR.
-/// Never retain an entire RTMP message or a queue of pre-video audio.
+/// A short contiguous AAC lead while waiting for this connection's IDR.
+/// The total payload budget stays at 8 KiB, even for a very late picture.
+const MAX_LEAD_PACKETS: usize = 8;
 const MAX_LEAD_BYTES: usize = 8192;
 
 /// One RTMP publisher's media.
@@ -30,8 +32,15 @@ pub struct FlvIngest {
     /// AAC-only frames. A late declaration cannot erase unsupported flags.
     audio_only_asc_compatible: Option<bool>,
     mixed_lc: bool,
-    lead: Option<(i64, Bytes)>,
+    lead: VecDeque<(i64, Bytes)>,
+    /// A borderline stale lead is provisional until the next AAC proves
+    /// the IDR rounded one millisecond past that frame.
+    rounded_idr: Option<(i64, SystemTime)>,
     keyframe: BytesMut,
+    /// Nonempty raw AAC units offered, including those still provisional.
+    /// Both counters start at the previous connection's sealed audio count.
+    offered: Option<u64>,
+    acknowledged: u64,
 }
 
 impl FlvIngest {
@@ -85,8 +94,11 @@ impl FlvIngest {
             base: 0,
             audio_only_asc_compatible: None,
             mixed_lc: false,
-            lead: None,
+            lead: VecDeque::new(),
+            rounded_idr: None,
             keyframe: BytesMut::new(),
+            offered: Some(0),
+            acknowledged: 0,
         }
     }
 
@@ -100,6 +112,9 @@ impl FlvIngest {
     pub fn resume(cfg: MuxerConfig, muxer: Muxer) -> Self {
         let expect_audio = muxer.audio().is_some();
         let mut ingest = Self::new(cfg);
+        let (sealed, staged) = muxer.audio_units();
+        ingest.acknowledged = sealed;
+        ingest.offered = (staged == 0).then_some(sealed);
         ingest.es = EsIngest::resume(cfg, muxer);
         // An immutable served A/V initialization cannot provisionally become
         // video-only merely because this connection's AAC header comes later.
@@ -116,7 +131,8 @@ impl FlvIngest {
     /// Removes and returns the muxer, for [`FlvIngest::resume`] on a later
     /// connection.
     pub fn take_muxer(&mut self) -> Option<Muxer> {
-        self.lead = None;
+        self.rounded_idr = None;
+        self.lead.clear();
         self.keyframe = BytesMut::new();
         self.es.take_muxer()
     }
@@ -138,7 +154,13 @@ impl FlvIngest {
         if tracks == TrackSet::AudioOnly && self.audio_only_asc_compatible == Some(false) {
             return Err(IngestError::InvalidAudio);
         }
-        self.es.declare_tracks(tracks, now)
+        let update = self.es.declare_tracks(tracks, now)?;
+        if tracks != TrackSet::AudioVideo {
+            // A lead staged for a possible mixed track cannot silently
+            // disappear ahead of a newly declared audio-only run.
+            self.lead.clear();
+        }
+        Ok(update)
     }
 
     fn timeline(&mut self, ms: u32) -> i64 {
@@ -193,6 +215,7 @@ impl FlvIngest {
                 Ok(Update::default())
             }
             1 => {
+                self.abandon_rounded_lead();
                 // Composition time: signed 24-bit milliseconds.
                 let raw = (u32::from(*c0) << 16) | (u32::from(*c1) << 8) | u32::from(*c2);
                 let cts = i64::from(((raw << 8) as i32) >> 8) * 90;
@@ -204,19 +227,24 @@ impl FlvIngest {
                         let au = codec::access_unit_avcc(body, self.nal_length_size);
                         (au.idr, self.es.video(t, t + cts, au, now)?)
                     };
-                if idr && let Some(muxer) = self.es.muxer_mut() {
-                    // Audio can arrive between the IDR and its successor.
-                    muxer.prepare_startup_audio(now);
-                    if let Some((at, packet)) = self.lead.take()
-                        && let Some(config) = muxer.audio()
-                    {
-                        let gap = t - at;
-                        // One AAC frame rounded up to RTMP milliseconds.
-                        let limit = (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate);
-                        if (0..=i64::from(limit) * 90).contains(&gap) {
-                            muxer.prepend_rtmp_audio(gap, packet)?;
+                if idr
+                    && !self.es.waiting_for_idr()
+                    && let Some(muxer) = self.es.muxer_mut()
+                {
+                    if let Some(&(last, _)) = self.lead.back() {
+                        let step = muxer.audio().map(|config| {
+                            (codec::AAC_FRAME_SAMPLES * 1000).div_ceil(config.sample_rate.max(1))
+                        });
+                        if step.is_some_and(|ms| t.saturating_sub(last) == (i64::from(ms) + 1) * 90)
+                        {
+                            self.rounded_idr = Some((t, now));
+                        } else {
+                            muxer.prepend_startup_audio(t, &mut self.lead, now)?;
+                            self.lead.clear();
                         }
                     }
+                    // Audio can also arrive between the IDR and its successor.
+                    muxer.prepare_startup_audio(now);
                 }
                 Ok(update)
             }
@@ -252,6 +280,62 @@ impl FlvIngest {
             .map_or_else(|| Bytes::copy_from_slice(body), |m| m.copy_sample(body))
     }
 
+    /// Terminal drain for this RTMP connection. Call before taking the
+    /// final receipt and moving the muxer into a new [`Self::resume`].
+    pub fn finish(&mut self, now: SystemTime) -> Update {
+        self.abandon_rounded_lead();
+        let Some(muxer) = self.es.muxer_mut() else {
+            return Update::default();
+        };
+        let (sealed, staged) = muxer.audio_units();
+        // Only a recognised 1024-sample LC stream whose entire offered
+        // prefix is accounted for can supply the terminal picture boundary.
+        let update = if self.mixed_lc
+            && self.lead.is_empty()
+            && self
+                .offered
+                .is_some_and(|n| sealed.checked_add(staged as u64) == Some(n))
+        {
+            muxer.finish_with_aac(now)
+        } else {
+            muxer.interrupt(now)
+        };
+        // A break waiting for an IDR can strand the final held packet.
+        // Only a known, single unsealed suffix may be retried. A hole,
+        // unknown count, earlier loss or later sealed packet stays unsafe.
+        if update.media_loss
+            && staged == 1
+            && muxer.audio_units() == (sealed, 0)
+            && self.lead.is_empty()
+            && self.offered.and_then(|n| n.checked_sub(1)) == Some(sealed)
+        {
+            self.offered = Some(sealed);
+        }
+        update
+    }
+
+    /// Newly sealed AAC access units, excluding configuration and any
+    /// provisional tail. Drain after each successful tag and after the
+    /// muxer's final interrupt, before taking it for the next connection.
+    /// This confirms ingest into parts only, never recording or playback.
+    ///
+    /// A cumulative count only identifies a contiguous prefix. Compare
+    /// all offered units with the sealed count plus the exact open tail.
+    /// A dropped or ignored unit makes the hint unsafe for this connection
+    /// and its successors. The owner must suppress the hint on `None`.
+    pub fn take_aac_receipts(&mut self) -> Option<u64> {
+        let offered = self.offered?;
+        let (sealed, staged) = self.muxer().map_or((0, 0), Muxer::audio_units);
+        let accounted = sealed.checked_add((staged + self.lead.len()) as u64);
+        if accounted != Some(offered) || sealed < self.acknowledged {
+            self.offered = None;
+            return None;
+        }
+        let delta = sealed - self.acknowledged;
+        self.acknowledged = sealed;
+        Some(delta)
+    }
+
     /// AAC media with explicit caller wall time and playlist/recording updates.
     pub fn audio_at(
         &mut self,
@@ -283,17 +367,20 @@ impl FlvIngest {
                     Err(IngestError::InvalidAudio)
                 }
             }
-            1 => {
+            1 if !body.is_empty() => {
                 let t = self
                     .timeline(ms)
                     .checked_mul(90)
                     .ok_or(IngestError::InvalidTimestamp)?;
-                if let Some(config) = self.audio_config() {
-                    self.remember_lead(t, body);
-                    self.es.audio_at(t, config, body, now)
+                let update = if let Some(config) = self.audio_config() {
+                    let update = self.es.audio_at(t, config, body, now)?;
+                    self.remember_lead(t, config, body)?;
+                    update
                 } else {
-                    Ok(Update::default())
-                }
+                    Update::default()
+                };
+                self.offered = self.offered.and_then(|n| n.checked_add(1));
+                Ok(update)
             }
             _ => Ok(Update::default()),
         }
@@ -318,27 +405,71 @@ impl FlvIngest {
                     self.es.set_expect_audio(true);
                 }
             }
-            1 => {
-                let t = self.timeline(ms) * 90;
+            1 if !body.is_empty() => {
+                let t = self
+                    .timeline(ms)
+                    .checked_mul(90)
+                    .ok_or(IngestError::InvalidTimestamp)?;
                 if let Some(c) = self.audio_config() {
-                    self.remember_lead(t, body);
                     self.es.audio(t, c, body)?;
+                    self.remember_lead(t, c, body)?;
                 }
+                self.offered = self.offered.and_then(|n| n.checked_add(1));
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn remember_lead(&mut self, at: i64, body: &[u8]) {
-        if self.mixed_lc
-            && self.es.muxer().is_none()
-            && self.es.declared_tracks() != Some(TrackSet::AudioOnly)
-        {
-            self.lead = (1..=MAX_LEAD_BYTES)
-                .contains(&body.len())
-                .then(|| (at, Bytes::copy_from_slice(body)));
+    fn abandon_rounded_lead(&mut self) {
+        if self.rounded_idr.take().is_some() {
+            self.lead.clear();
         }
+    }
+
+    fn remember_lead(
+        &mut self,
+        at: i64,
+        config: AacConfig,
+        body: &[u8],
+    ) -> Result<(), IngestError> {
+        if let Some((idr, now)) = self.rounded_idr.take() {
+            // The video-led ingest cannot place a negative timestamp
+            // without a prior staged frame. Only now is there evidence
+            // to admit the entire batch, under the original limits.
+            if self.mixed_lc && !self.lead.is_empty() && at == idr - 90 {
+                self.queue_lead(at, config, body);
+                if let Some(muxer) = self.es.muxer_mut() {
+                    muxer.prepend_startup_audio(idr, &mut self.lead, now)?;
+                }
+            }
+            self.lead.clear();
+        } else if self.mixed_lc && self.es.waiting_for_idr() {
+            self.queue_lead(at, config, body);
+        }
+        Ok(())
+    }
+
+    fn queue_lead(&mut self, at: i64, config: AacConfig, body: &[u8]) {
+        if !(1..=MAX_LEAD_BYTES).contains(&body.len()) {
+            self.lead.clear();
+            return;
+        }
+        if let Some(&(last, _)) = self.lead.back() {
+            // RTMP stamps are truncated or rounded milliseconds. A missing
+            // packet, repeat or clock reset must start a fresh candidate.
+            let ticks = codec::AAC_FRAME_SAMPLES * 1000;
+            let lo = i64::from(ticks / config.sample_rate) * 90;
+            let hi = i64::from(ticks.div_ceil(config.sample_rate)) * 90;
+            if !(lo..=hi).contains(&(at - last)) {
+                self.lead.clear();
+            }
+        }
+        let mut bytes = body.len() + self.lead.iter().map(|(_, p)| p.len()).sum::<usize>();
+        while self.lead.len() >= MAX_LEAD_PACKETS || bytes > MAX_LEAD_BYTES {
+            bytes -= self.lead.pop_front().expect("non-empty AAC lead").1.len();
+        }
+        self.lead.push_back((at, Bytes::copy_from_slice(body)));
     }
 
     fn note_header(&mut self, config: AacConfig, body: &[u8], canonical: bool) {
@@ -353,7 +484,7 @@ impl FlvIngest {
             && self.es.known_audio().is_none_or(|old| old == config);
         self.mixed_lc = recognised && (self.audio_only_asc_compatible.is_none() || self.mixed_lc);
         if !self.mixed_lc {
-            self.lead = None;
+            self.lead.clear();
         }
         self.audio_only_asc_compatible = Some(canonical);
     }

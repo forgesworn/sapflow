@@ -169,6 +169,10 @@ pub struct Session {
     since_ack: u64,
     tracks: Option<TrackSet>,
     media_started: bool,
+    // Advertised only by origins which can return the final count on
+    // a clean publisher close. Consumed once, after the terminal drain.
+    confirm_close: bool,
+    closed_stream: Option<u32>,
 }
 
 impl Default for Session {
@@ -196,6 +200,8 @@ impl Session {
             since_ack: 0,
             tracks: None,
             media_started: false,
+            confirm_close: false,
+            closed_stream: None,
         };
         s.control(SET_CHUNK_SIZE, &OUT_CHUNK_SIZE.to_be_bytes());
         s.writer.set_chunk_size(OUT_CHUNK_SIZE);
@@ -257,6 +263,15 @@ impl Session {
         Ok(())
     }
 
+    /// After polling to `None`, bytes can be waiting in either a partial
+    /// chunk or one of the interleaved partially assembled messages.
+    pub(crate) fn unfinished_input(&self) -> bool {
+        // Coalesced commands after close (e.g. deleteStream) are legal,
+        // but a partial message on another chunk stream is still truncated.
+        (!matches!(self.state, State::Done) && self.pos < self.input.len())
+            || self.reader.buffered() != 0
+    }
+
     /// The next event, or `None` when more input is needed.
     pub fn poll(&mut self) -> Result<Option<Event>, SessionError> {
         loop {
@@ -283,6 +298,63 @@ impl Session {
 
     /// Accepts the pending publish request: the client may send media.
     pub fn accept_publish(&mut self) {
+        self.accept_with_description("Started publishing.");
+    }
+
+    /// Accept with an optional publisher-side continuation hint. The epoch
+    /// is an opaque stream identity. The counter acknowledges raw AAC ingest
+    /// only, with no guarantee of recording or playback.
+    pub fn accept_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        self.accept_with_description(&format!(
+            "Started publishing. SF1:{:032x}:{aac_units}",
+            u128::from_be_bytes(epoch)
+        ));
+    }
+
+    /// Accept with an explicit promise to acknowledge a complete
+    /// publisher close after draining the final ingest unit.
+    pub fn accept_publish_with_receipts(&mut self, epoch: [u8; 16], aac_units: u64) {
+        if !matches!(self.state, State::Pending(_)) {
+            return;
+        }
+        self.confirm_close = true;
+        self.accept_publish_with_progress(epoch, aac_units);
+    }
+
+    /// Confirm an ordinary close only for an admitted stream which
+    /// negotiated it. A partial interleaved message prevents confirmation.
+    pub fn confirm_publish_close(&mut self, epoch: [u8; 16], aac_units: u64) {
+        if let Some(id) = self.closed_stream.take()
+            && !self.unfinished_input()
+        {
+            self.terminal_status(id, epoch, aac_units);
+        }
+    }
+
+    /// Ends the active publish with its final sealed AAC prefix. Call this
+    /// only for the authenticated owner after terminal ingest has drained.
+    /// A refusal, a client close or a repeated stop cannot produce a receipt.
+    pub fn stop_publish_with_progress(&mut self, epoch: [u8; 16], aac_units: u64) {
+        let State::Publishing(id) = self.state else {
+            return;
+        };
+        self.state = State::Done;
+        self.terminal_status(id, epoch, aac_units);
+    }
+
+    fn terminal_status(&mut self, id: u32, epoch: [u8; 16], aac_units: u64) {
+        self.on_status(
+            id,
+            "status",
+            "NetStream.Publish.Notify",
+            &format!(
+                "Stopped publishing. SF1:{:032x}:{aac_units}",
+                u128::from_be_bytes(epoch)
+            ),
+        );
+    }
+
+    fn accept_with_description(&mut self, description: &str) {
         let State::Pending(id) = self.state else {
             return;
         };
@@ -290,12 +362,7 @@ impl Session {
         self.budget = BUDGET_PUBLISHING;
         self.reader.set_budget(BUDGET_PUBLISHING);
         self.user_control(STREAM_BEGIN, &id.to_be_bytes());
-        self.on_status(
-            id,
-            "status",
-            "NetStream.Publish.Start",
-            "Started publishing.",
-        );
+        self.on_status(id, "status", "NetStream.Publish.Start", description);
     }
 
     /// Refuses the pending publish request with an `onStatus` error
@@ -503,6 +570,7 @@ impl Session {
                         _ => true,
                     };
                     if ours {
+                        self.closed_stream = self.confirm_close.then_some(id);
                         self.state = State::Done;
                         return Ok(Some(Event::Finished));
                     }
@@ -550,17 +618,21 @@ impl Session {
     }
 
     fn on_status(&mut self, stream_id: u32, level: &str, code: &str, description: &str) {
+        let mut fields = vec![
+            ("level".into(), Value::String(level.into())),
+            ("code".into(), Value::String(code.into())),
+            ("description".into(), Value::String(description.into())),
+        ];
+        if self.confirm_close && code == "NetStream.Publish.Start" {
+            fields.push(("sf1Close".into(), Value::Boolean(true)));
+        }
         self.command(
             stream_id,
             &[
                 Value::String("onStatus".into()),
                 Value::Number(0.0),
                 Value::Null,
-                Value::Object(vec![
-                    ("level".into(), Value::String(level.into())),
-                    ("code".into(), Value::String(code.into())),
-                    ("description".into(), Value::String(description.into())),
-                ]),
+                Value::Object(fields),
             ],
         );
     }
@@ -806,6 +878,119 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn publish_progress_is_bounded_and_only_follows_an_accepted_pending_request() {
+        let mut client = Client::new();
+        let mut sess = up_to_publish(&mut client);
+        let epoch = 0x123456789abcdef0_u128.to_be_bytes();
+        sess.accept_publish_with_progress(epoch, u64::MAX);
+        let replies = client.replies(&sess.take_output());
+        let st = commands(&replies[1..]);
+        assert_eq!(st[0][3].get("code"), Some(&s("NetStream.Publish.Start")));
+        assert_eq!(st[0][3].get("level"), Some(&s("status")));
+        assert_eq!(
+            st[0][3].get("description"),
+            Some(&s(
+                "Started publishing. SF1:0000000000000000123456789abcdef0:18446744073709551615"
+            ))
+        );
+        sess.accept_publish_with_progress(epoch, 1);
+        assert!(sess.take_output().is_empty());
+
+        let mut refused = up_to_publish(&mut Client::new());
+        refused.refuse_publish("NetStream.Publish.Denied", "refused");
+        refused.accept_publish_with_progress(epoch, 1);
+        assert!(!refused.take_output().windows(4).any(|b| b == b"SF1:"));
+    }
+
+    #[test]
+    fn ordinary_close_receipt_requires_advertisement_and_an_exact_close() {
+        for advertised in [false, true] {
+            let mut client = Client::new();
+            let mut sess = up_to_publish(&mut client);
+            let epoch = [5; 16];
+            if advertised {
+                sess.accept_publish_with_receipts(epoch, 2);
+            } else {
+                sess.accept_publish_with_progress(epoch, 2);
+            }
+            let replies = client.replies(&sess.take_output());
+            assert_eq!(
+                commands(&replies[1..])[0][3].get("sf1Close"),
+                advertised.then_some(&Value::Boolean(true))
+            );
+            sess.confirm_publish_close(epoch, 3);
+            assert!(sess.take_output().is_empty());
+            for stream in [2, 1] {
+                sess.feed(&client.command(
+                    0,
+                    &[s("deleteStream"), n(0.), Value::Null, n(f64::from(stream))],
+                ))
+                .expect("close");
+                assert_eq!(sess.poll(), Ok((stream == 1).then_some(Event::Finished)));
+                sess.confirm_publish_close(epoch, 7);
+                let replies = client.replies(&sess.take_output());
+                if advertised && stream == 1 {
+                    let reply = commands(&replies);
+                    assert_eq!(reply.len(), 1);
+                    assert_eq!(
+                        reply[0][3].get("description"),
+                        Some(&s(
+                            "Stopped publishing. SF1:05050505050505050505050505050505:7"
+                        ))
+                    );
+                } else {
+                    assert!(replies.is_empty());
+                }
+            }
+            sess.confirm_publish_close(epoch, 8);
+            assert!(sess.take_output().is_empty());
+        }
+    }
+
+    #[test]
+    fn stop_receipt_only_once_on_the_exact_published_message_stream() {
+        let mut client = Client::new();
+        let mut sess = Session::new();
+        client.replies(&sess.take_output());
+        for command in [
+            connect("live/"),
+            vec![s("createStream"), n(2.0), Value::Null],
+            vec![s("createStream"), n(3.0), Value::Null],
+        ] {
+            sess.feed(&client.command(0, &command)).expect("setup");
+            assert!(all(&mut sess).is_empty());
+        }
+        client.replies(&sess.take_output());
+        let publish = [s("publish"), n(4.0), Value::Null, s("event-a"), s("live")];
+        sess.feed(&client.command(2, &publish)).expect("publish");
+        assert!(matches!(sess.poll(), Ok(Some(Event::Publish { .. }))));
+
+        let epoch = 0x123456789abcdef0_u128.to_be_bytes();
+        sess.stop_publish_with_progress(epoch, 1);
+        assert!(sess.take_output().is_empty(), "pending, no admission");
+        sess.accept_publish_with_progress(epoch, 1);
+        client.replies(&sess.take_output());
+        sess.stop_publish_with_progress(epoch, u64::MAX);
+        sess.stop_publish_with_progress(epoch, 1);
+        let replies = client.replies(&sess.take_output());
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].stream_id, 2);
+        let status = commands(&replies);
+        assert_eq!(status[0][0], s("onStatus"));
+        assert_eq!(status[0][3].get("level"), Some(&s("status")));
+        assert_eq!(
+            status[0][3].get("code"),
+            Some(&s("NetStream.Publish.Notify"))
+        );
+        assert_eq!(
+            status[0][3].get("description"),
+            Some(&s(
+                "Stopped publishing. SF1:0000000000000000123456789abcdef0:18446744073709551615"
+            ))
+        );
+    }
+
+    #[test]
     fn publish_accepted_then_media_then_finished() {
         let mut client = Client::new();
         let mut sess = up_to_publish(&mut client);
@@ -818,6 +1003,8 @@ pub(crate) mod tests {
         assert_eq!(st[0][0], s("onStatus"));
         assert_eq!(st[0][3].get("code"), Some(&s("NetStream.Publish.Start")));
         assert_eq!(st[0][3].get("level"), Some(&s("status")));
+
+        assert_eq!(st[0][3].get("description"), Some(&s("Started publishing.")));
 
         let mut meta = Vec::new();
         for v in [

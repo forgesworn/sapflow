@@ -26,6 +26,9 @@ fuzz_target!(|data: &[u8]| {
         Some((quota, _)) => TsIngest::with_fragment_quota(MuxerConfig::default(), quota.clone()),
         None => TsIngest::new(MuxerConfig::default()),
     };
+    if split & 1 != 0 {
+        ing = ing.with_audio_lead();
+    }
     let mut rules = playlist::RuleCheck::default();
     for chunk in rest.chunks(usize::from(split).max(1) * 7) {
         if ing.push(chunk, std::time::SystemTime::UNIX_EPOCH).is_err() {

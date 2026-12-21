@@ -514,11 +514,28 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
         stream.lock().ingest.muxer().is_none(),
         "closed epoch releases its HLS cache"
     );
-    let body = completion(&mut fixture, "incomplete").await;
+    // The terminal error hid the restart update, but a full AAC sample
+    // already belongs to the new init. Both files finish independently.
+    let first = completion(&mut fixture, "incomplete").await;
+    let second = completion(&mut fixture, "incomplete").await;
+    assert_ne!(first["recordingId"], second["recordingId"]);
+    let (body, audio) = if first["recordingTracks"]["hasVideo"] == true {
+        (first, second)
+    } else {
+        (second, first)
+    };
     assert_eq!(
         body["recordingTracks"],
         serde_json::json!({"hasVideo": true, "hasAudio": true})
     );
+    assert_eq!(
+        audio["recordingTracks"],
+        serde_json::json!({"hasVideo": false, "hasAudio": true})
+    );
+    assert_eq!(recording_samples(&audio), 1);
+    assert_eq!(audio["recordingReason"], "ingest-error");
+    let lone = std::fs::read(audio["segmentPath"].as_str().expect("AAC file")).expect("synced AAC");
+    assert!(!lone.windows(4).any(|name| name == b"avc1"));
     let file =
         std::fs::read(body["segmentPath"].as_str().expect("old file")).expect("synced prefix");
     assert_eq!(
@@ -526,6 +543,7 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
         "do not append changed-ASC bytes to old file"
     );
     assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
+    assert_eq!(fixture.scope.observations.counts().recordings_incomplete, 2);
 }
 
 #[tokio::test]
@@ -553,28 +571,36 @@ async fn held_terminal_tail_expires_once_but_header_only_input_does_not_hold() {
 }
 
 #[tokio::test]
-async fn stale_published_drop_suppresses_unpublish_for_both_arc_and_generation_replacement() {
-    for different_arc in [false, true] {
+async fn the_registry_unpublishes_before_releasing_a_path_and_late_drop_stays_quiet() {
+    for (terminate, held) in [(true, false), (false, true), (false, false)] {
         let mut fixture = Fixture::new();
         let mut old = fixture.begin();
         Fixture::feed(&mut old);
         assert!(old.published);
+        fixture.expect_callback("publish");
         let stream = old.stream.clone();
-        if different_arc {
+        if terminate {
             assert!(fixture.app.streams.terminate(&stream, old.generation));
         } else {
-            assert!(fixture.app.streams.detach(&stream, old.generation, true));
+            let registry = &fixture.app.streams;
+            let outcome = registry.retire(&stream, old.generation, Duration::from_secs(60), held);
+            assert_eq!(matches!(outcome, Retirement::Held(_)), held);
+            assert_eq!(matches!(outcome, Retirement::Ended), !held);
         }
+        // Simulate preemption at the return from the registry, before the
+        // old socket has completed Drop. A writer can already finish, or
+        // a successor publish, so this must already be the next event.
+        fixture.expect_callback("unpublish");
         let mut next = fixture.begin();
-        assert_eq!(!Arc::ptr_eq(&stream, &next.stream), different_arc);
+        assert_eq!(Arc::ptr_eq(&stream, &next.stream), held);
         Fixture::feed(&mut next);
         assert!(next.published);
         old.end();
         assert!(next.stream.connection_media(next.generation).is_some());
         next.end();
-        let mut unpublish = 0;
+        let mut lifecycle = Vec::new();
         let mut recordings = 0;
-        let expected = if different_arc { 2 } else { 1 };
+        let expected = if held { 1 } else { 2 };
         tokio::time::timeout(Duration::from_secs(3), async {
             while recordings != expected {
                 let item = fixture
@@ -583,19 +609,23 @@ async fn stale_published_drop_suppresses_unpublish_for_both_arc_and_generation_r
                     .await
                     .expect("bounded lifecycle callback");
                 let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
-                unpublish += usize::from(body["event"] == "unpublish");
-                recordings += usize::from(body["event"] == "recordSegmentComplete");
+                if body["event"] == "recordSegmentComplete" {
+                    recordings += 1;
+                } else {
+                    lifecycle.push(body["event"].clone());
+                }
             }
         })
         .await
         .expect("actual writers finish");
         while let Ok(item) = fixture.callbacks.try_recv() {
             let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
-            unpublish += usize::from(body["event"] == "unpublish");
+            lifecycle.push(body["event"].clone());
         }
         assert_eq!(
-            unpublish, 1,
-            "only successor emits Unpublish, differentArc={different_arc}"
+            lifecycle,
+            ["publish", "unpublish"],
+            "only the successor speaks after release, terminate={terminate}, held={held}"
         );
     }
 }

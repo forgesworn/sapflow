@@ -6,10 +6,11 @@
 //! their own task so a slow disk never stalls ingest.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sapflow_core::recording::{is_recording_name, recording_file, scoped_recording_file};
 use sapflow_core::{RecordingTracks, StreamEvent, StreamPath};
@@ -23,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::callback::Callbacks;
 use crate::publish_observer::RecordingObservation;
 use crate::recording_outbox::{
-    Entry, Finished, MAX_RECORDING_GAPS, Outbox, OutboxEntry, RecordingGap,
+    Entry, Finished, MAX_RECORDING_GAPS, Outbox, OutboxEntry, RecordingGap, TimelineCheckpoint,
 };
 use crate::stream::Tracks;
 
@@ -892,7 +893,7 @@ struct Written {
     gaps: Vec<RecordingGap>,
 }
 
-fn remember_gap(gaps: &mut Vec<RecordingGap>, mut gap: RecordingGap) {
+pub(crate) fn remember_gap(gaps: &mut Vec<RecordingGap>, mut gap: RecordingGap) {
     if gaps.last().is_some_and(|last| last.at_ms >= gap.at_ms) {
         gaps.retain(|last| last.at_ms < gap.at_ms);
         gap.skipped_ms = None;
@@ -914,13 +915,76 @@ pub(crate) fn duration_ms(duration: Duration) -> u64 {
     (duration.as_secs_f64() * 1000.0).round() as u64
 }
 
+/// Never sync on every part, even under repeated loss or a failing outbox.
+/// After the first cut, refresh coverage periodically so an interruption
+/// need only leave the most recent media without a known timeline.
+#[derive(Default)]
+struct CheckpointPacing {
+    last_attempt: Option<Instant>,
+    dirty: bool,
+}
+
+impl CheckpointPacing {
+    fn due(&mut self, now: Instant) -> bool {
+        let interval = Duration::from_secs(if self.dirty { 2 } else { 30 });
+        if self
+            .last_attempt
+            .is_some_and(|last| now.duration_since(last) < interval)
+        {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        true
+    }
+}
+
 trait RecordingFile: tokio::io::AsyncWrite + tokio::io::AsyncSeek + Unpin + Send {
+    fn recording_metadata(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::fs::Metadata>> + Send {
+        // In-memory test writers have no recoverable file.
+        std::future::ready(Err(std::io::ErrorKind::Unsupported.into()))
+    }
     fn sync_recording(&mut self) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
 }
 impl RecordingFile for tokio::fs::File {
+    fn recording_metadata(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::fs::Metadata>> + Send {
+        self.metadata()
+    }
     fn sync_recording(&mut self) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
         self.sync_all()
     }
+}
+
+/// A failed media write or sync is fatal, as at finalisation. An outbox
+/// failure only costs coverage and leaves the previous checkpoint in place.
+/// Await the atomic replacement before continuing so it can never overtake
+/// a final entry or a callback acknowledgement.
+async fn checkpoint_timeline(
+    file: &mut impl RecordingFile,
+    entry: &OutboxEntry,
+    fragments: u64,
+    duration_ms: u64,
+    gaps: &[RecordingGap],
+) -> std::io::Result<bool> {
+    file.flush().await?;
+    file.sync_recording().await?;
+    let Ok(meta) = file.recording_metadata().await else {
+        tracing::warn!("recording metadata unavailable; timeline checkpoint deferred");
+        return Ok(false);
+    };
+    Ok(entry
+        .checkpoint(TimelineCheckpoint {
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.len(),
+            fragments,
+            duration_ms,
+            recording_gaps: gaps.to_vec(),
+        })
+        .await)
 }
 
 async fn finalise_file(
@@ -1071,7 +1135,15 @@ impl RecordingWriter {
         entry: Option<OutboxEntry>,
     ) {
         let written = self
-            .write_open_file(&mut file, &file_path, rx, tracks, init, receipt)
+            .write_open_file(
+                &mut file,
+                &file_path,
+                rx,
+                tracks,
+                init,
+                receipt,
+                entry.as_ref(),
+            )
             .await;
         match written {
             // A decided failure owes the app nothing: the one place an
@@ -1107,6 +1179,7 @@ impl RecordingWriter {
 
     /// Writes and syncs the file. None for a decided failure, which owes the
     /// app nothing.
+    #[allow(clippy::too_many_arguments)]
     async fn write_open_file(
         &self,
         file: &mut impl RecordingFile,
@@ -1115,6 +1188,7 @@ impl RecordingWriter {
         tracks: Tracks,
         init: bytes::Bytes,
         receipt: WriteReceipt,
+        entry: Option<&OutboxEntry>,
     ) -> Option<Written> {
         let recording_tracks =
             RecordingTracks::new(tracks.video().is_some(), tracks.audio_config().is_some())?;
@@ -1124,6 +1198,7 @@ impl RecordingWriter {
         let mut duration = Duration::ZERO;
         let mut origin = None;
         let mut gaps = Vec::new();
+        let mut checkpoints = CheckpointPacing::default();
         let mut failed = file.write_all(&init).await.is_err();
         let mut parts = 0u64;
         if failed {
@@ -1155,6 +1230,7 @@ impl RecordingWriter {
                                 origin.and_then(|base| base.recording_offset_90khz(cut.pts_90khz))
                             && duration_ms(at) > 0
                         {
+                            checkpoints.dirty = true;
                             remember_gap(
                                 &mut gaps,
                                 RecordingGap::bounded(
@@ -1162,6 +1238,29 @@ impl RecordingWriter {
                                     cut.skipped.map(duration_ms),
                                 ),
                             );
+                        }
+                        if let Some(entry) = entry
+                            && let Some(last) = gaps.last()
+                            && last.at_ms < duration_ms(duration)
+                            && checkpoints.due(Instant::now())
+                        {
+                            match checkpoint_timeline(
+                                file,
+                                entry,
+                                parts,
+                                duration_ms(duration),
+                                &gaps,
+                            )
+                            .await
+                            {
+                                Ok(stored) => checkpoints.dirty = !stored,
+                                Err(error) => {
+                                    tracing::error!(%error, "recording checkpoint media sync failed");
+                                    failed = true;
+                                    rx.close();
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(_) => {
@@ -3250,6 +3349,51 @@ mod tests {
             } else {
                 Ok(())
             })
+        }
+    }
+
+    #[test]
+    fn checkpoint_attempts_coalesce_loss_bursts_and_refresh_coverage() {
+        let start = Instant::now();
+        let mut pacing = CheckpointPacing {
+            dirty: true,
+            ..Default::default()
+        };
+        assert!(pacing.due(start));
+        // Repeated cuts and failed stores both leave dirty set.
+        assert!(!pacing.due(start + Duration::from_millis(1999)));
+        assert!(pacing.due(start + Duration::from_secs(2)));
+        pacing.dirty = false;
+        assert!(!pacing.due(start + Duration::from_secs(31)));
+        assert!(pacing.due(start + Duration::from_secs(32)));
+        pacing.dirty = true;
+        assert!(!pacing.due(start + Duration::from_secs(33)));
+        assert!(pacing.due(start + Duration::from_secs(34)));
+    }
+
+    #[tokio::test]
+    async fn no_checkpoint_is_written_after_a_media_flush_or_sync_fault() {
+        use crate::recording_outbox::tests::{Scratch, legacy};
+        let scratch = Scratch::new("checkpoint-sync");
+        let outbox = Arc::new(Outbox::open(&scratch.0).expect("outbox"));
+        let initial = legacy("live/event-a/100.mp4");
+        let handle = OutboxEntry::open(outbox.clone(), initial.clone()).await;
+        for fault in ["flush", "sync"] {
+            let mut file = FaultFile {
+                data: std::io::Cursor::new(Vec::new()),
+                fault,
+                calls: Vec::new(),
+            };
+            let gaps = [RecordingGap::bounded(900, Some(200))];
+            assert!(
+                checkpoint_timeline(&mut file, &handle, 5, 1100, &gaps)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(file.calls.first(), Some(&"flush"));
+            assert_eq!(file.calls.last(), Some(&fault));
+            let names = outbox.list(1).expect("list").0;
+            assert_eq!(outbox.read(&names[0]).expect("entry").0, initial);
         }
     }
 

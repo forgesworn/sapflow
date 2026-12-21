@@ -7,7 +7,9 @@
 //!
 //! Reports response times for plain playlist and segment requests, and the
 //! fan-out spread: for each part, how long after the first viewer received
-//! it the last one did.
+//! it the last one did. Counts full viewers completing advancing parts and
+//! gaps over five seconds between them. These are delivery gaps. The client
+//! does not decode, buffer or play media.
 //!
 //!     sapflow-bench --url http://127.0.0.1:8888/live/event-x/index.m3u8 \
 //!         --viewers 250 --secs 60
@@ -60,6 +62,11 @@ struct Stats {
     parts: HashMap<String, Vec<Instant>>,
     /// When each viewer's blocking reload for (msn, part) returned.
     playlist_updates: HashMap<(u64, u64), Vec<Instant>>,
+    /// Per-listener progress, aggregated without retaining listener identities.
+    listeners: usize,
+    advancing_parts: u64,
+    listeners_over_5s: usize,
+    longest_gap: Duration,
     errors: u64,
     /// Errors by kind and the kind of URL, for diagnosis.
     error_kinds: HashMap<String, u64>,
@@ -82,6 +89,49 @@ struct CollectionWindow {
 impl CollectionWindow {
     fn admits(self, started: Instant) -> bool {
         started >= self.start && started < self.end
+    }
+}
+
+/// Track advancing, nonempty media at completion time, including the
+/// intervals before the first and after the last delivery in the window.
+/// A repeated response to the same hint cannot hide a stalled publisher.
+struct PartProgress {
+    window: CollectionWindow,
+    previous: Option<(u64, u64)>,
+    last: Instant,
+    longest: Duration,
+    count: u64,
+}
+
+impl PartProgress {
+    fn new(window: CollectionWindow) -> Self {
+        Self {
+            window,
+            previous: None,
+            last: window.start,
+            longest: Duration::ZERO,
+            count: 0,
+        }
+    }
+
+    fn observe(&mut self, part: (u64, u64), finished: Instant) {
+        if self.previous.is_some_and(|previous| previous >= part) {
+            return;
+        }
+        self.previous = Some(part);
+        if self.window.admits(finished) {
+            self.longest = self.longest.max(finished.duration_since(self.last));
+            self.last = finished;
+            self.count += 1;
+        }
+    }
+
+    fn finish(self, stats: &mut Stats) {
+        let gap = self.longest.max(self.window.end.duration_since(self.last));
+        stats.listeners += usize::from(self.count > 0);
+        stats.advancing_parts += self.count;
+        stats.listeners_over_5s += usize::from(gap > Duration::from_secs(5));
+        stats.longest_gap = stats.longest_gap.max(gap);
     }
 }
 
@@ -289,7 +339,6 @@ fn spawn_viewers<C>(
 where
     C: Connect + Clone + Send + Sync + 'static,
 {
-    let deadline = window.end;
     let mut tasks = Vec::new();
     for i in 0..a.viewers {
         // The first `slow` viewers are the slow ones: `--slow` is at most the
@@ -303,7 +352,11 @@ where
         let delay = Duration::from_millis(a.ramp * 1000 * i as u64 / a.viewers.max(1) as u64);
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            viewer(&client, &url, deadline, &stats, full, pace).await;
+            let mut progress = PartProgress::new(window);
+            viewer(&client, &url, &mut progress, &stats, full, pace).await;
+            if full {
+                progress.finish(&mut lock(&stats));
+            }
         }));
     }
     tasks
@@ -600,7 +653,7 @@ fn attr(list: &str, name: &str) -> Option<String> {
 async fn viewer<C>(
     client: &Client<C, Empty<Bytes>>,
     index_url: &str,
-    deadline: Instant,
+    progress: &mut PartProgress,
     stats: &Arc<Mutex<Stats>>,
     full: bool,
     pace: Option<u64>,
@@ -622,7 +675,7 @@ async fn viewer<C>(
 
     let mut loops = 0u64;
     let mut media: Option<Media> = None;
-    while Instant::now() < deadline {
+    while Instant::now() < progress.window.end {
         // Every fifth reload, and at the start: a plain playlist request and
         // the newest whole segment.
         if loops.is_multiple_of(5) || media.is_none() {
@@ -674,6 +727,11 @@ async fn viewer<C>(
                 .entry((m.next.0, m.next.1))
                 .or_default()
                 .push(download.finished);
+        }
+        if let Some(download) = &part
+            && !download.body.is_empty()
+        {
+            progress.observe(m.next, download.finished);
         }
         if let Some(download) = &part
             && download.measured
@@ -744,6 +802,14 @@ fn report(a: &Args, out: &Outcome) {
         st.segment.len(),
         observed_parts,
         qualification_reach
+    );
+    println!(
+        "progress listeners {}/{} advancing_parts {} listeners_over_5s {} max_gap_ms {:.3}",
+        st.listeners,
+        a.full.unwrap_or(a.viewers).min(a.viewers) - a.slow,
+        st.advancing_parts,
+        st.listeners_over_5s,
+        st.longest_gap.as_secs_f64() * 1000.0
     );
     let mut pl_spread: Vec<Duration> = st
         .playlist_updates
@@ -851,6 +917,41 @@ fn report_slow(a: &Args, st: &Stats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_gaps_include_window_edges_and_exclude_repeated_or_late_parts() {
+        let start = Instant::now() + Duration::from_secs(2);
+        let window = CollectionWindow {
+            start,
+            end: start + Duration::from_secs(12),
+        };
+        let mut stats = Stats::default();
+        let mut listener = PartProgress::new(window);
+        listener.observe((1, 1), start - Duration::from_secs(1));
+        listener.observe((1, 1), start + Duration::from_secs(3));
+        listener.observe((1, 2), start + Duration::from_secs(6));
+        listener.observe((2, 0), start + Duration::from_secs(7));
+        listener.observe((2, 1), window.end);
+        listener.finish(&mut stats);
+        assert_eq!((stats.listeners, stats.advancing_parts), (1, 2));
+        assert_eq!(stats.longest_gap, Duration::from_secs(6));
+        assert_eq!(stats.listeners_over_5s, 1);
+
+        let mut trailing = PartProgress::new(window);
+        trailing.observe((1, 0), start + Duration::from_secs(4));
+        trailing.observe((1, 0), start + Duration::from_secs(8));
+        trailing.finish(&mut stats);
+        assert_eq!(stats.longest_gap, Duration::from_secs(8));
+        let mut steady = PartProgress::new(window);
+        for t in [0, 5, 10] {
+            steady.observe((2, t), start + Duration::from_secs(t));
+        }
+        steady.finish(&mut stats);
+        assert_eq!((stats.listeners, stats.listeners_over_5s), (3, 2));
+        PartProgress::new(window).finish(&mut stats);
+        assert_eq!((stats.listeners, stats.listeners_over_5s), (3, 3));
+        assert_eq!(stats.longest_gap, Duration::from_secs(12));
+    }
 
     #[test]
     fn qualification_reach_includes_parts_seen_by_only_one_viewer() {

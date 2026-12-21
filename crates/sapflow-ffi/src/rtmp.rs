@@ -503,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn sapflow_shutdown_reaches_the_native_client_as_closed() {
+        let (publisher, mut server) = ready(0);
+        server.stop_publish_with_progress([0x5a; 16], 123);
+        publisher
+            .feed(&server.take_output(), 2)
+            .expect("graceful stop");
+        assert_eq!(publisher.state().expect("state"), NativeRtmpState::Closed);
+        assert_eq!(publisher.next_deadline_ms().expect("timer"), None);
+        assert!(publisher.take_output().expect("output").is_empty());
+        assert_eq!(publisher.poll_event().expect("event"), None);
+    }
+
+    #[test]
     fn declared_audio_only_wire_precedes_aac_and_sends_without_any_keyframe() {
         let (publisher, mut server) = ready(0);
         publisher

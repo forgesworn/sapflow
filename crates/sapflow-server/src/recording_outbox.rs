@@ -7,7 +7,8 @@
 //! entry per recording file, named by a digest of the file's path:
 //!
 //! 1. The writer writes the entry, `open`, once it has created the file and
-//!    before it writes any of it.
+//!    before it writes any of it. After a cut it can replace that entry
+//!    with a checkpoint for a synced prefix, still open.
 //! 2. Once the file is finalised and synced, and before its callback is
 //!    queued, the writer rewrites the entry with the outcome the callback
 //!    carries (`finished`: its state, reason and duration).
@@ -35,7 +36,7 @@
 //! `live/*/` and so never this directory.
 //!
 //! Entries carry a format version. This sapflow writes version 1, or version 2
-//! for a finished recording with a timeline. Version 2 is version 1 with fields
+//! for a timeline, open or finished. Version 2 is version 1 with fields
 //! added at the top level or inside `scoped` or `finished` that an older reader may leave out. Every
 //! version 1 field keeps its meaning and its allowed values. An entry in
 //! version 2 is reported with the fields known here and is never written
@@ -70,9 +71,9 @@ pub const DIRECTORY: &str = ".sapflow-outbox";
 const LOCK: &str = ".lock";
 /// The base format used for open entries and completions without a timeline.
 const VERSION: u32 = 1;
-/// The additive format, used for new finished entries with a timeline.
+/// The additive format, used for entries with a timeline.
 const READ_VERSION: u32 = 2;
-/// The fields of [`VERSION`]: what an entry in [`READ_VERSION`] is cut down
+/// The fields we know: what an entry in [`READ_VERSION`] is cut down
 /// to before it is read. `fields_match_what_is_written` holds them to the
 /// structs below.
 const ENTRY_FIELDS: &[&str] = &[
@@ -83,6 +84,7 @@ const ENTRY_FIELDS: &[&str] = &[
     "audioRate",
     "scoped",
     "finished",
+    "timelineCheckpoint",
 ];
 const SCOPED_FIELDS: &[&str] = &[
     "eventGeneration",
@@ -116,6 +118,22 @@ pub struct Entry {
     pub scoped: Option<ScopedIdentity>,
     /// Set once the file is finalised and synced.
     pub finished: Option<Finished>,
+    /// Version 2 only. Kept off the callback and discarded on finalisation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeline_checkpoint: Option<Box<TimelineCheckpoint>>,
+}
+
+/// The identity and extent of the synced prefix to which these cuts apply.
+/// Unknown additions are ignored, like those in other version 2 fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TimelineCheckpoint {
+    pub device: u64,
+    pub inode: u64,
+    pub bytes: u64,
+    pub fragments: u64,
+    pub duration_ms: u64,
+    pub recording_gaps: Vec<RecordingGap>,
 }
 
 /// What a scoped completion carries besides the file.
@@ -161,6 +179,17 @@ impl RecordingGap {
     }
 }
 
+fn valid_timeline(gaps: &[RecordingGap], duration_ms: u64) -> bool {
+    duration_ms <= MAX_DURATION_MS
+        && gaps.len() <= MAX_RECORDING_GAPS
+        && gaps.iter().all(|gap| {
+            gap.at_ms > 0
+                && gap.at_ms < duration_ms
+                && gap.skipped_ms.is_none_or(|ms| ms <= MAX_DURATION_MS)
+        })
+        && gaps.windows(2).all(|pair| pair[0].at_ms < pair[1].at_ms)
+}
+
 impl Entry {
     pub fn new(
         file: String,
@@ -177,6 +206,7 @@ impl Entry {
             audio_rate,
             scoped,
             finished: None,
+            timeline_checkpoint: None,
         }
     }
 
@@ -224,17 +254,16 @@ impl Entry {
                 Some(rate) => self.has_audio && rate > 0,
                 None => !self.has_audio,
             };
+        let checkpoint_ok = self.timeline_checkpoint.as_ref().is_none_or(|c| {
+            self.version == READ_VERSION
+                && self.finished.is_none()
+                && c.fragments > 0
+                && c.fragments <= c.bytes / 16 // at least two box headers per fragment
+                && !c.recording_gaps.is_empty()
+                && valid_timeline(&c.recording_gaps, c.duration_ms)
+        });
         let finished_ok = self.finished.as_ref().is_none_or(|f| {
-            f.duration_ms <= MAX_DURATION_MS
-                && f.recording_gaps.len() <= MAX_RECORDING_GAPS
-                && f.recording_gaps.iter().all(|gap| {
-                    gap.at_ms > 0
-                        && gap.at_ms < f.duration_ms
-                        && gap.skipped_ms.is_none_or(|ms| ms <= MAX_DURATION_MS)
-                })
-                && f.recording_gaps
-                    .windows(2)
-                    .all(|pair| pair[0].at_ms < pair[1].at_ms)
+            valid_timeline(&f.recording_gaps, f.duration_ms)
                 && match (&f.reason, f.complete) {
                     (None, _) => true,
                     (Some(_), true) => false,
@@ -246,14 +275,16 @@ impl Entry {
             && name_ok
             && tracks_ok
             && finished_ok
+            && checkpoint_ok
     }
 
     /// Validate the format before storing an entry built by the writer.
     fn writable(&self) -> bool {
-        let has_gaps = self
-            .finished
-            .as_ref()
-            .is_some_and(|f| !f.recording_gaps.is_empty());
+        let has_gaps = self.timeline_checkpoint.is_some()
+            || self
+                .finished
+                .as_ref()
+                .is_some_and(|f| !f.recording_gaps.is_empty());
         self.check() && self.version == if has_gaps { READ_VERSION } else { VERSION }
     }
 }
@@ -650,10 +681,11 @@ fn decode(bytes: &[u8], name: &OsStr) -> Result<Entry, ReadError> {
     let newer = version.is_some_and(|version| version > u64::from(VERSION));
     if newer {
         forget_added_fields(&mut value);
-    } else if value
-        .get("finished")
-        .and_then(|f| f.get("recordingGaps"))
-        .is_some()
+    } else if value.get("timelineCheckpoint").is_some()
+        || value
+            .get("finished")
+            .and_then(|f| f.get("recordingGaps"))
+            .is_some()
     {
         return Err(ReadError::Unusable);
     }
@@ -673,7 +705,7 @@ fn decode(bytes: &[u8], name: &OsStr) -> Result<Entry, ReadError> {
     Ok(entry)
 }
 
-/// Cuts an entry in a newer format down to the fields of [`VERSION`], which
+/// Cuts an entry in a newer format down to the fields we know, which
 /// are then read as strictly as an entry of this sapflow's own.
 fn forget_added_fields(value: &mut serde_json::Value) {
     let Some(entry) = value.as_object_mut() else {
@@ -742,11 +774,25 @@ impl OutboxEntry {
                 tracing::error!(
                     file,
                     error,
-                    "recording outbox write failed; a crash now would leave this recording unreported"
+                    "recording outbox write failed; restart will use the last stored entry, if any"
                 );
                 false
             }
         }
+    }
+
+    /// Replace the open entry only after its media is synced. Keep the
+    /// writer's handle in its original format so finish can still replace
+    /// the checkpoint even when this write fails. Never rewrite a recovered
+    /// version 2 entry, which may have extensions we did not read.
+    pub(crate) async fn checkpoint(&self, checkpoint: TimelineCheckpoint) -> bool {
+        if self.entry.written_by_newer() || self.entry.finished.is_some() {
+            return false;
+        }
+        let mut entry = self.entry.clone();
+        entry.version = READ_VERSION;
+        entry.timeline_checkpoint = Some(Box::new(checkpoint));
+        Self::new(self.outbox.clone(), entry).store().await
     }
 
     /// Records the writer's outcome before its callback is queued. On a
@@ -1042,6 +1088,101 @@ pub(crate) mod tests {
         (entry, serde_json::to_vec(&value).expect("json"))
     }
 
+    fn checkpoint() -> TimelineCheckpoint {
+        TimelineCheckpoint {
+            device: 4,
+            inode: 77,
+            bytes: 12_800,
+            fragments: 4,
+            duration_ms: 1_500,
+            recording_gaps: vec![RecordingGap::bounded(900, Some(350))],
+        }
+    }
+
+    #[test]
+    fn checkpoints_are_bounded_version_two_extensions_only_on_open_entries() {
+        let mut entry = scoped(100);
+        let name = entry_name(&entry.file);
+        let read = |value: &serde_json::Value| {
+            decode(&serde_json::to_vec(value).expect("json"), OsStr::new(&name))
+        };
+        let mut old = serde_json::to_value(&entry).expect("json");
+        assert!(old.get("timelineCheckpoint").is_none());
+        old["timelineCheckpoint"] = serde_json::Value::Null;
+        assert_eq!(read(&old), Err(ReadError::Unusable));
+
+        entry.version = READ_VERSION;
+        entry.timeline_checkpoint = Some(Box::new(checkpoint()));
+        let mut good = serde_json::to_value(&entry).expect("json");
+        good["timelineCheckpoint"]["future"] = 1.into();
+        assert_eq!(read(&good), Ok(entry));
+        for (key, value) in [
+            ("fragments", 0.into()),
+            ("bytes", 15.into()),
+            ("durationMs", 900.into()),
+            ("recordingGaps", serde_json::json!([])),
+            ("recordingGaps", serde_json::json!([{"atMs":4}, {"atMs":3}])),
+            (
+                "recordingGaps",
+                serde_json::json!([{"atMs":1, "skippedMs":MAX_DURATION_MS + 1}]),
+            ),
+            (
+                "recordingGaps",
+                serde_json::to_value(
+                    (1..=33)
+                        .map(|n| RecordingGap::bounded(n, None))
+                        .collect::<Vec<_>>(),
+                )
+                .expect("json"),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad["timelineCheckpoint"][key] = value;
+            assert_eq!(read(&bad), Err(ReadError::Newer), "{key}");
+        }
+        good["finished"] = serde_json::json!({"complete":true, "durationMs":1500});
+        assert_eq!(read(&good), Err(ReadError::Newer));
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_preserves_previous_prefix_and_finish_still_replaces_it() {
+        let scratch = Scratch::new("checkpoint");
+        let outbox = Arc::new(Outbox::open(&scratch.0).expect("open"));
+        let mut writer = OutboxEntry::open(outbox.clone(), scoped(100)).await;
+        let read = || {
+            let names = outbox.list(10).expect("list").0;
+            assert_eq!(names.len(), 1);
+            outbox.read(&names[0]).expect("read").0
+        };
+        assert!(writer.checkpoint(checkpoint()).await);
+        let stored = read();
+        assert_eq!(stored.timeline_checkpoint.as_deref(), Some(&checkpoint()));
+        let mut next = checkpoint();
+        next.duration_ms += 100;
+        next.bytes += 100;
+        next.fragments += 1;
+        outbox.fail_writes.store(true, Ordering::Relaxed);
+        assert!(!writer.checkpoint(next.clone()).await);
+        assert_eq!(read(), stored);
+        outbox.fail_writes.store(false, Ordering::Relaxed);
+        let recovered = OutboxEntry::new(outbox.clone(), read());
+        assert!(!recovered.checkpoint(next.clone()).await);
+        assert_eq!(read(), stored);
+        assert!(writer.checkpoint(next.clone()).await);
+        assert_eq!(read().timeline_checkpoint.as_deref(), Some(&next));
+        writer
+            .finish(Finished {
+                complete: false,
+                reason: Some("media-loss".into()),
+                duration_ms: next.duration_ms,
+                recording_gaps: next.recording_gaps,
+            })
+            .await;
+        assert!(read().finished.is_some());
+        assert!(read().timeline_checkpoint.is_none());
+        assert!(!writer.checkpoint(checkpoint()).await);
+    }
+
     #[test]
     fn fields_match_what_is_written() {
         // The lists a newer entry is cut down to are exactly what this
@@ -1053,6 +1194,8 @@ pub(crate) mod tests {
             .as_mut()
             .expect("finished entry")
             .recording_gaps = vec![RecordingGap::bounded(100, None)];
+        // Exercise the union of the fields written by open and finished entries.
+        entry.timeline_checkpoint = Some(Box::new(checkpoint()));
         let value = serde_json::to_value(&entry).expect("json");
         let keys = |value: &serde_json::Value| {
             let mut keys: Vec<String> =

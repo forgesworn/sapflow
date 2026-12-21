@@ -2,6 +2,30 @@
 
 Notes for the release after 0.2.0-rc.1.
 
+## Concert continuity
+
+- An admitted RTMP publisher can reconcile a limited AAC tail after a
+  reconnect. On a graceful stop the server seals the last complete audio
+  part before offering a final receipt. A new process starts a new epoch.
+  Never infer successful recording or listener playback from a receipt.
+  See [the V4V contract](../v4v-contract.md).
+- For mixed H.264 and AAC over SRT, enable `SAPFLOW_TS_CONCERT_AUDIO=1`
+  before starting a performance to favour intact music when video
+  keyframes arrive late. Allow for the longer initial segment target.
+  Keep the files either side of an audio-only interval. Check for a
+  track change before declaring a missing recording. See the
+  [limits and rehearsal procedure](../reference.md#concert-audio-over-ts).
+- When testing an upgrade, retain the previous executable and a private
+  copy of the recording and callback state. Replay a pending callback
+  against a disposable endpoint and verify the first and last packet
+  of an old recording, then make and decode a fresh take. Stop accepting
+  new publications before rollback. Never run two instances against the
+  same writable state.
+- The [comparison procedure](../concert-comparison.md) measures native
+  RTMP recording and HLS output against two separate FFmpeg builds.
+  Qualify the actual proxy, player, adaptive encoder and replay worker
+  separately before increasing a show's audience limit.
+
 ## Container image
 
 - The image's server is now built with profile-guided optimisation: the
