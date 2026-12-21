@@ -1,7 +1,7 @@
 # MPEG-TS demuxer and packet writer
 
-Sapflow embeds [ForgeSworn mpegts-kit](https://github.com/forgesworn/mpegts-kit)
-(`474deb3`, local checkout) in both `sapflow-hls` and `sapflow-client`, replacing
+Sapflow embeds [ForgeSworn mpegts-kit v0.1.0](https://github.com/forgesworn/mpegts-kit/releases/tag/v0.1.0)
+(`474deb3`) in both `sapflow-hls` and `sapflow-client`, replacing
 third-party `mpeg2ts` across normal dependencies. The standalone MIT Rust crate
 is `#![no_std]` with optional `alloc`, `#![forbid(unsafe_code)]`,
 `#![deny(missing_docs)]`, zero third-party dependencies, and lint-denied
