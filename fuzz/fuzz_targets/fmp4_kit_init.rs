@@ -19,7 +19,11 @@ fn inspect_init(init: &sapflow_hls::fmp4_kit::read::ParsedInit<'_>) {
                 assert!((1..=4).contains(&cfg.nal_length_size));
             }
             TrackCodec::Aac(cfg) => {
-                let _ = (cfg.channels, cfg.sample_rate_entry, cfg.object_type_indication);
+                let _ = (
+                    cfg.channels,
+                    cfg.sample_rate_entry,
+                    cfg.object_type_indication,
+                );
                 let _ = cfg.audio_specific_config.len();
             }
             TrackCodec::Opus(cfg) => {

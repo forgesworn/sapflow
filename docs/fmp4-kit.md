@@ -167,8 +167,8 @@ and 15.2% respectively. Variable p99 fell 2.8% and fixed p99 rose 4.3%.
 
 ## Read-side parser and verification (`fmp4-kit::read`, 20 December 2026)
 
-`scripts/sync-fmp4-kit.py` now syncs upstream `fmp4-kit` (`feat/fmp4-demux`
-`e5e06a3`) including `read.rs`, a bounded, zero-copy `no_std` fMP4 parser with
+`scripts/sync-fmp4-kit.py` now syncs upstream `fmp4-kit` (`v0.2.0`, `bd8bb6a`)
+including `read.rs`, a bounded, zero-copy `no_std` fMP4 parser with
 `#![forbid(unsafe_code)]`, zero third-party dependencies, and lint-denied
 panicking constructs (`unwrap`, `expect`, `panic!`, unchecked indexing) outside
 tests. It covers `ftyp`, `moov` (`mvhd`, `mvex`/`mehd`/`trex`,

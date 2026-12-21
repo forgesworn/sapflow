@@ -6,7 +6,7 @@ import argparse
 import re
 import subprocess
 
-REV = "e5e06a36f0ed0955829e3404c52c2616cccf1a88"
+REV = "bd8bb6a492eaa3607a74740b34d6b6ae618b9ee5"
 DEST = Path(__file__).resolve().parents[1] / "crates/sapflow-hls/src/fmp4_kit"
 
 
