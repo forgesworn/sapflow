@@ -278,7 +278,8 @@ impl TranscodeSession {
     ///
     /// Frames go in decode order and every rendition comes out in presentation
     /// order. `dts_90khz` must rise from frame to frame and be no later than
-    /// `pts_90khz`, or B-frames cannot be put back in order. A frame is held
+    /// `pts_90khz`, or B-frames cannot be put back in order. It must also be no more
+    /// than a minute earlier, or frames can be left out as late. A frame is held
     /// until `dts_90khz` reaches its presentation time, so a source whose two
     /// times are equal gains no delay. No more than 16 frames are held.
     ///
@@ -346,7 +347,7 @@ impl TranscodeSession {
     ///
     /// The next frame may start again from any timestamp, and the first one shown
     /// after this is a keyframe. This waits for the encoders however long they
-    /// take.
+    /// take. After a failure, flush again for any samples that were not lost.
     pub fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
         self.pipeline.flush()
     }

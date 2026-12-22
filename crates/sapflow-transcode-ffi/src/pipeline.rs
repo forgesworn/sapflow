@@ -209,8 +209,10 @@ impl<B: Backend> Pipeline<B> {
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         let held = self.reorder.finish();
         let encoded = self.encode_in_order(held, deadline);
-        let done = self.flush_encoders(deadline);
-        encoded.and(done)
+        self.keyframe_owed = true;
+        // These frames then stay in the encoders for the next call to return.
+        encoded?;
+        self.flush_encoders(deadline)
     }
 
     fn flush_encoders(
@@ -272,7 +274,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Encodes each picture at once. A payload of `b"bad"` fails to decode and
-    /// `b"none"` gives no picture.
+    /// `b"none"` gives no picture. The samples hold their time on the encoders' clock.
     #[derive(Debug, Default)]
     struct Fake {
         kept: BTreeSet<u64>,
@@ -309,9 +311,9 @@ mod tests {
 
         fn encode(&mut self, picture: Picture, deadline: Option<Instant>) -> bool {
             assert!(self.kept.remove(&picture.token));
-            let at = Some(picture.pts_90khz + picture.clock_offset);
-            assert!(at > self.newest, "the encoders' clock has to rise");
-            self.newest = at;
+            let at = picture.pts_90khz + picture.clock_offset;
+            assert!(Some(at) > self.newest, "the encoders' clock has to rise");
+            self.newest = Some(at);
             let offset = *self.offset.get_or_insert(picture.clock_offset);
             assert_eq!(offset, picture.clock_offset, "changed without a flush");
             self.deadlines.push(deadline);
@@ -322,7 +324,7 @@ mod tests {
                 rendition_index: 0,
                 codec: CodecKind::H264,
                 config_record: None,
-                sample_data: Vec::new(),
+                sample_data: at.to_be_bytes().to_vec(),
                 pts_90khz: picture.pts_90khz,
                 dts_90khz: picture.pts_90khz,
                 keyframe: picture.force_keyframe,
@@ -349,6 +351,7 @@ mod tests {
             self.deadlines.push(deadline);
             self.offset = None;
             if self.fails_to_flush {
+                self.pending.clear();
                 return Err(TranscodeError::BackendExecutionFailed);
             }
             self.collect()
@@ -411,6 +414,15 @@ mod tests {
             [(at, true), (at + 3_000, false)]
         );
 
+        // The same failure in a flush leaves the new frame for the next one.
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+        assert_eq!(send(&mut p, at + 3_000, at, false), []);
+        p.backend.fails_to_flush = true;
+        assert_eq!(p.flush(), Err(TranscodeError::BackendExecutionFailed));
+        p.backend.fails_to_flush = false;
+        assert_eq!(shown(p.flush().expect("flush")), [(at + 3_000, true)]);
+
         // The presentation time alone is corrupt.
         let mut p = Pipeline::new(Fake::default());
         assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
@@ -421,7 +433,7 @@ mod tests {
 
     /// The fake backend checks the encoders' clock on every picture.
     #[test]
-    fn no_order_of_times_breaks_the_encoders_clock() {
+    fn no_order_of_times_breaks_the_clock_or_loses_samples() {
         const BASES: [i64; 6] = [0, 0, 0, 5_400_001, 9_000_000, MAX_PTS as i64];
         let mut state = 1_u64;
         let mut next = |below: usize| {
@@ -432,13 +444,29 @@ mod tests {
         };
         for _ in 0..2_000 {
             let mut p = Pipeline::new(Fake::default());
+            let mut decoded = 0;
+            let mut samples = Vec::new();
             for at in 0..40 {
                 let pts = BASES[next(6)] - BASES[next(6)] + (at + next(4) as i64) * 3_000;
                 let dts = BASES[next(6)] - BASES[next(6)] + at * 3_000;
-                send(&mut p, pts, dts, false);
+                if next(8) == 0 {
+                    assert!(p.submit(b"bad", pts, dts, false).is_err());
+                } else {
+                    decoded += 1;
+                    samples.extend(p.submit(b"ok", pts, dts, false).expect("submit"));
+                }
+                if next(16) == 0 {
+                    samples.extend(p.flush().expect("flush"));
+                }
             }
-            p.flush().expect("flush");
+            samples.extend(p.flush().expect("flush"));
             assert!(p.backend.kept.is_empty());
+            let late = p.telemetry().frames_dropped_late;
+            assert_eq!(samples.len() as u64 + late, decoded);
+            let clock = |s: &TranscodedSample| {
+                i64::from_be_bytes(s.sample_data.as_slice().try_into().expect("a time"))
+            };
+            assert!(samples.windows(2).all(|w| clock(&w[0]) < clock(&w[1])));
         }
     }
 
