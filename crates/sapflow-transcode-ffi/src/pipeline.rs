@@ -73,8 +73,8 @@ impl EncoderClock {
             self.offset = at.checked_sub(pts)?;
             Some(at)
         });
-        // Only corrupt times can use the clock up. Starting it again is then better
-        // than losing the session.
+        // `MAX_PTS` allows over 16,000 restarts, each a century or two long, before
+        // this can overflow. Starting again is then better than a panic.
         self.newest = Some(at.unwrap_or_else(|| {
             self.offset = 0;
             pts
@@ -113,6 +113,11 @@ impl<B: Backend> Pipeline<B> {
     /// Makes the next frame that reaches the encoders a keyframe.
     pub(crate) fn owe_keyframe(&mut self) {
         self.keyframe_owed = true;
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn owes_keyframe(&self) -> bool {
+        self.keyframe_owed
     }
 
     pub(crate) fn submit(
@@ -218,6 +223,7 @@ impl<B: Backend> Pipeline<B> {
 mod tests {
     use super::*;
     use crate::CodecKind;
+    use crate::reorder::MAX_PTS;
     use std::collections::BTreeSet;
 
     /// Encodes each picture at once. A payload of `b"bad"` fails to decode and
@@ -367,13 +373,31 @@ mod tests {
         assert_eq!(clock.offset_for(3_000), 903_000 + TIMELINE_GAP_TICKS);
         assert_eq!(clock.offset_for(-9_000_000), 9_000_000 + 909_000 + 3_000);
 
-        for corrupt in [i64::MAX, i64::MIN] {
-            let mut clock = EncoderClock::default();
-            for pts in [0, corrupt, 0, corrupt] {
-                clock.offset_for(pts);
-            }
-            let (a, b) = (clock.offset_for(3_000), clock.offset_for(6_000));
-            assert!(6_000 + b > 3_000 + a, "output goes on after {corrupt}");
+        // The largest times a picture can have, over and over.
+        let mut clock = EncoderClock::default();
+        let mut newest = i64::MIN;
+        let furthest = MAX_PTS as i64;
+        for pts in [furthest, -furthest, 0].repeat(1_000) {
+            let at = pts + clock.offset_for(pts);
+            assert!(at > newest);
+            newest = at;
+        }
+        // Past any time a picture can have, it still does not panic.
+        for pts in [i64::MAX, i64::MIN, 0, i64::MAX] {
+            clock.offset_for(pts);
+        }
+    }
+
+    #[test]
+    fn an_impossible_time_costs_only_its_own_frame() {
+        // The fake backend fails if the encoders' clock ever goes back.
+        for corrupt in [i64::MAX, i64::MIN, MAX_PTS as i64 + 1] {
+            let mut p = Pipeline::new(Fake::default());
+            assert_eq!(send(&mut p, 900_000, 900_000, false), [(900_000, false)]);
+            assert_eq!(send(&mut p, corrupt, corrupt, true), []);
+            assert_eq!(send(&mut p, 903_000, 903_000, false), [(903_000, true)]);
+            assert_eq!(send(&mut p, 906_000, 906_000, false), [(906_000, false)]);
+            assert_eq!(p.telemetry().frames_dropped_late, 1);
         }
     }
 

@@ -113,6 +113,9 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
 // keyframe, which is the next frame encoded. A frame that does not decode loses
 // no samples, but the decoder may refuse later ones until the source's next
 // keyframe.
+//
+// `out_batch` is overwritten, so free the last one first. It is empty after a
+// failure.
 SapflowTranscodeStatus sapflow_transcode_session_submit(
     void *handle,
     const uint8_t *frame_ptr,
@@ -124,6 +127,7 @@ SapflowTranscodeStatus sapflow_transcode_session_submit(
 
 // Finishes every frame sent so far, however long the encoders take. The next
 // frame may have any timestamp, and the first one shown after this is a keyframe.
+// `out_batch` is overwritten, as in submit.
 SapflowTranscodeStatus sapflow_transcode_session_flush(
     void *handle,
     SapflowTranscodeBatch *out_batch);

@@ -15,7 +15,7 @@ use crate::{
     TranscodedSample,
 };
 
-#[repr(u8)]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SapflowTranscodeStatus {
     Ok = 0,
@@ -254,6 +254,21 @@ pub extern "C" fn sapflow_transcode_session_create(
     })
 }
 
+/// Empties the caller's batch, so that freeing it after a failure does nothing.
+fn empty_batch(out_batch: *mut SapflowTranscodeBatch) -> Result<(), TranscodeError> {
+    if out_batch.is_null() {
+        return Err(TranscodeError::NullPointer);
+    }
+    // Safety: non-null, and the caller owns a batch there. `write` reads nothing.
+    unsafe {
+        out_batch.write(SapflowTranscodeBatch {
+            packets_ptr: ptr::null_mut(),
+            packets_len: 0,
+        });
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn sapflow_transcode_session_submit(
@@ -266,17 +281,22 @@ pub extern "C" fn sapflow_transcode_session_submit(
     out_batch: *mut SapflowTranscodeBatch,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if handle.is_null() || frame_ptr.is_null() || out_batch.is_null() {
+        empty_batch(out_batch)?;
+        if handle.is_null() || frame_ptr.is_null() {
             return Err(TranscodeError::NullPointer);
-        }
-        if frame_len == 0 {
-            return Err(TranscodeError::EmptyFrame);
-        }
-        if frame_len > MAX_FRAME_BYTES {
-            return Err(TranscodeError::FrameTooLarge);
         }
         // Safety: handle owned by caller until `sapflow_transcode_session_free`.
         let session = unsafe { &mut *(handle as *mut TranscodeSession) };
+        if frame_len == 0 || frame_len > MAX_FRAME_BYTES {
+            if force_keyframe {
+                session.pipeline.owe_keyframe();
+            }
+            return Err(if frame_len == 0 {
+                TranscodeError::EmptyFrame
+            } else {
+                TranscodeError::FrameTooLarge
+            });
+        }
         let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
         let out = session.submit_frame(frame, pts_90khz, dts_90khz, force_keyframe)?;
         unsafe {
@@ -293,7 +313,8 @@ pub extern "C" fn sapflow_transcode_session_flush(
     out_batch: *mut SapflowTranscodeBatch,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if handle.is_null() || out_batch.is_null() {
+        empty_batch(out_batch)?;
+        if handle.is_null() {
             return Err(TranscodeError::NullPointer);
         }
         // Safety: handle owned by caller until `sapflow_transcode_session_free`.
@@ -751,5 +772,85 @@ impl Backend for VtBridgeHandle {
 
     fn telemetry(&self) -> SessionTelemetry {
         SessionTelemetry::default()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// An `avcC` record for a small Main profile source.
+    const AVCC: [u8; 40] = [
+        1, 0x4d, 0x40, 0x0d, 0xff, 0xe1, 0, 25, 0x67, 0x4d, 0x40, 0x0d, 0xec, 0xa0, 0xa0, 0xcf,
+        0xcf, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x78, 0xa1,
+        0x4c, 0xb0, 1, 0, 4, 0x68, 0xef, 0xbc, 0x80,
+    ];
+
+    /// Whether to run a hardware test. `SAPFLOW_REQUIRE_HARDWARE` turns a skip
+    /// into a failure.
+    fn has_hardware() -> bool {
+        let found = crate::probe_capabilities().backend == BackendKind::VideoToolboxMetal;
+        assert!(
+            found || std::env::var_os("SAPFLOW_REQUIRE_HARDWARE").is_none(),
+            "SAPFLOW_REQUIRE_HARDWARE set but hardware transcoding is unavailable"
+        );
+        found
+    }
+
+    /// One rendition the size of the source.
+    fn rendition() -> SapflowTranscodeRendition {
+        let source = crate::validate_source_config(CodecKind::H264, &AVCC).expect("valid avcC");
+        SapflowTranscodeRendition {
+            id: 0,
+            codec: CodecKind::H264.to_wire(),
+            width: source.width,
+            height: source.height,
+            bitrate_bps: 1_000_000,
+            fps: 30,
+            keyframe_interval_frames: 60,
+            allow_b_frames: false,
+        }
+    }
+
+    #[test]
+    fn macos_a_refused_frame_empties_the_batch_and_passes_on_its_keyframe() {
+        if !has_hardware() {
+            return;
+        }
+        for len in [0, MAX_FRAME_BYTES + 1] {
+            let mut handle = ptr::null_mut();
+            let opened = sapflow_transcode_session_create(
+                CodecKind::H264.to_wire(),
+                AVCC.as_ptr(),
+                AVCC.len(),
+                &rendition(),
+                1,
+                &mut handle,
+            );
+            assert_eq!(opened, SapflowTranscodeStatus::Ok);
+            // Safety: the call above returned a live session, which is freed below.
+            let session = || unsafe { &*handle.cast::<TranscodeSession>() };
+            for force in [false, true] {
+                // What a caller has left after freeing an earlier batch.
+                let mut batch = SapflowTranscodeBatch {
+                    packets_ptr: ptr::dangling_mut(),
+                    packets_len: 1,
+                };
+                let frame = [0u8; 4];
+                let status = sapflow_transcode_session_submit(
+                    handle,
+                    frame.as_ptr(),
+                    len,
+                    0,
+                    0,
+                    force,
+                    &mut batch,
+                );
+                assert_eq!(status, SapflowTranscodeStatus::FrameTooLarge);
+                assert!(batch.packets_ptr.is_null() && batch.packets_len == 0);
+                assert_eq!(session().pipeline.owes_keyframe(), force);
+            }
+            sapflow_transcode_session_free(handle);
+        }
     }
 }

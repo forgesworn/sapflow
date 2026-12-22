@@ -283,8 +283,8 @@ impl TranscodeSession {
     /// timeline. This call then finishes every frame before it, and the first frame
     /// of the new timeline to be shown is a keyframe. Any other frame that has
     /// missed its place, or whose presentation time is more than a minute ahead of
-    /// the frames around it, is left out of every rendition and counted in
-    /// [`SessionTelemetry::frames_dropped_late`].
+    /// the frames around it or over a century from zero, is left out of every
+    /// rendition and counted in [`SessionTelemetry::frames_dropped_late`].
     ///
     /// With `force_keyframe` this frame is a keyframe in every rendition. If it
     /// cannot be encoded, the next frame that is encoded takes the keyframe over.

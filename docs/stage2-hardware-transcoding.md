@@ -39,7 +39,7 @@ A submit waits about five seconds in all for encoders that have stopped, however
 Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source whose two times are equal gains no delay. No more than 16 frames are held.
 
 - **Caller's part:** decode times must rise from frame to frame and be no later than presentation times. fMP4 with negative composition offsets needs its decode times moved earlier first.
-- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, or is more than a minute ahead of the frames around it.
+- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, is more than a minute ahead of the frames around it, or is over a century from zero. A wrong time less than a minute ahead is not recognised: its frame is held and shown when the stream reaches that time.
 - **New timelines:** when the times jump back by more than half a second, the session finishes every earlier frame, and the first frame shown in the new timeline is a keyframe. A smaller step back counts as a late frame. VideoToolbox requires times that rise for the whole session, so the encoders run on a clock of their own and the output carries the source's times.
 - **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and the first one shown is a keyframe.
 - **Forced keyframes:** a keyframe asked for on a frame that cannot be encoded moves to the next frame that is.

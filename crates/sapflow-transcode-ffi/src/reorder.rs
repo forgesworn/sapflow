@@ -17,6 +17,10 @@ const RESTART_TICKS: i64 = 90_000 / 2;
 /// spans 16 seconds, so a time much further ahead is corrupt.
 const MAX_HELD_TICKS: i64 = 90_000 * 60;
 
+/// The furthest a presentation time can be from zero, about a century. It leaves
+/// the encoders' clock room for every restart a stream could have.
+pub(crate) const MAX_PTS: u64 = 1 << 48;
+
 /// Whether `time` is far enough behind `newest` to mean a new timeline.
 fn jumps_back(newest: Option<i64>, time: i64) -> bool {
     newest.is_some_and(|newest| newest.saturating_sub(time) > RESTART_TICKS)
@@ -84,7 +88,8 @@ impl ReorderQueue {
         self.newest_dts = Some(newest);
 
         if let Some(frame) = decoded {
-            if self.last_released.is_some_and(|last| frame.pts <= last)
+            if frame.pts.unsigned_abs() > MAX_PTS
+                || self.last_released.is_some_and(|last| frame.pts <= last)
                 || self.held.iter().any(|h| h.pts == frame.pts)
             {
                 released.late = Some(frame);
@@ -403,15 +408,17 @@ mod tests {
     #[test]
     fn extreme_times_do_not_overflow() {
         let mut queue = ReorderQueue::default();
-        assert!(
-            queue
-                .accept(Some(frame(0, i64::MAX)), i64::MIN)
-                .ready
-                .is_empty()
-        );
-        assert_eq!(
-            queue.accept(Some(frame(1, i64::MIN)), i64::MAX).ready.len(),
-            2
-        );
+        for (token, pts, dts) in [(0, i64::MAX, i64::MIN), (1, i64::MIN, i64::MAX)] {
+            let released = queue.accept(Some(frame(token, pts)), dts);
+            assert_eq!(released.ready, []);
+            assert_eq!(released.late, Some(frame(token, pts)));
+        }
+        // The furthest times that are still accepted.
+        let furthest = MAX_PTS as i64;
+        let mut queue = ReorderQueue::default();
+        let first = queue.accept(Some(frame(0, furthest)), i64::MIN);
+        assert_eq!(first, Released::default());
+        let second = queue.accept(Some(frame(1, -furthest)), i64::MAX);
+        assert_eq!(second.ready, [frame(1, -furthest), frame(0, furthest)]);
     }
 }
