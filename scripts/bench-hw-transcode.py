@@ -4,7 +4,8 @@
 Each engine turns one source into the same two H.264 renditions, in shuffled
 rounds. FFmpeg runs twice, scaling on the GPU (`scale_vt`) and on the CPU
 (`scale`). VideoToolbox does much of its work in helper processes that belong to
-Apple, so CPU and memory cover the engine and every helper it starts.
+Apple, so CPU and memory cover the engine and every helper it starts. CPU time
+depends on the clock speed macOS picks for each core; CPU cycles do so less.
 """
 
 from __future__ import annotations
@@ -70,12 +71,12 @@ class ProcessTable:
         named = {pid: self.name(pid) for pid in self.live() - self.older}
         return {pid: name for pid, name in named.items() if name in HELPERS}
 
-    def usage(self, pid: int) -> tuple[float, int] | None:
-        """Returns CPU milliseconds and footprint bytes (`rusage_info_v4`)."""
+    def usage(self, pid: int) -> tuple[float, int, int] | None:
+        """Returns CPU milliseconds, footprint bytes and CPU cycles (`rusage_info_v4`)."""
         info = (ctypes.c_uint64 * 64)()
         if self.lib.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
             return None
-        return (info[2] + info[3]) * self.ms_per_tick, info[9]
+        return (info[2] + info[3]) * self.ms_per_tick, info[9], info[32]
 
 
 def measure(commands: list[list[str]]) -> dict:
@@ -84,6 +85,7 @@ def measure(commands: list[list[str]]) -> dict:
     older = {pid: table.usage(pid) for pid in table.older_helpers}
     helper_cpu: dict[int, float] = {}
     helper_names: dict[int, str] = {}
+    cycles: dict[int, int] = {}
     peak = {"total": 0, "own": 0}
     lock = threading.Lock()
     done = threading.Event()
@@ -91,12 +93,16 @@ def measure(commands: list[list[str]]) -> dict:
 
     def sample() -> None:
         with lock:
-            own = sum(u[1] for p in procs if p.returncode is None and (u := table.usage(p.pid)))
-            helpers = 0
+            own = helpers = 0
+            for proc in procs:
+                if proc.returncode is None and (u := table.usage(proc.pid)):
+                    cycles[proc.pid] = u[2]
+                    own += u[1]
             for pid, name in table.new_helpers().items():
                 if u := table.usage(pid):
                     helper_cpu[pid] = u[0]
                     helper_names[pid] = name
+                    cycles[pid] = u[2]
                     helpers += u[1]
             peak["own"] = max(peak["own"], own)
             peak["total"] = max(peak["total"], own + helpers)
@@ -117,7 +123,7 @@ def measure(commands: list[list[str]]) -> dict:
         sampler.start()
         for proc in procs:
             stdout, stderr = proc.stdout.read(), proc.stderr.read()
-            # The helpers stop soon after this process does, so read them once more.
+            # Read every process once more before this one and its helpers are gone.
             sample()
             _, status, ru = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
@@ -145,6 +151,7 @@ def measure(commands: list[list[str]]) -> dict:
         "wall_ms": round(wall, 1),
         "cpu_ms": round(own_cpu + sum(helper_cpu.values()), 1),
         "own_cpu_ms": round(own_cpu, 1),
+        "cpu_mcycles": round(sum(cycles.values()) / 1e6, 1),
         "peak_mib": round(peak["total"] / 2**20, 1),
         "own_peak_mib": round(peak["own"] / 2**20, 1),
         "helpers": {h: list(helper_names.values()).count(h) for h in HELPERS},
@@ -251,7 +258,7 @@ def run_workload(args: argparse.Namespace, workload: str) -> dict:
         warm = runs[1:]
         summary[engine] = {
             f"{k}_median": statistics.median(r[k] for r in warm)
-            for k in ("wall_ms", "cpu_ms", "own_cpu_ms", "peak_mib", "own_peak_mib")
+            for k in ("wall_ms", "cpu_ms", "own_cpu_ms", "cpu_mcycles", "peak_mib", "own_peak_mib")
         }
         walls = [r["wall_ms"] for r in warm]
         summary[engine]["wall_ms_range"] = [min(walls), max(walls)]

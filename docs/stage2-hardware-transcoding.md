@@ -71,33 +71,40 @@ The session schedules keyframes itself, one every `keyframe_interval_frames` for
 - **Privacy and distribution:** All processing is local in-process; zero network sockets, zero telemetry uploads, zero persistence and no third-party dependencies added to `THIRD_PARTY_LICENSES.txt` (`101` workspace crates unchanged).
 - **Fuzzing:** `fuzz/fuzz_targets/transcode_config.rs` fuzzes `validate_source_config`, `decode_wire_ladder`, `validate_ladder` and C ABI invalid/bounds guards, achieving `74,448` executions in `61` s under ASan + overflow (`cov: 1462`, `ft: 1881`, `0` crashes/leaks/timeouts). Synthetic scalar seeds under `fuzz/seeds/transcode_config/` are replayed on every `cargo test` run.
 
-## 3. Paired Apple M4 Max benchmark (VideoToolbox vs FFmpeg 8.1.2)
+## 3. Apple M4 Max benchmark against FFmpeg 8.1.2
 
-Workload: generated synthetic `1920x1080` H.264 High fMP4 (`testsrc2`, `300` frames at `30` fps, `g=30`, `bf=0`, `300/300` source frames verified by `ffmpeg -v error -xerror -f framemd5 -`) transcoded into two live H.264 rungs (`1280x720 @ 2.5 Mbps` and `854x480 @ 1.2 Mbps`, `g=30`, `bf=0`) packaged as fragmented MP4.
+`scripts/bench-hw-transcode.py` turns one generated source (`testsrc2` with noise, no B-frames, one keyframe a second) into two H.264 renditions as fragmented MP4, as fast as each program can. A 1080p source becomes 720p at 2.5 Mbps and 480p at 1.2 Mbps. A 4K or 8K source becomes 1080p at 6 Mbps and 720p at 2.5 Mbps.
 
-Peer command: `ffmpeg -hwaccel videotoolbox ... -filter_complex "[0:v]split=2[v0][v1];[v0]scale=1280:720[s0];[v1]scale=854:480[s1]" -c:v h264_videotoolbox -allow_sw 0 ...`
+FFmpeg runs twice, because it has two ways to scale. Both decode and encode with VideoToolbox, with the same profile, bitrates, keyframe interval and real-time setting as Sapflow:
 
-Environment: `Mac16,5` (16-core Apple Silicon arm64), FFmpeg `8.1.2`, `hw-transcode-bench` `sha256:577a1d8...`, one-minute load average `2.9` to `9.1` (a shared machine). Four runs of `scripts/bench-hw-transcode.py`, each 1 cold + 4 warm balanced `AB`/`BA` pairs. The table gives the range of the four warm medians.
+- **FFmpeg GPU** keeps frames in GPU memory and scales with `scale_vt`.
+- **FFmpeg CPU** copies them out and scales with `scale`.
 
-| Metric | Sapflow VT+IOSurface | FFmpeg 8.1.2 VT | Comparison (per run) |
-|---|---:|---:|---|
-| Wall time | `1,116.6` to `1,309.9` ms | `836.5` to `847.5` ms | FFmpeg `1.32x` to `1.55x` faster wall |
-| Process CPU time (`user + sys`) | `297.6` to `447.0` ms | `1,362.0` to `1,559.0` ms | Sapflow `3.0x` to `4.6x` less in its own process |
-| Peak RSS | `67.0` to `68.6` MiB | `220.1` to `221.7` MiB | Sapflow `3.2x` to `3.3x` lower in its own process |
+VideoToolbox does much of its work in Apple's helper processes (`VTDecoderXPCService` and `VTEncoderXPCService`), so CPU and memory cover the program and its helpers together.
 
-Before each rung had its own queue, the same workload took Sapflow `2,251.5` ms wall, `749.4` ms CPU and `65.5` MiB (FFmpeg `2.67x` faster wall). Decoded output is unchanged: `framemd5` of both renditions matches the earlier build in three runs out of three.
+Each cell reads Sapflow / FFmpeg GPU / FFmpeg CPU. Lower is better. All but the last row use file mode.
 
-Verified hardware telemetry per Sapflow run (`frames_decoded = 300`, `frames_encoded = 600`):
-- `hardware_accelerated = true`, `zero_copy_surface = true`, `metal_compatible_surfaces = true`
-- `gpu_surface_transfers = 600` (`IOSurface`-backed `VTPixelTransferSession` scalings, `0` CPU readbacks)
-- `EsIngest` sealed LL-HLS parts decoded cleanly (`294/294` frames via `ffmpeg -v error -xerror -f framemd5 -`; remaining `6` frames in open trailing LL-HLS part; `300/300` FFmpeg output frames verified).
+| Source | Time (ms) | CPU time (ms) | CPU cycles (millions) | Peak memory (MiB) |
+|---|---:|---:|---:|---:|
+| 1080p30 H.264 | 778 / 858 / 852 | 562 / 547 / 1,896 | 1,277 / 1,595 / 5,009 | 211 / 306 / 336 |
+| 1080p60 H.264 | 777 / 853 / 846 | 561 / 534 / 1,886 | 1,249 / 1,578 / 4,974 | 201 / 301 / 331 |
+| 4K30 H.264 | 1,434 / 2,358 / 2,331 | 953 / 1,400 / 6,540 | 1,502 / 2,287 / 13,867 | 488 / 778 / 866 |
+| 4K30 HEVC | 1,448 / 2,303 / 2,389 | 962 / 1,362 / 6,678 | 1,510 / 2,127 / 13,961 | 528 / 1,066 / 1,157 |
+| 4K60 HEVC | 1,450 / 2,332 / 2,342 | 963 / 1,352 / 6,739 | 1,520 / 2,069 / 13,835 | 505 / 1,051 / 1,154 |
+| 8K30 HEVC | 2,245 / 4,458 / 3,803 | 804 / 1,411 / 9,244 | 1,264 / 2,426 / 19,338 | 917 / 3,292 / 3,586 |
+| 1080p30 H.264, four at once | 2,160 / 2,537 / 2,412 | 2,522 / 2,858 / 8,081 | 6,008 / 7,737 / 20,779 | 844 / 1,239 / 1,345 |
+| 4K30 H.264, four at once | 2,173 / 3,294 / 3,109 | 2,446 / 3,770 / 10,726 | 4,209 / 7,306 / 27,289 | 1,747 / 3,126 / 3,637 |
+| 1080p30 H.264, live mode | 1,291 / 1,410 / 1,000 | 885 / 1,034 / 2,316 | 1,394 / 1,770 / 5,185 | 122 / 217 / 251 |
+
+Measured on 22 December 2026 on a `Mac16,5` with 16 cores. Each figure is the median of 5 shuffled rounds after a warm-up, or of 15 for one 1080p30 stream in either mode. Sources have 300 frames, or 150 for 8K and for four 4K streams. The machine was at least 88% idle before each case.
 
 ### Interpretation and caveats
 
-- **CPU and memory cover each program's own process only.** VideoToolbox does part of its work in Apple's helper processes (`VTDecoderXPCService` and `VTEncoderXPCService`), which these figures leave out for both programs. The whole-system difference is smaller than the table shows.
-- **The FFmpeg command scales on the CPU.** FFmpeg can also scale on the GPU with `scale_vt`, which uses much less CPU than this command. The CPU comparison does not apply to that path.
-- Decoded NV12 surfaces stay in `IOSurface` memory, which avoids the CPU `split`/`scale` pixel transfers in the FFmpeg command.
-- Scaling was the bottleneck, not decoding. `VTPixelTransferSessionTransferImage` blocks until it finishes, and one shared session scaled the rungs one after another: about `1,400` of `2,200` ms. An asynchronous decode was also tried on top of the per-rung queues and made no measurable difference, so decoding stays synchronous.
-- The encoders set `kVTCompressionPropertyKey_RealTime`, which Apple recommends for live work. FFmpeg leaves it off by default. In a separate shuffled comparison (medians of 7 to 9 runs), FFmpeg with `-realtime 1` took `1,047` to `1,065` ms against `1,226` ms for Sapflow, and a prototype of this bridge with the hint off took `818` ms against `887` ms for FFmpeg's default.
-- The benchmark source has no B-frames. A `bf=2` version of the same workload also yields `294` decodable frames in both renditions.
-- On M4 Max, end-to-end 3-rung mixed-codec transcoding (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) is also verified into `sapflow-hls` playlists (`RuleCheck` + `framemd5`) via `SAPFLOW_REQUIRE_FFMPEG=1 SAPFLOW_REQUIRE_HARDWARE=1 cargo test -p sapflow-transcode-ffi`. Without those two variables the hardware tests skip themselves when FFmpeg or the hardware is missing.
+- **File mode took the least time and memory in every case,** and in every round.
+- **One 1080p stream saves no CPU time against FFmpeg's GPU path.** It uses about 20% fewer CPU cycles, but macOS runs them at a lower clock speed. From 4K up both are lower.
+- **In live mode FFmpeg's CPU path finished sooner,** for 2.6 times the CPU time and twice the memory. Times varied widely with the real-time setting on: Sapflow took 857 to 1,316 ms. This test sends frames as fast as they are accepted, so it does not measure the delay of a live stream.
+- Sapflow's own code is under 1% of its process's CPU time. About half goes to Apple's scaler, `VTPixelTransferSession`, and much of the rest to messages to and from the helpers.
+- The script decodes every output with FFmpeg and counts the frames. Sapflow encodes every frame, but leaves the last LL-HLS part open, so its files end up to a fifth of a second early.
+- The source is synthetic, and picture quality is not compared here.
+- `VTPixelTransferSessionTransferImage` blocks until it finishes, so each rendition scales on its own queue. An asynchronous decode on top of that made no measurable difference, so decoding stays synchronous.
+- The tests also cover three renditions with mixed codecs (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) into `sapflow-hls` playlists: `SAPFLOW_REQUIRE_FFMPEG=1 SAPFLOW_REQUIRE_HARDWARE=1 cargo test -p sapflow-transcode-ffi`. Without those two variables the hardware tests skip themselves when FFmpeg or the hardware is missing.
