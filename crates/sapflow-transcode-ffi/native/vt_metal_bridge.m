@@ -22,7 +22,8 @@ static const int32_t VT_STATUS_BACKEND_FAILED = 7;
 
 // Each output size scales and encodes on its own serial queue. The depth bounds
 // how many decoded surfaces a slow output can hold. If a queue stays full for
-// the whole wait, submit reports a failure; flush and destroy still wait.
+// the whole wait, submit reports a failure. The same limit applies when a submit
+// has to finish an old timeline; a caller's own flush and destroy still wait.
 static const intptr_t VT_SLOT_QUEUE_DEPTH = 4;
 static const int64_t VT_SLOT_WAIT_NS = 5 * (int64_t)NSEC_PER_SEC;
 
@@ -474,6 +475,31 @@ static void vt_drain_slot_queue(SapflowVtEncoderSlot *slot) {
     dispatch_sync(slot.queue, ^{});
 }
 
+// Finishes every surface queued on every slot. With `bounded`, a slot that is
+// not done in time is marked as failed and left to finish on its own queue.
+static void vt_finish_slots(SapflowVtCtx *ctx, bool bounded) {
+    NSMutableArray<dispatch_semaphore_t> *finished = [NSMutableArray array];
+    for (SapflowVtEncoderSlot *slot in ctx.slots) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [finished addObject:done];
+        dispatch_async(slot.queue, ^{
+            @autoreleasepool {
+                if (VTCompressionSessionCompleteFrames(slot.encoder, kCMTimeInvalid) != noErr) {
+                    vt_mark_failed(ctx);
+                }
+            }
+            dispatch_semaphore_signal(done);
+        });
+    }
+    dispatch_time_t deadline =
+        bounded ? dispatch_time(DISPATCH_TIME_NOW, VT_SLOT_WAIT_NS) : DISPATCH_TIME_FOREVER;
+    for (dispatch_semaphore_t done in finished) {
+        if (dispatch_semaphore_wait(done, deadline) != 0) {
+            vt_mark_failed(ctx);
+        }
+    }
+}
+
 void sapflow_vt_probe(SapflowVtProbe *out_probe) {
     if (out_probe == NULL) {
         return;
@@ -675,7 +701,14 @@ int32_t sapflow_vt_create(
                 r->allow_b_frames ? kCFBooleanTrue : kCFBooleanFalse);
             // Every keyframe must start a segment that decodes on its own. VideoToolbox
             // allows open groups for HEVC unless told otherwise.
-            VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+            // Without B-frames no group can be open, so only then may it refuse.
+            OSStatus closedErr = VTSessionSetProperty(
+                encoder,
+                kVTCompressionPropertyKey_AllowOpenGOP,
+                kCFBooleanFalse);
+            if (closedErr != noErr && outCodec == kCMVideoCodecType_HEVC && r->allow_b_frames) {
+                return VT_STATUS_UNSUPPORTED_BACKEND;
+            }
             int32_t bitrate = (int32_t)r->bitrate_bps;
             int32_t fps = (int32_t)r->fps;
             int32_t kf = (int32_t)r->keyframe_interval_frames;
@@ -900,6 +933,7 @@ int32_t sapflow_vt_collect(
 
 int32_t sapflow_vt_flush(
     void *ctx_ptr,
+    bool bounded,
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len)
 {
@@ -911,19 +945,11 @@ int32_t sapflow_vt_flush(
     @autoreleasepool {
         OSStatus decFinish = VTDecompressionSessionFinishDelayedFrames(ctx.decoder);
         OSStatus decWait = VTDecompressionSessionWaitForAsynchronousFrames(ctx.decoder);
-        bool ok = (decFinish == noErr && decWait == noErr);
-        for (SapflowVtEncoderSlot *slot in ctx.slots) {
-            vt_drain_slot_queue(slot);
-            OSStatus compErr = VTCompressionSessionCompleteFrames(slot.encoder, kCMTimeInvalid);
-            if (compErr != noErr) {
-                ok = false;
-            }
+        if (decFinish != noErr || decWait != noErr) {
+            vt_mark_failed(ctx);
         }
-        int32_t drainStatus = vt_drain_packets(ctx, out_packets_ptr, out_packets_len);
-        if (!ok && drainStatus == VT_STATUS_OK) {
-            return VT_STATUS_BACKEND_FAILED;
-        }
-        return drainStatus;
+        vt_finish_slots(ctx, bounded);
+        return vt_drain_packets(ctx, out_packets_ptr, out_packets_len);
     }
 }
 

@@ -34,17 +34,18 @@ Decoding finishes before a submit returns; scaling and encoding do not. A submit
 
 ### Frame order
 
-Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source without B-frames gains no delay. No more than 16 frames are held.
+Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source whose two times are equal gains no delay. No more than 16 frames are held.
 
 - **Caller's part:** decode times must rise from frame to frame and be no later than presentation times. fMP4 with negative composition offsets needs its decode times moved earlier first.
-- **Late frames:** a frame whose presentation time is not after the last one encoded is left out of every rendition and counted in `SessionTelemetry::frames_dropped_late`.
-- **New timelines:** when both times go backwards, the session finishes every earlier frame before it takes the new one.
+- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, or is too far ahead to be right.
+- **New timelines:** when the times jump back by more than half a second, the session finishes every earlier frame and starts the new timeline with a keyframe. That submit takes as long as a flush, but waits at most five seconds for an encoder that has stopped. A smaller step back counts as a late frame.
+- **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and is encoded as a keyframe.
 
-HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own.
+HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own. A session is refused if an HEVC encoder with B-frames will not close its groups.
 
 ## 2. Boundary safety, privacy and fuzzing
 
-- **`unsafe` confinement:** Workspace `unsafe_code = "deny"` holds across `src/lib.rs`, `src/ladder.rs`, `src/probe.rs` and `src/reorder.rs`. `unsafe` is confined to `crates/sapflow-transcode-ffi/src/capi.rs` (C ABI entry points with `catch_unwind` + null/bounds guards and `vt_metal_bridge.m` ARC-managed FFI wrappers) and `crates/sapflow-transcode-ffi/native/vt_metal_bridge.m` (compiled only on macOS with `-Wall -Wextra -Werror`).
+- **`unsafe` confinement:** Workspace `unsafe_code = "deny"` holds across `src/lib.rs`, `src/ladder.rs`, `src/pipeline.rs`, `src/probe.rs` and `src/reorder.rs`. `unsafe` is confined to `crates/sapflow-transcode-ffi/src/capi.rs` (C ABI entry points with `catch_unwind` + null/bounds guards and `vt_metal_bridge.m` ARC-managed FFI wrappers) and `crates/sapflow-transcode-ffi/native/vt_metal_bridge.m` (compiled only on macOS with `-Wall -Wextra -Werror`).
 - **Bounds:** `1..=8` renditions per session, `<= 64 KiB` decoder configuration records, `<= 16 MiB` input frames, even dimensions `16..=7680` x `16..=4320` without upscaling above source geometry, `64 kbps..=200 Mbps`, `1..=240` fps and `1..=600` keyframe intervals.
 - **Privacy and distribution:** All processing is local in-process; zero network sockets, zero telemetry uploads, zero persistence and no third-party dependencies added to `THIRD_PARTY_LICENSES.txt` (`101` workspace crates unchanged).
 - **Fuzzing:** `fuzz/fuzz_targets/transcode_config.rs` fuzzes `validate_source_config`, `decode_wire_ladder`, `validate_ladder` and C ABI invalid/bounds guards, achieving `74,448` executions in `61` s under ASan + overflow (`cov: 1462`, `ft: 1881`, `0` crashes/leaks/timeouts). Synthetic scalar seeds under `fuzz/seeds/transcode_config/` are replayed on every `cargo test` run.

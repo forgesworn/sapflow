@@ -84,8 +84,11 @@ int32_t sapflow_vt_collect(
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len);
 
+/* Finishes every queued surface and takes the packets. With `bounded`, a
+   rendition that does not finish in time is reported as a failure. */
 int32_t sapflow_vt_flush(
     void *ctx_ptr,
+    bool bounded,
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len);
 

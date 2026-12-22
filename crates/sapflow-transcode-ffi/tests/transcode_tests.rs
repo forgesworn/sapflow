@@ -279,14 +279,25 @@ mod macos_hw_tests {
         None
     }
 
+    const TEST_PICTURE: &str = "testsrc2=size=1920x1080:rate=30";
+
     fn generate_1080p_fmp4(ffmpeg: &str, frames: u32) -> Vec<u8> {
         let encoder = ["-c:v", "libx264", "-profile:v", "high", "-bf", "0"];
-        generate_fmp4(ffmpeg, frames, &encoder)
+        generate_fmp4(ffmpeg, TEST_PICTURE, frames, &encoder)
     }
 
     /// A source whose B-frames are also used as references, so frames are
     /// decoded two places away from where they are shown.
     fn generate_b_pyramid_fmp4(ffmpeg: &str, frames: u32, codec: CodecKind) -> Vec<u8> {
+        generate_b_pyramid_of(ffmpeg, TEST_PICTURE, frames, codec)
+    }
+
+    fn generate_b_pyramid_of(
+        ffmpeg: &str,
+        picture: &str,
+        frames: u32,
+        codec: CodecKind,
+    ) -> Vec<u8> {
         let encoder: &[&str] = match codec {
             CodecKind::H264 => &[
                 "-c:v",
@@ -310,10 +321,10 @@ mod macos_hw_tests {
             ],
             CodecKind::Av1 => unreachable!(),
         };
-        generate_fmp4(ffmpeg, frames, encoder)
+        generate_fmp4(ffmpeg, picture, frames, encoder)
     }
 
-    fn generate_fmp4(ffmpeg: &str, frames: u32, encoder: &[&str]) -> Vec<u8> {
+    fn generate_fmp4(ffmpeg: &str, picture: &str, frames: u32, encoder: &[&str]) -> Vec<u8> {
         let out = Command::new(ffmpeg)
             .args([
                 "-nostdin",
@@ -322,7 +333,7 @@ mod macos_hw_tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1920x1080:rate=30",
+                picture,
                 "-frames:v",
                 &frames.to_string(),
                 "-pix_fmt",
@@ -353,31 +364,43 @@ mod macos_hw_tests {
     }
 
     fn decode_framemd5_count(ffmpeg: &str, mp4: &[u8]) -> usize {
+        String::from_utf8_lossy(&decode(ffmpeg, mp4, &["-f", "framemd5"]))
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .count()
+    }
+
+    /// The brightness of each frame shown, for a source of plain frames.
+    fn decode_brightness(ffmpeg: &str, mp4: &[u8]) -> Vec<u8> {
+        let output = ["-vf", "scale=2:2", "-pix_fmt", "yuv420p", "-f", "rawvideo"];
+        // Four brightness bytes, then one of each colour.
+        decode(ffmpeg, mp4, &output)
+            .chunks(6)
+            .map(|frame| frame[0])
+            .collect()
+    }
+
+    fn decode(ffmpeg: &str, mp4: &[u8], output: &[&str]) -> Vec<u8> {
         let mut child = Command::new(ffmpeg)
-            .args([
-                "-nostdin", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "framemd5", "-",
-            ])
+            .args(["-nostdin", "-v", "error", "-xerror", "-i", "pipe:0"])
+            .args(output)
+            .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn ffmpeg framemd5");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(mp4)
-            .expect("write mp4");
+            .expect("spawn ffmpeg");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mp4 = mp4.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&mp4).expect("write mp4"));
         let out = child.wait_with_output().expect("wait ffmpeg");
+        writer.join().expect("write mp4");
         assert!(
             out.status.success(),
             "ffmpeg decode failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-            .count()
+        out.stdout
     }
 
     struct SourceFrame {
@@ -530,6 +553,9 @@ mod macos_hw_tests {
 
     #[test]
     fn macos_probe_reports_videotoolbox_and_metal() {
+        if !has_hardware() {
+            return;
+        }
         let caps = probe_capabilities();
         assert_eq!(caps.backend, BackendKind::VideoToolboxMetal);
         assert!(caps.iosurface_zero_copy);
@@ -600,6 +626,14 @@ mod macos_hw_tests {
         all_samples: &[TranscodedSample],
         renditions: usize,
     ) -> Vec<usize> {
+        package(all_samples, renditions)
+            .iter()
+            .map(|mp4| decode_framemd5_count(ffmpeg, mp4))
+            .collect()
+    }
+
+    /// Packages each rendition as LL-HLS and returns its sealed parts as one fMP4.
+    fn package(all_samples: &[TranscodedSample], renditions: usize) -> Vec<Vec<u8>> {
         let cfg = MuxerConfig {
             part_min: Duration::from_millis(200),
             segment_min: Duration::from_secs(1),
@@ -651,7 +685,7 @@ mod macos_hw_tests {
             }
         }
 
-        let mut decoded = Vec::new();
+        let mut packaged = Vec::new();
         for (idx, ing) in ingests.iter().enumerate() {
             let muxer = ing.muxer().expect("muxer created");
             assert!(muxer.has_content(), "rendition {idx} has content");
@@ -668,9 +702,9 @@ mod macos_hw_tests {
                     fmp4.extend_from_slice(&p.data);
                 }
             }
-            decoded.push(decode_framemd5_count(ffmpeg, &fmp4));
+            packaged.push(fmp4);
         }
-        decoded
+        packaged
     }
 
     #[test]
@@ -741,6 +775,76 @@ mod macos_hw_tests {
     }
 
     #[test]
+    fn macos_each_time_keeps_its_own_picture() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        // Each frame is four steps brighter than the one before it.
+        let picture = "color=size=32x18:rate=30,format=yuv420p,\
+            geq=lum='16+4*N':cb=128:cr=128,scale=1920:1080";
+        for codec in [CodecKind::H264, CodecKind::Hevc] {
+            let source = generate_b_pyramid_of(ffmpeg, picture, 48, codec);
+            let (config, frames) = read_source(&source);
+            let samples = finishes(move || {
+                let mut session = TranscodeSession::new(codec, &config, &two_rungs())
+                    .expect("create VideoToolbox session");
+                let mut samples = Vec::new();
+                for frame in &frames {
+                    samples.extend(
+                        session
+                            .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                            .expect("submit hardware frame"),
+                    );
+                }
+                samples.extend(session.flush().expect("flush hardware session"));
+                samples
+            });
+            for (rendition, mp4) in package(&samples, 2).iter().enumerate() {
+                let shown = decode_brightness(ffmpeg, mp4);
+                assert!(shown.len() >= 40, "{codec:?} {rendition}: {shown:?}");
+                assert!(
+                    shown
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &level)| usize::from(level).abs_diff(16 + 4 * i) <= 1),
+                    "{codec:?} {rendition}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn macos_a_source_with_late_presentation_times_loses_nothing() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        // Two seconds between the two times keeps as many surfaces held as the
+        // session allows.
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 60));
+        finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for frame in &frames {
+                samples.extend(
+                    session
+                        .submit_frame(&frame.data, frame.pts_90k + 180_000, frame.dts_90k, false)
+                        .expect("submit hardware frame"),
+                );
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+            assert_eq!(samples.len(), frames.len() * 2);
+            assert_eq!(session.telemetry().frames_dropped_late, 0);
+        });
+    }
+
+    #[test]
     fn macos_session_continues_when_timestamps_start_again() {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;
@@ -748,9 +852,13 @@ mod macos_hw_tests {
         if !has_hardware() {
             return;
         }
-        let (avcc, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 30, CodecKind::H264));
+        // The restart falls inside the encoders' own keyframe interval.
+        let (avcc, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 24, CodecKind::H264));
         finishes(move || {
-            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+            let [plain, mut with_b_frames] = two_rungs();
+            with_b_frames.allow_b_frames = true;
+            let ladder = [plain, with_b_frames];
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &ladder)
                 .expect("create VideoToolbox session");
             let mut samples = Vec::new();
             for _ in 0..2 {
@@ -766,14 +874,19 @@ mod macos_hw_tests {
 
             let mut shown_order: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
             shown_order.sort_unstable();
-            let twice = shown_order.repeat(2);
             for rendition in 0..2 {
-                let pts: Vec<i64> = samples
+                let out: Vec<_> = samples
                     .iter()
                     .filter(|s| s.rendition_index == rendition)
-                    .map(|s| s.pts_90khz)
                     .collect();
-                assert_eq!(pts, twice, "rendition {rendition} order");
+                assert_eq!(out.len(), frames.len() * 2, "rendition {rendition}");
+                // The first timeline is finished before the second begins.
+                for timeline in out.chunks(frames.len()) {
+                    assert!(timeline[0].keyframe, "rendition {rendition}");
+                    let mut pts: Vec<i64> = timeline.iter().map(|s| s.pts_90khz).collect();
+                    pts.sort_unstable();
+                    assert_eq!(pts, shown_order, "rendition {rendition} order");
+                }
             }
             assert_eq!(session.telemetry().frames_dropped_late, 0);
         });

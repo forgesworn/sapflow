@@ -9,6 +9,19 @@
 /// reordering, so holding more means the source timestamps are wrong.
 pub(crate) const MAX_HELD_FRAMES: usize = 16;
 
+/// How far times must jump back, on the 90 kHz clock, to mean a new timeline
+/// rather than jitter.
+const RESTART_TICKS: i64 = 90_000 / 2;
+
+/// The most time a full queue can span. At one frame a second 17 frames span 16
+/// seconds, so a wider span means a corrupt presentation time.
+const MAX_HELD_TICKS: i64 = 90_000 * 60;
+
+/// Whether `time` is far enough behind `newest` to mean a new timeline.
+fn jumps_back(newest: Option<i64>, time: i64) -> bool {
+    newest.is_some_and(|newest| newest.saturating_sub(time) > RESTART_TICKS)
+}
+
 /// One decoded frame, identified by the token given to the decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DecodedFrame {
@@ -22,7 +35,7 @@ pub(crate) struct DecodedFrame {
 pub(crate) struct Released {
     /// Frames to encode now, in presentation order.
     pub(crate) ready: Vec<DecodedFrame>,
-    /// A frame that arrived after its place had passed. It must not be encoded.
+    /// A frame that missed its place or can never reach it. It must not be encoded.
     pub(crate) late: Option<DecodedFrame>,
 }
 
@@ -44,11 +57,13 @@ impl ReorderQueue {
     /// Whether a frame belongs to a new timeline, so everything already held must
     /// be encoded and [`finish`](Self::finish)ed before it.
     ///
-    /// Both times have to go backwards. A decode time that only slips behind the
-    /// last one is jitter, and restarting there would split a group of B-frames.
+    /// Its presentation time has to jump back, and its decode time has to agree:
+    /// either by jumping back too, or by being no later than the presentation
+    /// time. The second case is a normal frame after a corrupt one far in the
+    /// future. Without it, every later frame would count as late.
     pub(crate) fn restarts_at(&self, pts: i64, dts: i64) -> bool {
-        self.newest_dts.is_some_and(|newest| dts < newest)
-            && self.last_released.is_some_and(|last| pts <= last)
+        let shown = self.last_released.or(self.held.first().map(|h| h.pts));
+        jumps_back(shown, pts) && (dts <= pts || jumps_back(self.newest_dts, dts))
     }
 
     /// Records a frame submitted with decode time `dts`.
@@ -56,7 +71,11 @@ impl ReorderQueue {
     /// `decoded` is `None` when the decoder produced no picture for it.
     pub(crate) fn accept(&mut self, decoded: Option<DecodedFrame>, dts: i64) -> Released {
         let mut released = Released::default();
-        let newest = self.newest_dts.map_or(dts, |newest| newest.max(dts));
+        // A small slip back is jitter. After a large one the old time was wrong.
+        let newest = match self.newest_dts {
+            Some(newest) if !jumps_back(Some(newest), dts) => newest.max(dts),
+            _ => dts,
+        };
         self.newest_dts = Some(newest);
 
         if let Some(frame) = decoded {
@@ -70,9 +89,18 @@ impl ReorderQueue {
             }
         }
 
-        let due = self.held.partition_point(|h| h.pts <= newest);
-        let over = self.held.len().saturating_sub(MAX_HELD_FRAMES);
-        let count = due.max(over);
+        let mut count = self.held.partition_point(|h| h.pts <= newest);
+        if self.held.len() - count > MAX_HELD_FRAMES {
+            // Only an insertion can overfill the queue, so `late` is free.
+            let span = self.held[MAX_HELD_FRAMES + count]
+                .pts
+                .saturating_sub(self.held[count].pts);
+            if span > MAX_HELD_TICKS {
+                released.late = self.held.pop();
+            } else {
+                count += 1;
+            }
+        }
         if let Some(last) = self.held[..count].last() {
             self.last_released = Some(last.pts);
         }
@@ -173,15 +201,109 @@ mod tests {
         assert_eq!(queue.accept(None, 2).ready, [frame(0, 2)]);
     }
 
-    #[test]
-    fn times_that_both_go_back_start_a_new_timeline() {
+    /// Feeds `(pts, dts)` pairs in frames at 30 fps, restarting where told to, and
+    /// returns the presentation times in the order they come out.
+    fn run_with_restarts(frames: &[(i64, i64)]) -> Vec<i64> {
         let mut queue = ReorderQueue::default();
-        assert!(!queue.restarts_at(1_000, 1_000));
-        assert_eq!(queue.accept(Some(frame(0, 1_000)), 1_000).ready.len(), 1);
+        let mut out = Vec::new();
+        for (token, &(pts, dts)) in frames.iter().enumerate() {
+            let (pts, dts) = (pts * 3_000, dts * 3_000);
+            if queue.restarts_at(pts, dts) {
+                out.extend(queue.finish());
+            }
+            out.extend(queue.accept(Some(frame(token as u64, pts)), dts).ready);
+        }
+        out.extend(queue.finish());
+        out.iter().map(|f| f.pts / 3_000).collect()
+    }
+
+    #[test]
+    fn times_that_jump_back_start_a_new_timeline() {
+        let mut queue = ReorderQueue::default();
+        assert!(!queue.restarts_at(900_000, 900_000));
+        assert_eq!(
+            queue.accept(Some(frame(0, 900_000)), 900_000).ready.len(),
+            1
+        );
         assert!(queue.restarts_at(0, 0));
-        assert!(!queue.restarts_at(1_001, 1_001));
+        assert!(!queue.restarts_at(903_000, 903_000));
+        assert!(!queue.restarts_at(855_000, 855_000), "half a second");
+        assert!(queue.restarts_at(854_999, 854_999));
+        // Presentation before decode is wrong by itself, but not when both jump.
+        assert!(!queue.restarts_at(0, 900_000));
+        assert!(queue.restarts_at(0, 3_000));
         assert!(queue.finish().is_empty());
         assert_eq!(queue.accept(Some(frame(1, 0)), 0).ready, [frame(1, 0)]);
+    }
+
+    #[test]
+    fn a_timeline_can_restart_before_anything_was_released() {
+        assert_eq!(
+            run_with_restarts(&[(1_002, 1_000), (2, 0), (6, 1), (4, 2), (3, 3)]),
+            [1_002, 2, 3, 4, 6]
+        );
+        // Nothing decoded at all: only the decode time has to be forgotten.
+        let mut queue = ReorderQueue::default();
+        assert!(queue.accept(None, 3_000_000).ready.is_empty());
+        assert!(queue.accept(Some(frame(0, 6_000)), 0).ready.is_empty());
+    }
+
+    #[test]
+    fn a_small_slip_drops_the_late_frame_and_keeps_the_order() {
+        assert_eq!(
+            run_with_restarts(&[(2, 0), (6, 1), (4, 4), (3, 3), (5, 5)]),
+            [2, 4, 5, 6]
+        );
+        assert_eq!(run_with_restarts(&[(0, 0), (3, 3), (2, 2)]), [0, 3]);
+    }
+
+    #[test]
+    fn one_corrupt_decode_time_does_not_spoil_the_rest() {
+        // The second frame's decode time is far ahead, so one B-frame is lost.
+        assert_eq!(
+            run_with_restarts(&[
+                (1, 0),
+                (4, 9_000),
+                (2, 2),
+                (3, 3),
+                (7, 4),
+                (5, 5),
+                (6, 6),
+                (8, 7),
+            ]),
+            [1, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn corrupt_presentation_times_do_not_stop_the_output() {
+        // Every tenth frame of an I P B B stream claims to be days ahead.
+        let mut frames = Vec::new();
+        let mut good = Vec::new();
+        for group in 0..100 {
+            let at = group * 3;
+            for (pts, dts) in [(at + 3, at), (at + 1, at + 1), (at + 2, at + 2)] {
+                if frames.len() % 10 == 9 {
+                    frames.push((100_000_000 + 1_000_000 * pts, dts));
+                } else {
+                    frames.push((pts, dts));
+                    good.push(pts);
+                }
+            }
+        }
+        good.sort_unstable();
+        let out = run_with_restarts(&frames);
+        let kept: Vec<i64> = out.into_iter().filter(|&pts| pts < 1_000_000).collect();
+        assert_eq!(kept, good);
+    }
+
+    #[test]
+    fn output_recovers_after_a_corrupt_time_was_released() {
+        // Both times of one frame are far ahead, so it is released at once.
+        assert_eq!(
+            run_with_restarts(&[(0, 0), (90_000, 90_000), (2, 2), (3, 3)]),
+            [0, 90_000, 2, 3]
+        );
     }
 
     #[test]

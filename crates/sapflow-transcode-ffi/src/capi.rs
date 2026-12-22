@@ -7,6 +7,7 @@ use std::ptr;
 use std::slice;
 
 use crate::ladder::ValidatedSourceConfig;
+use crate::pipeline::Backend;
 use crate::reorder::DecodedFrame;
 use crate::{
     BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
@@ -453,6 +454,7 @@ mod macos_vt {
         ) -> i32;
         fn sapflow_vt_flush(
             ctx_ptr: *mut c_void,
+            bounded: bool,
             out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
             out_packets_len: *mut usize,
         ) -> i32;
@@ -596,11 +598,10 @@ mod macos_vt {
             }
             Ok(Self { raw })
         }
+    }
 
-        /// Decodes one frame and keeps its surface under `token` until
-        /// [`encode`](Self::encode) or [`discard`](Self::discard) takes it.
-        /// Returns whether the decoder produced a picture.
-        pub(crate) fn decode(
+    impl Backend for VtBridgeHandle {
+        fn decode(
             &mut self,
             frame: &[u8],
             pts_90khz: i64,
@@ -625,20 +626,15 @@ mod macos_vt {
             Ok(has_picture)
         }
 
-        /// Queues a decoded surface on every rendition and returns whether all of
-        /// them took it. If not, the next [`collect`](Self::collect) or
-        /// [`flush`](Self::flush) reports a failure.
-        pub(crate) fn encode(&mut self, frame: &DecodedFrame) -> bool {
+        fn encode(&mut self, frame: &DecodedFrame) -> bool {
             unsafe { sapflow_vt_encode(self.raw, frame.token, frame.pts, frame.force_keyframe) }
         }
 
-        /// Releases a decoded surface without encoding it.
-        pub(crate) fn discard(&mut self, token: u64) {
+        fn discard(&mut self, token: u64) {
             unsafe { sapflow_vt_discard(self.raw, token) };
         }
 
-        /// Takes the samples that are ready.
-        pub(crate) fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
             let mut pkt_ptr = ptr::null_mut();
             let mut pkt_len = 0usize;
             let rc = unsafe { sapflow_vt_collect(self.raw, &mut pkt_ptr, &mut pkt_len) };
@@ -649,10 +645,10 @@ mod macos_vt {
             Ok(packets)
         }
 
-        pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        fn flush(&mut self, bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
             let mut pkt_ptr = ptr::null_mut();
             let mut pkt_len = 0usize;
-            let rc = unsafe { sapflow_vt_flush(self.raw, &mut pkt_ptr, &mut pkt_len) };
+            let rc = unsafe { sapflow_vt_flush(self.raw, bounded, &mut pkt_ptr, &mut pkt_len) };
             let packets = convert_packets(pkt_ptr, pkt_len)?;
             if rc != 0 {
                 return Err(status_err(rc, false));
@@ -660,7 +656,7 @@ mod macos_vt {
             Ok(packets)
         }
 
-        pub(crate) fn telemetry(&self) -> SessionTelemetry {
+        fn telemetry(&self) -> SessionTelemetry {
             let mut st = SapflowVtStats::default();
             let rc = unsafe { sapflow_vt_stats(self.raw, &mut st) };
             if rc != 0 {
@@ -699,8 +695,11 @@ impl VtBridgeHandle {
     ) -> Result<Self, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
+}
 
-    pub(crate) fn decode(
+#[cfg(not(target_os = "macos"))]
+impl Backend for VtBridgeHandle {
+    fn decode(
         &mut self,
         _frame: &[u8],
         _pts_90khz: i64,
@@ -710,21 +709,21 @@ impl VtBridgeHandle {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    pub(crate) fn encode(&mut self, _frame: &DecodedFrame) -> bool {
+    fn encode(&mut self, _frame: &DecodedFrame) -> bool {
         false
     }
 
-    pub(crate) fn discard(&mut self, _token: u64) {}
+    fn discard(&mut self, _token: u64) {}
 
-    pub(crate) fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+    fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+    fn flush(&mut self, _bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    pub(crate) fn telemetry(&self) -> SessionTelemetry {
+    fn telemetry(&self) -> SessionTelemetry {
         SessionTelemetry::default()
     }
 }

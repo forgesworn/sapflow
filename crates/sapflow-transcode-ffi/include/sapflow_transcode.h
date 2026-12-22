@@ -95,11 +95,18 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
 
 // Takes frames in decode order. `dts_90khz` must rise from frame to frame and be
 // no later than `pts_90khz`. Every rendition comes out in presentation order; a
-// decoded frame that cannot be is left out of all of them.
+// decoded frame that cannot be is left out of all of them. A frame is held until
+// `dts_90khz` reaches its presentation time, and no more than 16 are held.
+//
+// When the times jump back by more than half a second, the frame starts a new
+// timeline. This call then finishes every earlier frame, which can take as long
+// as a flush but waits only a few seconds for an encoder that has stopped, and
+// encodes the new frame as a keyframe.
 //
 // Returns the output samples that are ready, which may belong to earlier frames.
 // Scaling and encoding continue after this returns, so their failures are
-// reported by a later submit or by flush.
+// reported by a later submit or by flush. An error discards the samples that
+// were ready.
 SapflowTranscodeStatus sapflow_transcode_session_submit(
     void *handle,
     const uint8_t *frame_ptr,
@@ -109,6 +116,8 @@ SapflowTranscodeStatus sapflow_transcode_session_submit(
     bool force_keyframe,
     SapflowTranscodeBatch *out_batch);
 
+// Finishes every frame sent so far, however long the encoders take. The next
+// frame may have any timestamp and is encoded as a keyframe.
 SapflowTranscodeStatus sapflow_transcode_session_flush(
     void *handle,
     SapflowTranscodeBatch *out_batch);
