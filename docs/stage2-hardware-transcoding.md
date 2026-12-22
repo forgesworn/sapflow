@@ -15,7 +15,7 @@ compressed H.264/HEVC in (avcC / hvcC + 4-byte length-prefixed AU)
          -> one serial queue per rung (at most 4 decoded surfaces waiting)
               |-- same size rung --> direct CVImageBuffer (zero copy, zero scale)
               +-- downscale rung --> VTPixelTransferSession -> IOSurface CVPixelBufferPool
-              -> VTCompressionSession (HW required, RealTime, closed groups, no B-frames by default)
+              -> VTCompressionSession (HW required, live or file mode, closed groups, no B-frames by default)
   -> compressed H.264/HEVC out (canonical avcC/hvcC + AVCC/HVCC sample)
   -> [sapflow-hls EsIngest + RuleCheck + LL-HLS fMP4]
 ```
@@ -47,6 +47,22 @@ Frames go in decode order and every rendition comes out in presentation order. A
 HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own. A session is refused if an HEVC encoder with B-frames will not close its groups.
 
 `allow_b_frames` is not ready for use. VideoToolbox then gives some samples a decode time later than their presentation time, and the session does not correct it.
+
+### Live and file modes
+
+`TranscodeSession::new` opens a live session. `TranscodeSession::with_mode`, or `sapflow_transcode_session_create_with_mode` in C, can open one in file mode instead.
+
+- **Live** is for frames that arrive as they are captured. Every encoder sets `kVTCompressionPropertyKey_RealTime`.
+- **File** is for a source that is already complete. The encoders are told not to pace themselves for real time, so the job finishes sooner. When several streams share the encoder, the slowest frames can take longer to come out than in live mode.
+
+`SessionTelemetry::real_time_encoding` reports what the encoders say they are doing.
+
+### Keyframes
+
+The session schedules keyframes itself, one every `keyframe_interval_frames` for each rendition, and counts again from any forced keyframe. The encoder's own limit is twice that and is only a fallback. A busy encoder in file mode can add keyframes of its own, and it counts its interval from those, so without the schedule each size would have its keyframes on different frames.
+
+- In live mode, keyframes fall exactly on the schedule.
+- In file mode, every scheduled keyframe is present in every rendition with the same interval, and a rendition may have a few more.
 
 ## 2. Boundary safety, privacy and fuzzing
 
