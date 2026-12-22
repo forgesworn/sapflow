@@ -46,8 +46,32 @@ fn check_playlists(muxer: &crate::Muxer, expected_video: &str, expected_audio: &
     assert!(check.is_ok(), "RuleCheck failed: {check:?}\n{media}");
 }
 
-fn decode_framemd5(mp4: &[u8]) -> usize {
-    let mut child = Command::new("ffmpeg")
+fn find_enhanced_rtmp_ffmpeg() -> Option<String> {
+    let out = Command::new("ffmpeg").arg("-version").output().ok();
+    let ver = out
+        .as_ref()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let major = ver
+        .lines()
+        .next()
+        .and_then(|line| line.split("ffmpeg version ").nth(1))
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|m| m.trim_start_matches('n').parse::<u32>().ok())
+        .unwrap_or(0);
+    // Enhanced RTMP (hvc1/av01/Opus in FLV) requires FFmpeg 7+.
+    if major >= 7 {
+        return Some("ffmpeg".to_owned());
+    }
+    if std::env::var_os("SAPFLOW_REQUIRE_FFMPEG").is_some() {
+        panic!("SAPFLOW_REQUIRE_FFMPEG is set, but FFmpeg >= 7 is required (got: {ver})");
+    }
+    None
+}
+
+fn decode_framemd5(ffmpeg: &str, mp4: &[u8]) -> usize {
+    let mut child = Command::new(ffmpeg)
         .args([
             "-nostdin", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "framemd5", "-",
         ])
@@ -78,8 +102,8 @@ fn decode_framemd5(mp4: &[u8]) -> usize {
     frames
 }
 
-fn generate_ffmpeg(args: &[&str]) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
+fn generate_ffmpeg(ffmpeg: &str, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(ffmpeg)
         .arg("-nostdin")
         .arg("-loglevel")
         .arg("error")
@@ -120,33 +144,39 @@ fn parse_flv_tags(bytes: &[u8]) -> Vec<(u8, u32, Vec<u8>)> {
 
 #[test]
 fn ffmpeg_hevc_aac_ts_and_enhanced_rtmp_ingest_decode_cleanly() {
-    let ts = generate_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x240:rate=30:d=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:d=2",
-        "-c:v",
-        "libx265",
-        "-preset",
-        "ultrafast",
-        "-x265-params",
-        "keyint=30:min-keyint=30:scenecut=0:bframes=0",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-b:a",
-        "128k",
-        "-f",
-        "mpegts",
-        "pipe:1",
-    ]);
+    let Some(ffmpeg_bin) = find_enhanced_rtmp_ffmpeg() else {
+        return;
+    };
+    let ts = generate_ffmpeg(
+        &ffmpeg_bin,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=2",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=30:min-keyint=30:scenecut=0:bframes=0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ],
+    );
 
     let mut ts_ing = TsIngest::new(MuxerConfig::default());
     for (i, chunk) in ts.chunks(7 * TS_PACKET_SIZE).enumerate() {
@@ -159,35 +189,38 @@ fn ffmpeg_hevc_aac_ts_and_enhanced_rtmp_ingest_decode_cleanly() {
         .expect("HEVC+AAC TS finish");
     let ts_mux = ts_ing.muxer().expect("HEVC+AAC TS muxer started");
     check_playlists(ts_mux, "hvc1.", "mp4a.40.2");
-    assert!(decode_framemd5(&collect_fmp4(ts_mux)) >= 100);
+    assert!(decode_framemd5(&ffmpeg_bin, &collect_fmp4(ts_mux)) >= 100);
 
-    let flv = generate_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x240:rate=30:d=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:d=2",
-        "-c:v",
-        "libx265",
-        "-preset",
-        "ultrafast",
-        "-x265-params",
-        "keyint=30:min-keyint=30:scenecut=0:bframes=0",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-b:a",
-        "128k",
-        "-f",
-        "flv",
-        "pipe:1",
-    ]);
+    let flv = generate_ffmpeg(
+        &ffmpeg_bin,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=2",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=30:min-keyint=30:scenecut=0:bframes=0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-f",
+            "flv",
+            "pipe:1",
+        ],
+    );
     let mut flv_ing = FlvIngest::new(MuxerConfig::default());
     for (kind, ms, body) in parse_flv_tags(&flv) {
         let now = NOW + Duration::from_millis(u64::from(ms));
@@ -200,40 +233,46 @@ fn ffmpeg_hevc_aac_ts_and_enhanced_rtmp_ingest_decode_cleanly() {
     let _ = flv_ing.finish(NOW + Duration::from_secs(2));
     let flv_mux = flv_ing.muxer().expect("HEVC+AAC FLV muxer started");
     check_playlists(flv_mux, "hvc1.", "mp4a.40.2");
-    assert!(decode_framemd5(&collect_fmp4(flv_mux)) >= 100);
+    assert!(decode_framemd5(&ffmpeg_bin, &collect_fmp4(flv_mux)) >= 100);
 }
 
 #[test]
 fn ffmpeg_av1_opus_enhanced_rtmp_and_h264_opus_ts_decode_cleanly() {
-    let av1_flv = generate_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=160x120:rate=30:d=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:d=2",
-        "-c:v",
-        "libsvtav1",
-        "-preset",
-        "12",
-        "-g",
-        "30",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        "-b:a",
-        "96k",
-        "-frame_duration",
-        "20",
-        "-f",
-        "flv",
-        "pipe:1",
-    ]);
+    let Some(ffmpeg_bin) = find_enhanced_rtmp_ffmpeg() else {
+        return;
+    };
+    let av1_flv = generate_ffmpeg(
+        &ffmpeg_bin,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=2",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-b:a",
+            "96k",
+            "-frame_duration",
+            "20",
+            "-f",
+            "flv",
+            "pipe:1",
+        ],
+    );
 
     let mut flv_ing = FlvIngest::new(MuxerConfig::default());
     for (kind, ms, body) in parse_flv_tags(&av1_flv) {
@@ -247,41 +286,44 @@ fn ffmpeg_av1_opus_enhanced_rtmp_and_h264_opus_ts_decode_cleanly() {
     let _ = flv_ing.finish(NOW + Duration::from_secs(2));
     let flv_mux = flv_ing.muxer().expect("AV1+Opus FLV muxer started");
     check_playlists(flv_mux, "av01.", "Opus");
-    assert!(decode_framemd5(&collect_fmp4(flv_mux)) >= 100);
+    assert!(decode_framemd5(&ffmpeg_bin, &collect_fmp4(flv_mux)) >= 100);
 
-    let opus_ts = generate_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x240:rate=30:d=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:d=2",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-g",
-        "30",
-        "-bf",
-        "0",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        "-b:a",
-        "96k",
-        "-frame_duration",
-        "20",
-        "-f",
-        "mpegts",
-        "pipe:1",
-    ]);
+    let opus_ts = generate_ffmpeg(
+        &ffmpeg_bin,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "30",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-b:a",
+            "96k",
+            "-frame_duration",
+            "20",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ],
+    );
 
     let mut ts_ing = TsIngest::new(MuxerConfig::default());
     for (i, chunk) in opus_ts.chunks(7 * TS_PACKET_SIZE).enumerate() {
@@ -294,40 +336,46 @@ fn ffmpeg_av1_opus_enhanced_rtmp_and_h264_opus_ts_decode_cleanly() {
         .expect("H264+Opus TS finish");
     let ts_mux = ts_ing.muxer().expect("H264+Opus TS muxer started");
     check_playlists(ts_mux, "avc1.", "Opus");
-    assert!(decode_framemd5(&collect_fmp4(ts_mux)) >= 100);
+    assert!(decode_framemd5(&ffmpeg_bin, &collect_fmp4(ts_mux)) >= 100);
 }
 
 #[test]
-fn constructed_av1_opus_mpegts_ingest_and_enhanced_rtmp_edge_cases() {
-    let av1_flv = generate_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=160x120:rate=30:d=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:d=2",
-        "-c:v",
-        "libsvtav1",
-        "-preset",
-        "12",
-        "-g",
-        "30",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "libopus",
-        "-ac",
-        "2",
-        "-b:a",
-        "64k",
-        "-frame_duration",
-        "20",
-        "-f",
-        "flv",
-        "pipe:1",
-    ]);
+fn constructed_av1_opus_mpegts_ingest_and_decode_when_ffmpeg_present() {
+    let Some(ffmpeg_bin) = find_enhanced_rtmp_ffmpeg() else {
+        return;
+    };
+    let av1_flv = generate_ffmpeg(
+        &ffmpeg_bin,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:d=2",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-b:a",
+            "64k",
+            "-frame_duration",
+            "20",
+            "-f",
+            "flv",
+            "pipe:1",
+        ],
+    );
 
     let pmt_pid = Pid::new(0x1000).expect("pmt pid");
     let av1_pid = Pid::new(0x0100).expect("av1 pid");
@@ -462,8 +510,11 @@ fn constructed_av1_opus_mpegts_ingest_and_enhanced_rtmp_edge_cases() {
         .expect("finish");
     let muxer = ts_ing.muxer().expect("AV1+Opus TS muxer");
     check_playlists(muxer, "av01.", "Opus");
-    assert!(decode_framemd5(&collect_fmp4(muxer)) >= 20);
+    assert!(decode_framemd5(&ffmpeg_bin, &collect_fmp4(muxer)) >= 20);
+}
 
+#[test]
+fn enhanced_rtmp_edge_cases_and_codec_epoch_switch_work_without_external_tools() {
     // Enhanced RTMP avc1, colorInfo metadata ignore, SequenceEnd ignore, and legacy refusal.
     let mut flv = FlvIngest::new(MuxerConfig::default());
     flv.video(0, &[0xd4, b'h', b'v', b'c', b'1', 0, 1, 2], NOW)

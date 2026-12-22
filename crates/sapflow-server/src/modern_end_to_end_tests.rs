@@ -35,8 +35,36 @@ fn latest_recording(dir: &Path) -> PathBuf {
     mp4s.pop().expect("recorded mp4 written")
 }
 
-fn verify_framemd5_file(path: &Path) -> usize {
-    let out = Command::new("ffmpeg")
+fn find_live_tools() -> Option<String> {
+    let ff = Command::new("ffmpeg").arg("-version").output().ok();
+    let srt = Command::new("srt-live-transmit")
+        .arg("-version")
+        .output()
+        .ok();
+    let srt_ok = srt.is_some();
+    let ver = ff
+        .as_ref()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let major = ver
+        .lines()
+        .next()
+        .and_then(|line| line.split("ffmpeg version ").nth(1))
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|m| m.trim_start_matches('n').parse::<u32>().ok())
+        .unwrap_or(0);
+    if srt_ok && major >= 7 {
+        return Some("ffmpeg".to_owned());
+    }
+    if std::env::var_os("SAPFLOW_REQUIRE_FFMPEG").is_some() {
+        panic!("SAPFLOW_REQUIRE_FFMPEG is set, but FFmpeg >= 7 or srt-live-transmit is missing");
+    }
+    None
+}
+
+fn verify_framemd5_file(ffmpeg: &str, path: &Path) -> usize {
+    let out = Command::new(ffmpeg)
         .args([
             "-nostdin",
             "-v",
@@ -108,6 +136,9 @@ async fn wait_for_multivariant(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_server_ingests_hevc_and_av1_enhanced_rtmp_with_clean_hls_and_recording() {
+    let Some(ffmpeg_bin) = find_live_tools() else {
+        return;
+    };
     let (mut app, scratch) = app(true);
     Arc::get_mut(&mut app)
         .expect("sole app")
@@ -130,7 +161,7 @@ async fn live_server_ingests_hevc_and_av1_enhanced_rtmp_with_clean_hls_and_recor
     // 1. Enhanced RTMP HEVC + AAC -> LL-HLS hvc1 + mp4a.40.2 + clean MP4 decode.
     let hevc_event = "event-m5-hevc-rtmp";
     let hevc_url = format!("rtmp://{rtmp_addr}/live/{hevc_event}");
-    let hevc_pub = Command::new("ffmpeg")
+    let hevc_pub = Command::new(&ffmpeg_bin)
         .args([
             "-nostdin",
             "-loglevel",
@@ -178,12 +209,12 @@ async fn live_server_ingests_hevc_and_av1_enhanced_rtmp_with_clean_hls_and_recor
     );
     app.recording_limits.writers_finished().await;
     let hevc_dir = scratch.0.join("live").join(hevc_event);
-    assert!(verify_framemd5_file(&latest_recording(&hevc_dir)) >= 80);
+    assert!(verify_framemd5_file(&ffmpeg_bin, &latest_recording(&hevc_dir)) >= 80);
 
     // 2. Enhanced RTMP AV1 + Opus -> LL-HLS av01 + Opus + clean MP4 decode.
     let av1_event = "event-m5-av1-rtmp";
     let av1_url = format!("rtmp://{rtmp_addr}/live/{av1_event}");
-    let av1_pub = Command::new("ffmpeg")
+    let av1_pub = Command::new(&ffmpeg_bin)
         .args([
             "-nostdin",
             "-loglevel",
@@ -234,13 +265,16 @@ async fn live_server_ingests_hevc_and_av1_enhanced_rtmp_with_clean_hls_and_recor
     );
     app.recording_limits.writers_finished().await;
     let av1_dir = scratch.0.join("live").join(av1_event);
-    assert!(verify_framemd5_file(&latest_recording(&av1_dir)) >= 80);
+    assert!(verify_framemd5_file(&ffmpeg_bin, &latest_recording(&av1_dir)) >= 80);
 
     server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_recording() {
+    let Some(ffmpeg_bin) = find_live_tools() else {
+        return;
+    };
     let (mut app, scratch) = app(true);
     Arc::get_mut(&mut app)
         .expect("sole app")
@@ -320,7 +354,7 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
         ff_args.extend(a_args.into_iter().map(str::to_owned));
         ff_args.extend(["-f".to_owned(), "mpegts".to_owned(), "pipe:1".to_owned()]);
 
-        let mut ff = std::process::Command::new("ffmpeg")
+        let mut ff = std::process::Command::new(&ffmpeg_bin)
             .args(&ff_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -351,7 +385,7 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
         }
         app.recording_limits.writers_finished().await;
         let rec_dir = scratch.0.join("live").join(event);
-        assert!(verify_framemd5_file(&latest_recording(&rec_dir)) >= 80);
+        assert!(verify_framemd5_file(&ffmpeg_bin, &latest_recording(&rec_dir)) >= 80);
     }
 
     server_task.abort();

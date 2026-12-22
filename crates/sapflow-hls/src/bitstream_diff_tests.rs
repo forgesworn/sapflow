@@ -261,10 +261,27 @@ fn h264_sps_pps_and_adts_match_reference_on_ts_fixtures() {
     assert!(checked_adts > 20);
 }
 
+fn find_ffmpeg() -> Option<&'static str> {
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return Some("ffmpeg");
+    }
+    if std::env::var_os("SAPFLOW_REQUIRE_FFMPEG").is_some() {
+        panic!("SAPFLOW_REQUIRE_FFMPEG is set, but `ffmpeg` is missing from PATH");
+    }
+    None
+}
+
 #[test]
 fn hevc_av1_and_opus_match_live_ffmpeg_ffprobe() {
+    let Some(ffmpeg_bin) = find_ffmpeg() else {
+        return;
+    };
     // 1. HEVC TS + fMP4 parity against FFmpeg libx265 + ffprobe
-    let hevc_ts = Command::new("ffmpeg")
+    let hevc_ts = Command::new(ffmpeg_bin)
         .args([
             "-hide_banner",
             "-v",
@@ -341,7 +358,7 @@ fn hevc_av1_and_opus_match_live_ffmpeg_ffprobe() {
     assert!(parsed_sps.codec_string(b"hvc1").starts_with("hvc1."));
 
     // 2. AV1 + Opus fMP4 + Opus MPEG-TS parity against FFmpeg libsvtav1 + libopus
-    let av1_mp4 = Command::new("ffmpeg")
+    let av1_mp4 = Command::new(ffmpeg_bin)
         .args([
             "-hide_banner",
             "-v",
@@ -408,7 +425,7 @@ fn hevc_av1_and_opus_match_live_ffmpeg_ffprobe() {
     assert!(tu.keyframe);
 
     // 3. Opus in MPEG-TS (ETSI TS 103 428) against FFmpeg mpegts libopus
-    let opus_ts = Command::new("ffmpeg")
+    let opus_ts = Command::new(ffmpeg_bin)
         .args([
             "-hide_banner",
             "-v",
