@@ -78,9 +78,9 @@ The session schedules keyframes itself, one every `keyframe_interval_frames` for
 FFmpeg runs twice, because it has two ways to scale. Both decode and encode with VideoToolbox, with the same profile, bitrates, keyframe interval and real-time setting as Sapflow:
 
 - **FFmpeg GPU** keeps frames in GPU memory and scales with `scale_vt`.
-- **FFmpeg CPU** copies them out and scales with `scale`.
+- **FFmpeg CPU** copies them out and scales with `scale` at its default setting, bicubic.
 
-VideoToolbox does much of its work in Apple's helper processes (`VTDecoderXPCService` and `VTEncoderXPCService`), so CPU and memory cover the program and its helpers together.
+VideoToolbox does much of its work in Apple's helper processes (`VTDecoderXPCService` and `VTEncoderXPCService`), so CPU and memory cover the program and its helpers together, read every 10 ms.
 
 Each cell reads Sapflow / FFmpeg GPU / FFmpeg CPU. Lower is better. All but the last row use file mode.
 
@@ -93,18 +93,19 @@ Each cell reads Sapflow / FFmpeg GPU / FFmpeg CPU. Lower is better. All but the 
 | 4K60 HEVC | 1,450 / 2,332 / 2,342 | 963 / 1,352 / 6,739 | 1,520 / 2,069 / 13,835 | 505 / 1,051 / 1,154 |
 | 8K30 HEVC | 2,245 / 4,458 / 3,803 | 804 / 1,411 / 9,244 | 1,264 / 2,426 / 19,338 | 917 / 3,292 / 3,586 |
 | 1080p30 H.264, four at once | 2,160 / 2,537 / 2,412 | 2,522 / 2,858 / 8,081 | 6,008 / 7,737 / 20,779 | 844 / 1,239 / 1,345 |
-| 4K30 H.264, four at once | 2,173 / 3,294 / 3,109 | 2,446 / 3,770 / 10,726 | 4,209 / 7,306 / 27,289 | 1,747 / 3,126 / 3,637 |
+| 4K30 H.264, four at once | 2,188 / 3,287 / 2,531 | 2,440 / 3,760 / 10,286 | 4,291 / 7,258 / 27,086 | 1,758 / 3,113 / 3,641 |
 | 1080p30 H.264, live mode | 1,291 / 1,410 / 1,000 | 885 / 1,034 / 2,316 | 1,394 / 1,770 / 5,185 | 122 / 217 / 251 |
 
-Measured on 22 December 2026 on a `Mac16,5` with 16 cores. Each figure is the median of 5 shuffled rounds after a warm-up, or of 15 for one 1080p30 stream in either mode. Sources have 300 frames, or 150 for 8K and for four 4K streams. The machine was at least 88% idle before each case.
+Measured on 22 December 2026 on a `Mac16,5` with 16 cores. Each figure is the median of 5 shuffled rounds after a warm-up, or of 15 for one 1080p30 stream in either mode and for four 4K streams. Sources have 300 frames, or 150 for 8K and for four 4K streams. A separate check found the machine at least 88% idle before each case.
 
 ### Interpretation and caveats
 
-- **File mode took the least time and memory in every case,** and in every round.
-- **One 1080p stream saves no CPU time against FFmpeg's GPU path.** It uses about 20% fewer CPU cycles, but macOS runs them at a lower clock speed. From 4K up both are lower.
-- **In live mode FFmpeg's CPU path finished sooner,** for 2.6 times the CPU time and twice the memory. Times varied widely with the real-time setting on: Sapflow took 857 to 1,316 ms. This test sends frames as fast as they are accepted, so it does not measure the delay of a live stream.
-- Sapflow's own code is under 1% of its process's CPU time. About half goes to Apple's scaler, `VTPixelTransferSession`, and much of the rest to messages to and from the helpers.
+- **In file mode Sapflow took the least time and memory in every case,** and in every round. The closest was four 4K streams, where FFmpeg's CPU path took 2,428 to 3,068 ms and Sapflow 2,148 to 2,222 ms.
+- **In file mode one 1080p stream saves no CPU time against FFmpeg's GPU path.** It uses about 20% fewer CPU cycles, but macOS runs them at a lower clock speed. From 4K up both are lower.
+- **In live mode FFmpeg's CPU path finished sooner,** for 2.6 times the CPU time and twice the memory. Times varied widely with the real-time setting on: 857 to 1,316 ms for Sapflow, 1,154 to 1,433 ms for FFmpeg GPU and 930 to 1,129 ms for FFmpeg CPU. This test sends frames as fast as they are accepted, so it does not measure the delay of a live stream.
+- **FFmpeg's CPU path gives the better picture.** Sapflow and FFmpeg's GPU path both use Apple's scaler and score the same, to within 0.1 dB. FFmpeg's CPU path scores about 1 to 4 dB higher from 1080p and 4K, and 6 to 11 dB higher from 8K. The smallest rendition has the widest gap. These are luma PSNR figures over 120 frames of the same kind of source, measured apart from the script with FFmpeg's `psnr` filter against the source scaled three ways (bicubic, area and Lanczos). A cleaner source widens the gap.
+- In a separate Time Profiler run of one 1080p30 stream in file mode, Sapflow's own code was under 1% of its process's CPU time. About half went to Apple's scaler, `VTPixelTransferSession`, and much of the rest to messages to and from the helpers.
 - The script decodes every output with FFmpeg and counts the frames. Sapflow encodes every frame, but leaves the last LL-HLS part open, so its files end up to a fifth of a second early.
-- The source is synthetic, and picture quality is not compared here.
+- The source is synthetic, so real footage may give different figures.
 - `VTPixelTransferSessionTransferImage` blocks until it finishes, so each rendition scales on its own queue. An asynchronous decode on top of that made no measurable difference, so decoding stays synchronous.
 - The tests also cover three renditions with mixed codecs (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) into `sapflow-hls` playlists: `SAPFLOW_REQUIRE_FFMPEG=1 SAPFLOW_REQUIRE_HARDWARE=1 cargo test -p sapflow-transcode-ffi`. Without those two variables the hardware tests skip themselves when FFmpeg or the hardware is missing.

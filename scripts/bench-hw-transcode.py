@@ -91,13 +91,16 @@ def measure(commands: list[list[str]]) -> dict:
     done = threading.Event()
     procs: list[subprocess.Popen] = []
 
-    def sample() -> None:
+    def sample() -> set[int]:
+        """Reads every program and helper still running, and returns the programs read."""
+        read = set()
         with lock:
             own = helpers = 0
             for proc in procs:
                 if proc.returncode is None and (u := table.usage(proc.pid)):
                     cycles[proc.pid] = u[2]
                     own += u[1]
+                    read.add(proc.pid)
             for pid, name in table.new_helpers().items():
                 if u := table.usage(pid):
                     helper_cpu[pid] = u[0]
@@ -106,6 +109,7 @@ def measure(commands: list[list[str]]) -> dict:
                     helpers += u[1]
             peak["own"] = max(peak["own"], own)
             peak["total"] = max(peak["total"], own + helpers)
+        return read
 
     def keep_sampling() -> None:
         while not done.wait(0.01):
@@ -113,6 +117,7 @@ def measure(commands: list[list[str]]) -> dict:
 
     sampler = threading.Thread(target=keep_sampling)
     own_cpu = 0.0
+    missed_final_reads = 0
     outputs = []
     start = time.perf_counter()
     try:
@@ -123,8 +128,9 @@ def measure(commands: list[list[str]]) -> dict:
         sampler.start()
         for proc in procs:
             stdout, stderr = proc.stdout.read(), proc.stderr.read()
-            # Read every process once more before this one and its helpers are gone.
-            sample()
+            # Read this program once more before it is gone. A helper can exit first; its
+            # figures then end at its last regular reading, about 10 ms earlier at most.
+            missed_final_reads += proc.pid not in sample()
             _, status, ru = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
             own_cpu += (ru.ru_utime + ru.ru_stime) * 1000.0
@@ -156,6 +162,7 @@ def measure(commands: list[list[str]]) -> dict:
         "own_peak_mib": round(peak["own"] / 2**20, 1),
         "helpers": {h: list(helper_names.values()).count(h) for h in HELPERS},
         "other_helpers_cpu_ms": round(others, 1),
+        "missed_final_reads": missed_final_reads,
         "outputs": outputs,
     }
 
@@ -262,6 +269,8 @@ def run_workload(args: argparse.Namespace, workload: str) -> dict:
         }
         walls = [r["wall_ms"] for r in warm]
         summary[engine]["wall_ms_range"] = [min(walls), max(walls)]
+        # Programs that were gone before their last reading, so their cycles fall short.
+        summary[engine]["missed_final_reads"] = sum(r["missed_final_reads"] for r in warm)
     return {
         "source": f"{size} {fps} fps {codec} {mbps} Mbps testsrc2 with noise",
         "outputs": [f"{s} H.264 {b} bps" for s, b in rungs],
