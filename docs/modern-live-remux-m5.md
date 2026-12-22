@@ -90,3 +90,10 @@ avoiding an unrequested outbound dial / SSRF surface inside the origin server.
   - `rtmp_session`: `3,358,174` runs (`1,201` s, `cov: 3225`, `ft: 12518`, peak RSS `511` MiB).
 - **FFmpeg 8.1 head-to-head scorecard:** See
   [ffmpeg-remux-scorecard-2026-12-21.md](ffmpeg-remux-scorecard-2026-12-21.md).
+- **Hosted Linux x86-64 CI (`scripts/smoke.sh` with FFmpeg `n8.1.3-27` WHIP):**
+  [PR #159 CI run `50947464221`](https://github.com/forgesworn/sapflow/actions/runs/50947464221)
+  (merged `686bf1b`) passed all jobs (`Format, clippy, tests`, `Smoke test`
+  with FFmpeg 8.1.3 WHIP muxer, three parallel `Fuzz` shards at 60 s per target,
+  `iOS SDK checkpoint tests`, `Android current SDK and app`, and
+  `Opaque real-time browser scheduler`), closing the FFmpeg 8.1+ WHIP smoke
+  gap left by local macOS Homebrew FFmpeg 8.0.1.
