@@ -1,0 +1,533 @@
+use std::ptr;
+
+#[cfg(not(target_os = "macos"))]
+use sapflow_transcode_ffi::TranscodeSession;
+use sapflow_transcode_ffi::{
+    CodecKind, MAX_CONFIG_BYTES, MAX_FRAME_BYTES, MAX_RENDITIONS, RenditionSpec,
+    SapflowTranscodeBatch, SapflowTranscodeRendition, SapflowTranscodeStatus,
+    SapflowTranscodeTelemetry, TranscodeError, decode_wire_ladder, probe_capabilities,
+    sapflow_transcode_batch_free, sapflow_transcode_probe, sapflow_transcode_session_create,
+    sapflow_transcode_session_free, sapflow_transcode_session_telemetry, validate_ladder,
+    validate_source_config,
+};
+
+// Build a valid H.264 `avcC` record via sapflow-hls without hardcoding byte counts.
+fn sample_avcc_320p() -> (Vec<u8>, u16, u16) {
+    let sps: &[u8] = &[
+        0x67, 0x4d, 0x40, 0x0d, 0xec, 0xa0, 0xa0, 0xcf, 0xcf, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00,
+        0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x78, 0xa1, 0x4c, 0xb0,
+    ];
+    let pps: &[u8] = &[0x68, 0xef, 0xbc, 0x80];
+    let need = sapflow_hls::bitstream_kit::h264::avcc_encoded_len(sps, pps).expect("avcc len");
+    let mut out = vec![0u8; need];
+    sapflow_hls::bitstream_kit::h264::write_avcc(sps, pps, &mut out).expect("write avcc");
+    let cfg = sapflow_hls::codec::H264Config::new(sps, pps).expect("valid sps/pps");
+    (out, cfg.width, cfg.height)
+}
+
+fn sample_rendition(id: u8, codec: CodecKind, width: u16, height: u16) -> RenditionSpec {
+    RenditionSpec {
+        id,
+        codec,
+        width,
+        height,
+        bitrate_bps: 1_500_000,
+        fps: 30,
+        keyframe_interval_frames: 60,
+        allow_b_frames: false,
+    }
+}
+
+#[test]
+fn validates_source_and_ladder_bounds() {
+    assert_eq!(
+        validate_source_config(CodecKind::H264, &[]),
+        Err(TranscodeError::EmptyConfig)
+    );
+    let oversized = vec![0u8; MAX_CONFIG_BYTES + 1];
+    assert_eq!(
+        validate_source_config(CodecKind::H264, &oversized),
+        Err(TranscodeError::ConfigTooLarge)
+    );
+    assert_eq!(
+        validate_source_config(CodecKind::H264, &[1, 2, 3]),
+        Err(TranscodeError::InvalidConfig)
+    );
+    let (avcc, w, h) = sample_avcc_320p();
+    assert_eq!(
+        validate_source_config(CodecKind::Av1, &avcc),
+        Err(TranscodeError::UnsupportedCodec)
+    );
+
+    let src = validate_source_config(CodecKind::H264, &avcc).expect("valid sample avcC");
+    assert_eq!((src.width, src.height), (w, h));
+
+    assert_eq!(
+        validate_ladder(w, h, &[]),
+        Err(TranscodeError::InvalidLadder)
+    );
+
+    let too_many: Vec<_> = (0..=MAX_RENDITIONS)
+        .map(|i| sample_rendition(i as u8, CodecKind::H264, w, h))
+        .collect();
+    assert_eq!(
+        validate_ladder(w, h, &too_many),
+        Err(TranscodeError::InvalidLadder)
+    );
+
+    // Upscaling above source dimensions is rejected.
+    assert_eq!(
+        validate_ladder(w, h, &[sample_rendition(0, CodecKind::H264, 1920, 1080)]),
+        Err(TranscodeError::InvalidLadder)
+    );
+    // Odd heights are rejected.
+    assert_eq!(
+        validate_ladder(w, h, &[sample_rendition(0, CodecKind::H264, w, h + 1)]),
+        Err(TranscodeError::InvalidLadder)
+    );
+    // Duplicate IDs are rejected.
+    assert_eq!(
+        validate_ladder(
+            w,
+            h,
+            &[
+                sample_rendition(1, CodecKind::H264, w, h),
+                sample_rendition(1, CodecKind::H264, 160, 120),
+            ]
+        ),
+        Err(TranscodeError::InvalidLadder)
+    );
+
+    // Valid mixed-codec ladder passes.
+    assert_eq!(
+        validate_ladder(
+            w,
+            h,
+            &[
+                sample_rendition(0, CodecKind::H264, w, h),
+                sample_rendition(1, CodecKind::Hevc, 160, 120),
+            ]
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn decodes_wire_ladder_descriptor() {
+    let (avcc, w, h) = sample_avcc_320p();
+    let mut wire = Vec::new();
+    wire.push(CodecKind::H264.to_wire());
+    wire.extend_from_slice(&(avcc.len() as u16).to_be_bytes());
+    wire.push(2);
+    wire.extend_from_slice(&avcc);
+
+    // Rendition 0: full res H.264 2.5 Mbps 30 fps kf 60.
+    wire.push(0);
+    wire.push(CodecKind::H264.to_wire());
+    wire.extend_from_slice(&w.to_be_bytes());
+    wire.extend_from_slice(&h.to_be_bytes());
+    wire.extend_from_slice(&2_500_000u32.to_be_bytes());
+    wire.push(30);
+    wire.push(60);
+
+    // Rendition 1: scaled HEVC 1.2 Mbps 30 fps kf 60.
+    wire.push(1);
+    wire.push(CodecKind::Hevc.to_wire());
+    wire.extend_from_slice(&160u16.to_be_bytes());
+    wire.extend_from_slice(&120u16.to_be_bytes());
+    wire.extend_from_slice(&1_200_000u32.to_be_bytes());
+    wire.push(30);
+    wire.push(60);
+
+    let (src, renditions) = decode_wire_ladder(&wire).expect("wire ladder valid");
+    assert_eq!((src.width, src.height), (w, h));
+    assert_eq!(renditions.len(), 2);
+    assert_eq!(renditions[0].codec, CodecKind::H264);
+    assert_eq!(renditions[1].codec, CodecKind::Hevc);
+}
+
+#[test]
+fn replays_committed_transcode_config_fuzz_seeds() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let seed_dir = manifest_dir.join("../../fuzz/seeds/transcode_config");
+    let entries: Vec<_> = std::fs::read_dir(&seed_dir)
+        .expect("read transcode_config seed dir")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("list seed entries");
+    assert!(!entries.is_empty(), "expected transcode_config seeds");
+    for entry in entries {
+        let path = entry.path();
+        let data = std::fs::read(&path).expect("read seed");
+        for codec in [CodecKind::H264, CodecKind::Hevc, CodecKind::Av1] {
+            let _ = validate_source_config(codec, &data);
+        }
+        if let Ok((src, renditions)) = decode_wire_ladder(&data) {
+            assert!(validate_ladder(src.width, src.height, &renditions).is_ok());
+        }
+    }
+}
+
+#[test]
+fn capi_checks_null_pointers_and_bounds() {
+    let mut handle = ptr::null_mut();
+    assert_eq!(
+        sapflow_transcode_session_create(
+            CodecKind::H264.to_wire(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            &mut handle,
+        ),
+        SapflowTranscodeStatus::NullPointer
+    );
+
+    let r = SapflowTranscodeRendition {
+        id: 0,
+        codec: CodecKind::H264.to_wire(),
+        width: 1280,
+        height: 720,
+        bitrate_bps: 2_000_000,
+        fps: 30,
+        keyframe_interval_frames: 60,
+        allow_b_frames: false,
+    };
+    assert_eq!(
+        sapflow_transcode_session_create(
+            CodecKind::H264.to_wire(),
+            [1u8; 4].as_ptr(),
+            4,
+            &r,
+            1,
+            &mut handle,
+        ),
+        SapflowTranscodeStatus::InvalidConfig
+    );
+
+    let mut telemetry = SapflowTranscodeTelemetry::default();
+    assert_eq!(
+        sapflow_transcode_session_telemetry(ptr::null(), &mut telemetry),
+        SapflowTranscodeStatus::NullPointer
+    );
+
+    // Freeing null handle and empty batch are safe no-ops.
+    sapflow_transcode_session_free(ptr::null_mut());
+    sapflow_transcode_batch_free(SapflowTranscodeBatch {
+        packets_ptr: ptr::null_mut(),
+        packets_len: 0,
+    });
+
+    let c_caps = sapflow_transcode_probe();
+    let r_caps = probe_capabilities();
+    assert_eq!(c_caps.backend, r_caps.backend.to_wire());
+    assert_eq!(
+        c_caps.metal_compatible_surfaces,
+        r_caps.metal_compatible_surfaces
+    );
+    const { assert!(MAX_FRAME_BYTES >= 16 * 1024 * 1024) };
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_returns_unsupported_backend_without_fallback() {
+    let (avcc, w, h) = sample_avcc_320p();
+    let ladder = [sample_rendition(0, CodecKind::H264, w, h)];
+    let err = match TranscodeSession::new(CodecKind::H264, &avcc, &ladder) {
+        Ok(_) => panic!("expected UnsupportedBackend on non-macOS host"),
+        Err(e) => e,
+    };
+    assert_eq!(err, TranscodeError::UnsupportedBackend);
+}
+
+#[cfg(target_os = "macos")]
+mod macos_hw_tests {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime};
+
+    use sapflow_hls::codec::{H264Config, HevcConfig, access_unit_avcc, hevc_access_unit_hvcc};
+    use sapflow_hls::fmp4_kit::read::{TrackCodec, parse_fragment_prefix, parse_init_prefix};
+    use sapflow_hls::playlist::{self, RuleCheck};
+    use sapflow_hls::{EsIngest, MuxerConfig, PartLookup};
+    use sapflow_transcode_ffi::{
+        BackendKind, CodecKind, RenditionSpec, TranscodeSession, probe_capabilities,
+    };
+
+    fn find_ffmpeg() -> Option<&'static str> {
+        let ok = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            return Some("ffmpeg");
+        }
+        if std::env::var_os("SAPFLOW_REQUIRE_FFMPEG").is_some() {
+            panic!("SAPFLOW_REQUIRE_FFMPEG set but ffmpeg is missing");
+        }
+        None
+    }
+
+    fn generate_1080p_fmp4(ffmpeg: &str, frames: u32) -> Vec<u8> {
+        let out = Command::new(ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30",
+                "-frames:v",
+                &frames.to_string(),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-keyint_min",
+                "30",
+                "-bf",
+                "0",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ])
+            .output()
+            .expect("run ffmpeg testsrc2");
+        assert!(
+            out.status.success(),
+            "ffmpeg testsrc2 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn decode_framemd5_count(ffmpeg: &str, mp4: &[u8]) -> usize {
+        let mut child = Command::new(ffmpeg)
+            .args([
+                "-nostdin", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "framemd5", "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ffmpeg framemd5");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(mp4)
+            .expect("write mp4");
+        let out = child.wait_with_output().expect("wait ffmpeg");
+        assert!(
+            out.status.success(),
+            "ffmpeg decode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .count()
+    }
+
+    #[test]
+    fn macos_probe_reports_videotoolbox_and_metal() {
+        let caps = probe_capabilities();
+        assert_eq!(caps.backend, BackendKind::VideoToolboxMetal);
+        assert!(caps.iosurface_zero_copy);
+        assert!(caps.metal_compatible_surfaces);
+        assert!(caps.h264_hw_decode);
+        assert!(caps.hevc_hw_decode);
+        assert!(caps.h264_hw_encode);
+        assert!(caps.hevc_hw_encode);
+    }
+
+    #[test]
+    fn macos_hardware_videotoolbox_transcode_ladder_to_llhls() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+            return;
+        }
+
+        let mp4 = generate_1080p_fmp4(ffmpeg, 90);
+        let (init, mut rest) = parse_init_prefix(&mp4).expect("parse generated init");
+        let track = init.tracks().next().expect("video track");
+        let TrackCodec::Avc(avc) = track.codec else {
+            panic!("expected avc1 init");
+        };
+        let fallback_duration = init
+            .track_defaults(track.track_id)
+            .map(|d| d.default_sample_duration)
+            .unwrap_or(3_000);
+        let fallback_size = init
+            .track_defaults(track.track_id)
+            .map(|d| d.default_sample_size);
+
+        let renditions = [
+            RenditionSpec {
+                id: 0,
+                codec: CodecKind::H264,
+                width: 1280,
+                height: 720,
+                bitrate_bps: 2_500_000,
+                fps: 30,
+                keyframe_interval_frames: 30,
+                allow_b_frames: false,
+            },
+            RenditionSpec {
+                id: 1,
+                codec: CodecKind::H264,
+                width: 854,
+                height: 480,
+                bitrate_bps: 1_200_000,
+                fps: 30,
+                keyframe_interval_frames: 30,
+                allow_b_frames: false,
+            },
+            RenditionSpec {
+                id: 2,
+                codec: CodecKind::Hevc,
+                width: 1280,
+                height: 720,
+                bitrate_bps: 1_800_000,
+                fps: 30,
+                keyframe_interval_frames: 30,
+                allow_b_frames: false,
+            },
+        ];
+
+        let mut session = TranscodeSession::new(CodecKind::H264, avc.raw, &renditions)
+            .expect("create VideoToolbox session");
+
+        let mut all_samples = Vec::new();
+        let timescale = u64::from(track.timescale.max(1));
+        let mut frame_index = 0usize;
+        while !rest.is_empty() {
+            if rest.len() >= 8 && &rest[4..8] == b"mfra" {
+                break;
+            }
+            let (frag, next) = parse_fragment_prefix(rest).expect("parse fragment");
+            rest = next;
+            let Some(traf) = frag.track(track.track_id) else {
+                continue;
+            };
+            let mut cursor = traf.base_media_decode_time.unwrap_or(0);
+            for trun in traf.truns() {
+                let slices = frag
+                    .sample_slices(traf, trun, fallback_size)
+                    .expect("sample slices");
+                for (sample, payload) in slices {
+                    let dur = u64::from(
+                        sample
+                            .duration
+                            .or(traf.tfhd.default_sample_duration)
+                            .unwrap_or(fallback_duration),
+                    );
+                    let dts_90k = ((u128::from(cursor) * 90_000) / u128::from(timescale)) as i64;
+                    let pts_ticks =
+                        (i128::from(cursor) + i128::from(sample.cts.unwrap_or(0))).max(0) as u128;
+                    let pts_90k = ((pts_ticks * 90_000) / u128::from(timescale)) as i64;
+                    let batch = session
+                        .submit_frame(payload, pts_90k, dts_90k, frame_index == 0)
+                        .expect("submit hardware frame");
+                    all_samples.extend(batch);
+                    cursor = cursor.saturating_add(dur);
+                    frame_index += 1;
+                }
+            }
+        }
+        all_samples.extend(session.flush().expect("flush hardware session"));
+
+        let telemetry = session.telemetry();
+        assert_eq!(telemetry.frames_decoded, 90);
+        assert_eq!(telemetry.frames_encoded, 90 * 3);
+        assert!(telemetry.hardware_accelerated);
+        assert!(telemetry.zero_copy_surface);
+        assert!(telemetry.metal_compatible_surfaces);
+        assert_eq!(telemetry.gpu_surface_transfers, 90 * 3);
+
+        // Feed each rendition through sapflow-hls EsIngest + RuleCheck + FFmpeg framemd5.
+        let cfg = MuxerConfig {
+            part_min: Duration::from_millis(200),
+            segment_min: Duration::from_secs(1),
+            ..MuxerConfig::default()
+        };
+        let mut ingests = [EsIngest::new(cfg), EsIngest::new(cfg), EsIngest::new(cfg)];
+        for ing in &mut ingests {
+            ing.set_expect_audio(false);
+        }
+
+        let now = SystemTime::UNIX_EPOCH;
+        let mut per_rendition_counts = [0usize; 3];
+        for pkt in &all_samples {
+            let idx = usize::from(pkt.rendition_index);
+            per_rendition_counts[idx] += 1;
+            match pkt.codec {
+                CodecKind::H264 => {
+                    let mut au = access_unit_avcc(&pkt.sample_data, 4);
+                    au.idr = au.idr || pkt.keyframe;
+                    if let Some(ref cfg_bytes) = pkt.config_record {
+                        let h264 = sapflow_hls::codec::avc_decoder_config(cfg_bytes)
+                            .and_then(|(s, p, _)| H264Config::new(&s, &p).map(|_| (s, p)))
+                            .expect("valid output avcC");
+                        au.sps = Some(h264.0);
+                        au.pps = Some(h264.1);
+                    }
+                    ingests[idx]
+                        .video(pkt.dts_90khz, pkt.pts_90khz, au, now)
+                        .expect("ingest H.264 transcoded frame");
+                }
+                CodecKind::Hevc => {
+                    let mut au = hevc_access_unit_hvcc(&pkt.sample_data, 4);
+                    au.idr = au.idr || pkt.keyframe;
+                    if let Some(ref cfg_bytes) = pkt.config_record {
+                        let parsed_hevc =
+                            HevcConfig::from_hvcc(cfg_bytes).expect("valid output hvcC");
+                        let raw = sapflow_hls::bitstream_kit::hevc::parse_hvcc(&parsed_hevc.hvcc)
+                            .expect("parse output hvcC");
+                        au.vps = Some(raw.vps.to_vec());
+                        au.sps = Some(raw.sps.to_vec());
+                        au.pps = Some(raw.pps.to_vec());
+                    }
+                    ingests[idx]
+                        .hevc_video(pkt.dts_90khz, pkt.pts_90khz, au, now)
+                        .expect("ingest HEVC transcoded frame");
+                }
+                CodecKind::Av1 => unreachable!(),
+            }
+        }
+
+        assert_eq!(per_rendition_counts, [90, 90, 90]);
+        for (idx, ing) in ingests.iter().enumerate() {
+            let muxer = ing.muxer().expect("muxer created");
+            assert!(muxer.has_content(), "rendition {idx} has content");
+            let pl = playlist::media(muxer, "v");
+            let check = RuleCheck::default().check_with_byte_cap(&pl, muxer.window_byte_capped());
+            assert!(
+                check.is_ok(),
+                "RuleCheck failed for rendition {idx}: {check:?}"
+            );
+
+            let mut fmp4 = muxer.init().to_vec();
+            for id in muxer.epoch_first_part_id()..muxer.next_part_id() {
+                if let PartLookup::Found(p) = muxer.part(id) {
+                    fmp4.extend_from_slice(&p.data);
+                }
+            }
+            let decoded = decode_framemd5_count(ffmpeg, &fmp4);
+            assert!(
+                decoded >= 60,
+                "rendition {idx} decoded too few frames: {decoded}"
+            );
+        }
+    }
+}

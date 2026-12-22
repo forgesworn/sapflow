@@ -176,3 +176,57 @@ writer copy bytes: `158.433 ns/sample` (`aac-320`), `463.432 ns/sample`
 ```sh
 python3 -B scripts/bench-ffmpeg-remux.py --output /tmp/m5-x86_64 --count-allocs
 ```
+
+## Native Linux x86-64 follow-up (`run 50965976992`)
+
+Executed via [ffmpeg-remux-benchmark.yml](../.github/workflows/ffmpeg-remux-benchmark.yml)
+on hosted `ubuntu-24.04` (`x86_64`, `Linux 7.0.0-1020-azure`, 4 vCPUs, `nofile=16384`,
+load avg `3.08` to `1.26`), source `main` (`f7adf69`), FFmpeg
+`n8.1.3-27-g8dca1586f4-20261031` with native `libsrt` (`srt_receiver_mode = ffmpeg-srt`),
+binaries `sapflow` (`325de7c`), `remux-hotpath-bench` (`1fd7ac8`) and
+`mpegts-mux-bench` (`7ca9c36`), with `framemd5` decode verification enabled.
+
+### W1 & W2 paired medians (`4` alternating pairs)
+
+| Workload | Metric | `sapflow` median (`p99`) | FFmpeg `8.1` median (`p99`) | `sapflow` wins |
+| --- | --- | ---: | ---: | ---: |
+| SRT live (H.264+AAC) | Cold 1st seg (s) | 0.718 (0.726) | 4.917 (4.918) | 4/4 |
+| SRT live (H.264+AAC) | Warm CPU (%) / RSS (MiB) | 0.83 / 13.42 | 0.87 / 47.22 | 2/4 CPU, 4/4 RSS |
+| RTMP live (H.264+AAC) | Cold 1st seg (s) | 0.649 (0.649) | 1.156 (1.156) | 4/4 |
+| RTMP live (H.264+AAC) | Warm CPU (%) / RSS (MiB) | 0.58 / 13.27 | 1.33 / 38.53 | 4/4 |
+| SRT live (HEVC+AAC) | Cold 1st seg (s) | 0.716 (0.718) | 4.917 (4.917) | 4/4 |
+| SRT live (HEVC+AAC) | Warm CPU (%) / RSS (MiB) | 0.74 / 13.50 | 0.83 / 45.94 | 4/4 |
+| Enh-RTMP (HEVC+AAC) | Cold 1st seg (s) | 0.637 (0.637) | 1.105 (1.156) | 4/4 |
+| Enh-RTMP (HEVC+AAC) | Warm CPU (%) / RSS (MiB) | 0.58 / 13.27 | 1.29 / 34.75 | 4/4 |
+| Enh-RTMP (AV1+Opus) | Cold 1st seg (s) | 0.637 (0.637) | 1.105 (1.105) | 4/4 |
+| Enh-RTMP (AV1+Opus) | Warm CPU (%) / RSS (MiB) | 0.66 / 9.24 | 0.83 / 33.51 | 4/4 |
+| SRT live (H.264+Opus) | Cold 1st seg (s) | 0.688 (0.689) | 4.867 (4.868) | 4/4 |
+| SRT live (H.264+Opus) | Warm CPU (%) / RSS (MiB) | 0.91 / 13.28 | 0.955 / 46.65 | 3/4 CPU, 4/4 RSS |
+| Opus batch (`10x`) | Wall / CPU (ms) | 72.09 / 71.88 | 599.26 / 438.81 | 4/4 |
+| W2 `10` streams | Cold all ready (s) | 2.050 (2.114) | 3.575 (3.577) | 4/4 |
+| W2 `10` streams | Warm CPU (%) / RSS (MiB) | 3.35 / 66.15 | 13.23 / 382.72 | 4/4 |
+| W2 `50` streams | Cold all ready (s) | 9.259 (9.298) | 15.689 (15.693) | 4/4 |
+| W2 `50` streams | Warm CPU (%) / RSS (MiB) | 14.04 / 360.31 | 67.44 / 1917.34 | 4/4 |
+
+At `50` concurrent live streams on Linux x86-64, `sapflow` used `4.80x` less CPU
+(`14.04%` vs `67.44%`) and `5.32x` lower peak RSS (`360.31` vs `1,917.34` MiB)
+while achieving full readiness in `9.259` s vs `15.689` s.
+
+### W3 Linux x86-64 micro-benchmarks and heap allocation counts (`20` rounds)
+
+| Stage | Median `us/part` | Allocs/part | Bytes/part |
+| --- | ---: | ---: | ---: |
+| `ts-full` | 31.606 | 15.040 | 133,896.8 |
+| `ts-demux` | 10.195 | 0.127 | 672.2 |
+| `h264-annexb` | 7.504 | 6.407 | 64,131.0 |
+| `opus-fmp4` | 16.465 | 24.638 | 137,256.5 |
+| `avcc` | 2.325 | 6.067 | 64,629.1 |
+| `flv-full` | 11.922 | 14.242 | 133,853.7 |
+| `fmp4-write` | 1.932 | 2.020 | 67,800.5 |
+| `adts` | 0.079 | 0.000 | 0.1 |
+
+Reference FFmpeg 8.1 file remux on the same runner (`-c copy`, 30 s fixtures):
+`ts_to_fmp4` `73.25` ms (`15.5x` slower than Sapflow's `4.74` ms round),
+`flv_to_fmp4` `68.29` ms (`38.4x` slower than Sapflow's `1.78` ms round),
+`hevc_ts_to_fmp4` `49.80` ms, `hevc_flv_to_fmp4` `55.87` ms, `av1_flv_to_fmp4`
+`37.93` ms, `h264_opus_ts_to_fmp4` `73.87` ms.

@@ -1,0 +1,682 @@
+#![allow(unsafe_code)]
+#![allow(missing_docs)]
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::slice;
+
+use crate::ladder::ValidatedSourceConfig;
+use crate::{
+    BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
+    MAX_RENDITIONS, RenditionSpec, SessionTelemetry, TranscodeError, TranscodeSession,
+    TranscodedSample,
+};
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SapflowTranscodeStatus {
+    Ok = 0,
+    NullPointer = 1,
+    InvalidConfig = 2,
+    InvalidLadder = 3,
+    FrameTooLarge = 4,
+    UnsupportedCodec = 5,
+    UnsupportedBackend = 6,
+    BackendFailed = 7,
+    Panic = 8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SapflowTranscodeCapabilities {
+    pub backend: u8,
+    pub metal_compatible_surfaces: bool,
+    pub iosurface_zero_copy: bool,
+    pub h264_hw_decode: bool,
+    pub hevc_hw_decode: bool,
+    pub av1_hw_decode: bool,
+    pub h264_hw_encode: bool,
+    pub hevc_hw_encode: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SapflowTranscodeRendition {
+    pub id: u8,
+    pub codec: u8,
+    pub width: u16,
+    pub height: u16,
+    pub bitrate_bps: u32,
+    pub fps: u16,
+    pub keyframe_interval_frames: u16,
+    pub allow_b_frames: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SapflowTranscodeTelemetry {
+    pub frames_decoded: u64,
+    pub frames_encoded: u64,
+    pub backend_calls: u64,
+    pub gpu_surface_transfers: u64,
+    pub hardware_accelerated: bool,
+    pub zero_copy_surface: bool,
+    pub metal_compatible_surfaces: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SapflowTranscodePacket {
+    pub rendition_index: u16,
+    pub codec: u8,
+    pub keyframe: bool,
+    pub pts_90khz: i64,
+    pub dts_90khz: i64,
+    pub config_ptr: *mut u8,
+    pub config_len: usize,
+    pub data_ptr: *mut u8,
+    pub data_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SapflowTranscodeBatch {
+    pub packets_ptr: *mut SapflowTranscodePacket,
+    pub packets_len: usize,
+}
+
+impl From<TranscodeError> for SapflowTranscodeStatus {
+    fn from(err: TranscodeError) -> Self {
+        match err {
+            TranscodeError::NullPointer => Self::NullPointer,
+            TranscodeError::EmptyConfig
+            | TranscodeError::ConfigTooLarge
+            | TranscodeError::InvalidConfig => Self::InvalidConfig,
+            TranscodeError::InvalidLadder => Self::InvalidLadder,
+            TranscodeError::EmptyFrame | TranscodeError::FrameTooLarge => Self::FrameTooLarge,
+            TranscodeError::UnsupportedCodec => Self::UnsupportedCodec,
+            TranscodeError::UnsupportedBackend => Self::UnsupportedBackend,
+            TranscodeError::BackendInitFailed | TranscodeError::BackendExecutionFailed => {
+                Self::BackendFailed
+            }
+            TranscodeError::PanicTrapped => Self::Panic,
+        }
+    }
+}
+
+fn guard<F>(f: F) -> SapflowTranscodeStatus
+where
+    F: FnOnce() -> Result<(), TranscodeError>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => SapflowTranscodeStatus::Ok,
+        Ok(Err(e)) => e.into(),
+        Err(_) => SapflowTranscodeStatus::Panic,
+    }
+}
+
+fn alloc_boxed_slice(bytes: Vec<u8>) -> (*mut u8, usize) {
+    if bytes.is_empty() {
+        return (ptr::null_mut(), 0);
+    }
+    let boxed = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8;
+    (raw, len)
+}
+
+fn free_boxed_slice(ptr_raw: *mut u8, len: usize) {
+    if ptr_raw.is_null() || len == 0 {
+        return;
+    }
+    let slice_ptr = ptr::slice_from_raw_parts_mut(ptr_raw, len);
+    // Safety: allocated exclusively by `alloc_boxed_slice` via `Box::into_raw`.
+    unsafe {
+        drop(Box::from_raw(slice_ptr));
+    }
+}
+
+fn batch_into_c(samples: Vec<TranscodedSample>) -> SapflowTranscodeBatch {
+    if samples.is_empty() {
+        return SapflowTranscodeBatch {
+            packets_ptr: ptr::null_mut(),
+            packets_len: 0,
+        };
+    }
+    let mut packets = Vec::with_capacity(samples.len());
+    for s in samples {
+        let (config_ptr, config_len) = match s.config_record {
+            Some(cfg) => alloc_boxed_slice(cfg),
+            None => (ptr::null_mut(), 0),
+        };
+        let (data_ptr, data_len) = alloc_boxed_slice(s.sample_data);
+        packets.push(SapflowTranscodePacket {
+            rendition_index: s.rendition_index,
+            codec: s.codec.to_wire(),
+            keyframe: s.keyframe,
+            pts_90khz: s.pts_90khz,
+            dts_90khz: s.dts_90khz,
+            config_ptr,
+            config_len,
+            data_ptr,
+            data_len,
+        });
+    }
+    let boxed = packets.into_boxed_slice();
+    let packets_len = boxed.len();
+    let packets_ptr = Box::into_raw(boxed) as *mut SapflowTranscodePacket;
+    SapflowTranscodeBatch {
+        packets_ptr,
+        packets_len,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sapflow_transcode_probe() -> SapflowTranscodeCapabilities {
+    let caps = match catch_unwind(AssertUnwindSafe(crate::probe_capabilities)) {
+        Ok(c) => c,
+        Err(_) => HardwareCapabilities {
+            backend: BackendKind::Unavailable,
+            metal_compatible_surfaces: false,
+            iosurface_zero_copy: false,
+            h264_hw_decode: false,
+            hevc_hw_decode: false,
+            av1_hw_decode: false,
+            h264_hw_encode: false,
+            hevc_hw_encode: false,
+        },
+    };
+    SapflowTranscodeCapabilities {
+        backend: caps.backend.to_wire(),
+        metal_compatible_surfaces: caps.metal_compatible_surfaces,
+        iosurface_zero_copy: caps.iosurface_zero_copy,
+        h264_hw_decode: caps.h264_hw_decode,
+        hevc_hw_decode: caps.hevc_hw_decode,
+        av1_hw_decode: caps.av1_hw_decode,
+        h264_hw_encode: caps.h264_hw_encode,
+        hevc_hw_encode: caps.hevc_hw_encode,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_create(
+    source_codec: u8,
+    source_config_ptr: *const u8,
+    source_config_len: usize,
+    renditions_ptr: *const SapflowTranscodeRendition,
+    renditions_len: usize,
+    out_handle: *mut *mut c_void,
+) -> SapflowTranscodeStatus {
+    guard(|| {
+        if out_handle.is_null() || source_config_ptr.is_null() || renditions_ptr.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        if source_config_len == 0 || source_config_len > MAX_CONFIG_BYTES {
+            return Err(if source_config_len == 0 {
+                TranscodeError::EmptyConfig
+            } else {
+                TranscodeError::ConfigTooLarge
+            });
+        }
+        if renditions_len == 0 || renditions_len > MAX_RENDITIONS {
+            return Err(TranscodeError::InvalidLadder);
+        }
+        let codec = CodecKind::from_wire(source_codec).ok_or(TranscodeError::UnsupportedCodec)?;
+        // Safety: pointers and lengths validated non-null and bounded above.
+        let cfg = unsafe { slice::from_raw_parts(source_config_ptr, source_config_len) };
+        let raw_renditions = unsafe { slice::from_raw_parts(renditions_ptr, renditions_len) };
+
+        let mut renditions = Vec::with_capacity(renditions_len);
+        for r in raw_renditions {
+            let rc = CodecKind::from_wire(r.codec).ok_or(TranscodeError::UnsupportedCodec)?;
+            renditions.push(RenditionSpec {
+                id: r.id,
+                codec: rc,
+                width: r.width,
+                height: r.height,
+                bitrate_bps: r.bitrate_bps,
+                fps: r.fps,
+                keyframe_interval_frames: r.keyframe_interval_frames,
+                allow_b_frames: r.allow_b_frames,
+            });
+        }
+
+        let session = TranscodeSession::new(codec, cfg, &renditions)?;
+        let raw_handle = Box::into_raw(Box::new(session)) as *mut c_void;
+        unsafe {
+            *out_handle = raw_handle;
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_submit(
+    handle: *mut c_void,
+    frame_ptr: *const u8,
+    frame_len: usize,
+    pts_90khz: i64,
+    dts_90khz: i64,
+    force_keyframe: bool,
+    out_batch: *mut SapflowTranscodeBatch,
+) -> SapflowTranscodeStatus {
+    guard(|| {
+        if handle.is_null() || frame_ptr.is_null() || out_batch.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        if frame_len == 0 {
+            return Err(TranscodeError::EmptyFrame);
+        }
+        if frame_len > MAX_FRAME_BYTES {
+            return Err(TranscodeError::FrameTooLarge);
+        }
+        // Safety: handle owned by caller until `sapflow_transcode_session_free`.
+        let session = unsafe { &mut *(handle as *mut TranscodeSession) };
+        let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
+        let out = session.submit_frame(frame, pts_90khz, dts_90khz, force_keyframe)?;
+        unsafe {
+            *out_batch = batch_into_c(out);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_flush(
+    handle: *mut c_void,
+    out_batch: *mut SapflowTranscodeBatch,
+) -> SapflowTranscodeStatus {
+    guard(|| {
+        if handle.is_null() || out_batch.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        // Safety: handle owned by caller until `sapflow_transcode_session_free`.
+        let session = unsafe { &mut *(handle as *mut TranscodeSession) };
+        let out = session.flush()?;
+        unsafe {
+            *out_batch = batch_into_c(out);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_telemetry(
+    handle: *const c_void,
+    out_telemetry: *mut SapflowTranscodeTelemetry,
+) -> SapflowTranscodeStatus {
+    guard(|| {
+        if handle.is_null() || out_telemetry.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        // Safety: handle owned by caller until `sapflow_transcode_session_free`.
+        let session = unsafe { &*(handle as *const TranscodeSession) };
+        let t: SessionTelemetry = session.telemetry();
+        unsafe {
+            *out_telemetry = SapflowTranscodeTelemetry {
+                frames_decoded: t.frames_decoded,
+                frames_encoded: t.frames_encoded,
+                backend_calls: t.backend_calls,
+                gpu_surface_transfers: t.gpu_surface_transfers,
+                hardware_accelerated: t.hardware_accelerated,
+                zero_copy_surface: t.zero_copy_surface,
+                metal_compatible_surfaces: t.metal_compatible_surfaces,
+            };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sapflow_transcode_batch_free(batch: SapflowTranscodeBatch) {
+    if batch.packets_ptr.is_null() || batch.packets_len == 0 {
+        return;
+    }
+    let slice_ptr = ptr::slice_from_raw_parts_mut(batch.packets_ptr, batch.packets_len);
+    // Safety: allocated exclusively by `batch_into_c`.
+    let boxed = unsafe { Box::from_raw(slice_ptr) };
+    for p in boxed.iter() {
+        free_boxed_slice(p.config_ptr, p.config_len);
+        free_boxed_slice(p.data_ptr, p.data_len);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_free(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    // Safety: allocated exclusively by `sapflow_transcode_session_create`.
+    unsafe {
+        drop(Box::from_raw(handle as *mut TranscodeSession));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal macOS VideoToolbox + IOSurface + Metal C bridge
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod macos_vt {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SapflowVtProbe {
+        metal_device: bool,
+        h264_hw_decode: bool,
+        hevc_hw_decode: bool,
+        av1_hw_decode: bool,
+        h264_hw_encode: bool,
+        hevc_hw_encode: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SapflowVtRenditionSpec {
+        codec: u8,
+        width: u16,
+        height: u16,
+        bitrate_bps: u32,
+        fps: u16,
+        keyframe_interval_frames: u16,
+        allow_b_frames: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SapflowVtEncodedPacket {
+        rendition_index: u16,
+        codec: u8,
+        keyframe: bool,
+        pts_90khz: i64,
+        dts_90khz: i64,
+        config_ptr: *mut u8,
+        config_len: usize,
+        data_ptr: *mut u8,
+        data_len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SapflowVtStats {
+        frames_decoded: u64,
+        frames_encoded: u64,
+        backend_calls: u64,
+        gpu_surface_transfers: u64,
+        hardware_accelerated: bool,
+        zero_copy_surface: bool,
+        metal_compatible_surfaces: bool,
+    }
+
+    unsafe extern "C" {
+        fn sapflow_vt_probe(out_probe: *mut SapflowVtProbe);
+        fn sapflow_vt_create(
+            source_codec: u8,
+            sps_ptr: *const u8,
+            sps_len: usize,
+            pps_ptr: *const u8,
+            pps_len: usize,
+            vps_ptr: *const u8,
+            vps_len: usize,
+            renditions_ptr: *const SapflowVtRenditionSpec,
+            renditions_len: usize,
+            out_ctx: *mut *mut c_void,
+        ) -> i32;
+        fn sapflow_vt_submit(
+            ctx_ptr: *mut c_void,
+            frame_ptr: *const u8,
+            frame_len: usize,
+            pts_90khz: i64,
+            dts_90khz: i64,
+            force_keyframe: bool,
+            out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
+            out_packets_len: *mut usize,
+        ) -> i32;
+        fn sapflow_vt_flush(
+            ctx_ptr: *mut c_void,
+            out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
+            out_packets_len: *mut usize,
+        ) -> i32;
+        fn sapflow_vt_stats(ctx_ptr: *mut c_void, out_stats: *mut SapflowVtStats) -> i32;
+        fn sapflow_vt_packets_free(packets_ptr: *mut SapflowVtEncodedPacket, packets_len: usize);
+        fn sapflow_vt_destroy(ctx_ptr: *mut c_void);
+    }
+
+    pub(crate) fn probe() -> HardwareCapabilities {
+        let mut raw = SapflowVtProbe::default();
+        // Safety: writes only to stack-owned `raw`.
+        unsafe { sapflow_vt_probe(&mut raw) };
+        let iosurface_zero_copy = raw.h264_hw_decode || raw.hevc_hw_decode;
+        HardwareCapabilities {
+            backend: if iosurface_zero_copy && (raw.h264_hw_encode || raw.hevc_hw_encode) {
+                BackendKind::VideoToolboxMetal
+            } else {
+                BackendKind::Unavailable
+            },
+            metal_compatible_surfaces: raw.metal_device && iosurface_zero_copy,
+            iosurface_zero_copy,
+            h264_hw_decode: raw.h264_hw_decode,
+            hevc_hw_decode: raw.hevc_hw_decode,
+            av1_hw_decode: raw.av1_hw_decode,
+            h264_hw_encode: raw.h264_hw_encode,
+            hevc_hw_encode: raw.hevc_hw_encode,
+        }
+    }
+
+    fn status_err(code: i32, init: bool) -> TranscodeError {
+        match code {
+            1 => TranscodeError::NullPointer,
+            2 => TranscodeError::InvalidConfig,
+            3 => TranscodeError::InvalidLadder,
+            4 => TranscodeError::FrameTooLarge,
+            5 => TranscodeError::UnsupportedCodec,
+            6 => TranscodeError::UnsupportedBackend,
+            _ if init => TranscodeError::BackendInitFailed,
+            _ => TranscodeError::BackendExecutionFailed,
+        }
+    }
+
+    fn convert_packets(
+        ptr_raw: *mut SapflowVtEncodedPacket,
+        len: usize,
+    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        if ptr_raw.is_null() || len == 0 {
+            return Ok(Vec::new());
+        }
+        // Safety: `ptr_raw` points to `len` elements allocated by `vt_drain_packets`
+        // and freed immediately afterward via `sapflow_vt_packets_free`.
+        let slice_raw = unsafe { slice::from_raw_parts(ptr_raw, len) };
+        let mut out = Vec::with_capacity(len);
+        for p in slice_raw {
+            let codec = CodecKind::from_wire(p.codec).ok_or(TranscodeError::UnsupportedCodec)?;
+            let config_record = if !p.config_ptr.is_null() && p.config_len > 0 {
+                if p.config_len > MAX_CONFIG_BYTES {
+                    unsafe { sapflow_vt_packets_free(ptr_raw, len) };
+                    return Err(TranscodeError::ConfigTooLarge);
+                }
+                let s = unsafe { slice::from_raw_parts(p.config_ptr, p.config_len) };
+                Some(s.to_vec())
+            } else {
+                None
+            };
+            if p.data_ptr.is_null() || p.data_len == 0 || p.data_len > MAX_FRAME_BYTES {
+                unsafe { sapflow_vt_packets_free(ptr_raw, len) };
+                return Err(TranscodeError::BackendExecutionFailed);
+            }
+            let sample_data = unsafe { slice::from_raw_parts(p.data_ptr, p.data_len) }.to_vec();
+            out.push(TranscodedSample {
+                rendition_index: p.rendition_index,
+                codec,
+                config_record,
+                sample_data,
+                pts_90khz: p.pts_90khz,
+                dts_90khz: p.dts_90khz,
+                keyframe: p.keyframe,
+            });
+        }
+        unsafe { sapflow_vt_packets_free(ptr_raw, len) };
+        Ok(out)
+    }
+
+    pub(crate) struct VtBridgeHandle {
+        raw: *mut c_void,
+    }
+
+    // Safety: `SapflowVtCtx` synchronises internal state via `@synchronized(ctx)`,
+    // and Rust requires `&mut TranscodeSession` for all mutating operations.
+    unsafe impl Send for VtBridgeHandle {}
+
+    impl Drop for VtBridgeHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { sapflow_vt_destroy(self.raw) };
+                self.raw = ptr::null_mut();
+            }
+        }
+    }
+
+    impl VtBridgeHandle {
+        pub(crate) fn create(
+            src: &ValidatedSourceConfig,
+            renditions: &[RenditionSpec],
+        ) -> Result<Self, TranscodeError> {
+            let specs: Vec<SapflowVtRenditionSpec> = renditions
+                .iter()
+                .map(|r| SapflowVtRenditionSpec {
+                    codec: r.codec.to_wire(),
+                    width: r.width,
+                    height: r.height,
+                    bitrate_bps: r.bitrate_bps,
+                    fps: r.fps,
+                    keyframe_interval_frames: r.keyframe_interval_frames,
+                    allow_b_frames: r.allow_b_frames,
+                })
+                .collect();
+            let (vps_ptr, vps_len) = match src.vps.as_ref() {
+                Some(v) => (v.as_ptr(), v.len()),
+                None => (ptr::null(), 0),
+            };
+            let mut raw = ptr::null_mut();
+            let rc = unsafe {
+                sapflow_vt_create(
+                    src.codec.to_wire(),
+                    src.sps.as_ptr(),
+                    src.sps.len(),
+                    src.pps.as_ptr(),
+                    src.pps.len(),
+                    vps_ptr,
+                    vps_len,
+                    specs.as_ptr(),
+                    specs.len(),
+                    &mut raw,
+                )
+            };
+            if rc != 0 || raw.is_null() {
+                return Err(status_err(rc, true));
+            }
+            Ok(Self { raw })
+        }
+
+        pub(crate) fn submit(
+            &mut self,
+            frame: &[u8],
+            pts_90khz: i64,
+            dts_90khz: i64,
+            force_keyframe: bool,
+        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+            let mut pkt_ptr = ptr::null_mut();
+            let mut pkt_len = 0usize;
+            let rc = unsafe {
+                sapflow_vt_submit(
+                    self.raw,
+                    frame.as_ptr(),
+                    frame.len(),
+                    pts_90khz,
+                    dts_90khz,
+                    force_keyframe,
+                    &mut pkt_ptr,
+                    &mut pkt_len,
+                )
+            };
+            let packets = convert_packets(pkt_ptr, pkt_len)?;
+            if rc != 0 {
+                return Err(status_err(rc, false));
+            }
+            Ok(packets)
+        }
+
+        pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+            let mut pkt_ptr = ptr::null_mut();
+            let mut pkt_len = 0usize;
+            let rc = unsafe { sapflow_vt_flush(self.raw, &mut pkt_ptr, &mut pkt_len) };
+            let packets = convert_packets(pkt_ptr, pkt_len)?;
+            if rc != 0 {
+                return Err(status_err(rc, false));
+            }
+            Ok(packets)
+        }
+
+        pub(crate) fn telemetry(&self) -> SessionTelemetry {
+            let mut st = SapflowVtStats::default();
+            let rc = unsafe { sapflow_vt_stats(self.raw, &mut st) };
+            if rc != 0 {
+                return SessionTelemetry::default();
+            }
+            SessionTelemetry {
+                frames_decoded: st.frames_decoded,
+                frames_encoded: st.frames_encoded,
+                backend_calls: st.backend_calls,
+                gpu_surface_transfers: st.gpu_surface_transfers,
+                hardware_accelerated: st.hardware_accelerated,
+                zero_copy_surface: st.zero_copy_surface,
+                metal_compatible_surfaces: st.metal_compatible_surfaces,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos_vt::VtBridgeHandle;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_macos_capabilities() -> HardwareCapabilities {
+    macos_vt::probe()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct VtBridgeHandle;
+
+#[cfg(not(target_os = "macos"))]
+impl VtBridgeHandle {
+    pub(crate) fn create(
+        _src: &ValidatedSourceConfig,
+        _renditions: &[RenditionSpec],
+    ) -> Result<Self, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        _frame: &[u8],
+        _pts_90khz: i64,
+        _dts_90khz: i64,
+        _force_keyframe: bool,
+    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    pub(crate) fn telemetry(&self) -> SessionTelemetry {
+        SessionTelemetry::default()
+    }
+}

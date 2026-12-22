@@ -1,0 +1,21 @@
+[package]
+name = "sapflow-transcode-ffi"
+description = "Hardware-first zero-copy live ABR transcoding boundary for Sapflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = []
+
+[lints]
+workspace = true
+
+[dependencies]
+sapflow-core = { path = "../sapflow-core" }
+sapflow-hls = { path = "../sapflow-hls" }

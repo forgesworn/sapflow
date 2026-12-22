@@ -2201,6 +2201,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sapflow-transcode-ffi"
+version = "0.2.0-rc.1"
+dependencies = [
+ "sapflow-core",
+ "sapflow-hls",
+]
+
+[[package]]
 name = "sapflow-whip"
 version = "0.2.0-rc.1"
 dependencies = [

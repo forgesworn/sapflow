@@ -521,3 +521,16 @@ seed copies on `db6fb52` + M5 changes):
 - `flv_ingest`: `1,530,872` executions in `1,201` s (`1,274` exec/s, `cov: 6420`, `ft: 21005`, peak RSS `453` MiB), `0` crashes, `0` leaks, `0` timeouts.
 - `ts_ingest`: `129,510` executions in `1,201` s (`107` exec/s, `cov: 2837`, `ft: 10614`, peak RSS `464` MiB), `0` crashes, `0` leaks, `0` timeouts.
 - `rtmp_session`: `3,358,174` executions in `1,201` s (`2,796` exec/s, `cov: 3225`, `ft: 12518`, peak RSS `511` MiB), `0` crashes, `0` leaks, `0` timeouts.
+
+### Hardware transcoding boundary (`transcode_config`)
+
+`seeds/transcode_config/` holds four synthetic scalar/configuration seeds
+(`h264_valid_wire`, `h264_avcc_raw`, `truncated_header`, `oversized_count`) with
+zero camera or private media provenance.
+`transcode_tests::replays_committed_transcode_config_fuzz_seeds` replays them in
+default workspace tests.
+
+Local AddressSanitizer + overflow campaign (`RUSTC_BOOTSTRAP=1 cargo fuzz run -O -a transcode_config`,
+against a temporary seed copy with `-max_total_time=60 -max_len=4096`):
+
+- `transcode_config`: `74,448` executions in `61` s (`1,220` exec/s, `cov: 1462`, `ft: 1881`, peak RSS `519` MiB), `0` crashes, `0` leaks, `0` timeouts.
