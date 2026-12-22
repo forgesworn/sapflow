@@ -155,6 +155,9 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) dispatch_semaphore_t queueSpace;
 @property (nonatomic, assign) bool hwAccelerated;
+// Frames between scheduled keyframes, and frames queued since the last one.
+@property (nonatomic, assign) uint32_t keyframeInterval;
+@property (nonatomic, assign) uint32_t framesSinceKeyframe;
 @property (nonatomic, strong) NSData *lastConfig;
 @property (nonatomic, weak) SapflowVtCtx *owner;
 @end
@@ -194,6 +197,7 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
 @property (nonatomic, assign) uint64_t gpuSurfaceTransfers;
 @property (nonatomic, assign) bool hwDecode;
 @property (nonatomic, assign) bool hwEncodeAll;
+@property (nonatomic, assign) bool realTimeEncodeAll;
 @property (nonatomic, assign) bool metalDevicePresent;
 @property (nonatomic, assign) bool zeroCopySeen;
 @property (nonatomic, assign) bool lastCallbackFailed;
@@ -450,6 +454,16 @@ static id vt_take_surface(SapflowVtCtx *ctx, uint64_t token) {
     }
 }
 
+// Whether the next frame for the slot is a scheduled keyframe. The schedule is
+// counted here because a busy encoder working in file mode adds keyframes and
+// then counts its own interval from those, which would leave each rendition with
+// keyframes on different frames.
+static bool vt_next_frame_is_key(SapflowVtEncoderSlot *slot, bool forceKey) {
+    bool key = forceKey || slot.framesSinceKeyframe >= slot.keyframeInterval;
+    slot.framesSinceKeyframe = key ? 1 : slot.framesSinceKeyframe + 1;
+    return key;
+}
+
 // Hands one decoded surface to every slot queue. Calls come from one thread, so
 // each queue receives frames in the order of the calls.
 static bool vt_queue_surface(
@@ -462,9 +476,14 @@ static bool vt_queue_surface(
 {
     bool queued = true;
     for (SapflowVtEncoderSlot *slot in ctx.slots) {
+        bool key = vt_next_frame_is_key(slot, forceKey);
         if (dispatch_semaphore_wait(slot.queueSpace, deadline) != 0) {
             vt_mark_failed(ctx);
             queued = false;
+            if (key) {
+                // This size lost its keyframe, so its next frame has to be one.
+                slot.framesSinceKeyframe = slot.keyframeInterval;
+            }
             continue;
         }
         dispatch_async(slot.queue, ^{
@@ -475,7 +494,7 @@ static bool vt_queue_surface(
                     (__bridge CVImageBufferRef)surface,
                     encoderTimeStamp,
                     clockOffset,
-                    forceKey);
+                    key);
             }
             dispatch_semaphore_signal(slot.queueSpace);
         });
@@ -529,6 +548,7 @@ void sapflow_vt_probe(SapflowVtProbe *out_probe) {
 }
 
 int32_t sapflow_vt_create(
+    bool real_time,
     uint8_t source_codec,
     const uint8_t *sps_ptr,
     size_t sps_len,
@@ -637,6 +657,7 @@ int32_t sapflow_vt_create(
         }
 
         bool allEncHw = true;
+        bool allEncRealTime = true;
         for (size_t i = 0; i < renditions_len; i++) {
             const SapflowVtRenditionSpec *r = &renditions_ptr[i];
             CMVideoCodecType outCodec = vt_codec_type(r->codec);
@@ -706,7 +727,13 @@ int32_t sapflow_vt_create(
                 allEncHw = false;
             }
 
-            VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+            VTSessionSetProperty(
+                encoder,
+                kVTCompressionPropertyKey_RealTime,
+                real_time ? kCFBooleanTrue : kCFBooleanFalse);
+            if (!vt_session_bool_property(encoder, kVTCompressionPropertyKey_RealTime)) {
+                allEncRealTime = false;
+            }
             VTSessionSetProperty(
                 encoder,
                 kVTCompressionPropertyKey_AllowFrameReordering,
@@ -723,7 +750,10 @@ int32_t sapflow_vt_create(
             }
             int32_t bitrate = (int32_t)r->bitrate_bps;
             int32_t fps = (int32_t)r->fps;
-            int32_t kf = (int32_t)r->keyframe_interval_frames;
+            slot.keyframeInterval = r->keyframe_interval_frames;
+            // The encoder's own limit is only a fallback. At the scheduled interval it
+            // adds a second keyframe beside the scheduled one when B-frames are on.
+            int32_t kf = 2 * (int32_t)r->keyframe_interval_frames;
             double kfSecs = (fps > 0) ? ((double)kf / (double)fps) : 2.0;
             CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
             CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
@@ -776,6 +806,7 @@ int32_t sapflow_vt_create(
         }
         ctx.metalDevicePresent = (MTLCreateSystemDefaultDevice() != nil);
         ctx.hwEncodeAll = true;
+        ctx.realTimeEncodeAll = allEncRealTime;
         *out_ctx = (__bridge_retained void *)ctx;
         return VT_STATUS_OK;
     }
@@ -997,6 +1028,7 @@ int32_t sapflow_vt_stats(void *ctx_ptr, SapflowVtStats *out_stats) {
         out_stats->hardware_accelerated = ctx.hwDecode && ctx.hwEncodeAll;
         out_stats->zero_copy_surface = ctx.zeroCopySeen;
         out_stats->metal_compatible_surfaces = ctx.zeroCopySeen && ctx.metalDevicePresent;
+        out_stats->real_time_encoding = ctx.realTimeEncodeAll;
     }
     return VT_STATUS_OK;
 }

@@ -1,362 +1,317 @@
 #!/usr/bin/env python3
-"""Paired AB/BA hardware ABR transcode benchmark: sapflow VideoToolbox+IOSurface vs FFmpeg VideoToolbox."""
+"""Hardware transcode benchmark: Sapflow against both FFmpeg VideoToolbox paths.
+
+Each engine turns one source into the same two H.264 renditions, in shuffled
+rounds. FFmpeg runs twice, scaling on the GPU (`scale_vt`) and on the CPU
+(`scale`). VideoToolbox does much of its work in helper processes that belong to
+Apple, so CPU and memory cover the engine and every helper it starts.
+"""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import platform
+import random
 import shlex
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+
+ENGINES = ("sapflow", "ffmpeg_gpu", "ffmpeg_cpu")
+HELPERS = ("VTDecoderXPCService", "VTEncoderXPCService")
+FRAGMENTED = ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"]
+HD_RUNGS = (("1280x720", 2_500_000), ("854x480", 1_200_000))
+UHD_RUNGS = (("1920x1080", 6_000_000), ("1280x720", 2_500_000))
+# name: (source size, fps, source codec, source bitrate in Mbps, rungs)
+WORKLOADS = {
+    "1080p30": ("1920x1080", 30, "h264", 8, HD_RUNGS),
+    "1080p60": ("1920x1080", 60, "h264", 12, HD_RUNGS),
+    "4k30": ("3840x2160", 30, "h264", 35, UHD_RUNGS),
+    "4k30-hevc": ("3840x2160", 30, "hevc", 25, UHD_RUNGS),
+    "4k60-hevc": ("3840x2160", 60, "hevc", 40, UHD_RUNGS),
+    "8k30-hevc": ("7680x4320", 30, "hevc", 80, UHD_RUNGS),
+}
 
 
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+class ProcessTable:
+    """CPU time and memory footprint of other processes, from libproc."""
+
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        timebase = (ctypes.c_uint32 * 2)()
+        ctypes.CDLL(None).mach_timebase_info(timebase)
+        self.ms_per_tick = timebase[0] / timebase[1] / 1e6
+        self.names: dict[int, str] = {}
+
+    def helpers(self) -> set[int]:
+        pids = (ctypes.c_int * 8192)()
+        count = self.lib.proc_listallpids(pids, ctypes.sizeof(pids))
+        live = set(pids[:count])
+        for pid in live - self.names.keys():
+            name = ctypes.create_string_buffer(256)
+            self.lib.proc_name(pid, name, 256)
+            self.names[pid] = name.value.decode(errors="replace")
+        for pid in self.names.keys() - live:
+            del self.names[pid]
+        return {pid for pid in live if self.names[pid] in HELPERS}
+
+    def usage(self, pid: int) -> tuple[float, int] | None:
+        """Returns CPU milliseconds and footprint bytes (`rusage_info_v4`)."""
+        info = (ctypes.c_uint64 * 64)()
+        if self.lib.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+            return None
+        return (info[2] + info[3]) * self.ms_per_tick, info[9]
 
 
-def run_timed(cmd: list[str]) -> dict:
+def measure(commands: list[list[str]]) -> dict:
+    """Runs the commands at the same time and measures them with their helpers."""
+    table = ProcessTable()
+    older = {pid: table.usage(pid) for pid in table.helpers()}
+    helper_cpu: dict[int, float] = {}
+    peak = {"total": 0, "own": 0}
+    done = threading.Event()
+
     start = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    _, status, ru = os.wait4(proc.pid, 0)
-    wall_ms = (time.perf_counter() - start) * 1000.0
-    stdout = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
-    stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-    if proc.stdout:
-        proc.stdout.close()
-    if proc.stderr:
-        proc.stderr.close()
-    exit_code = os.waitstatus_to_exitcode(status)
-    rss_kib = float(ru.ru_maxrss) / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
+    procs = [
+        subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for c in commands
+    ]
+
+    def sample() -> None:
+        while not done.is_set():
+            own = sum(u[1] for p in procs if (u := table.usage(p.pid)))
+            helpers = 0
+            for pid in table.helpers() - older.keys():
+                if u := table.usage(pid):
+                    helper_cpu[pid] = u[0]
+                    helpers += u[1]
+            peak["own"] = max(peak["own"], own)
+            peak["total"] = max(peak["total"], own + helpers)
+            done.wait(0.01)
+
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    own_cpu = 0.0
+    outputs = []
+    try:
+        for proc in procs:
+            stdout, stderr = proc.stdout.read(), proc.stderr.read()
+            _, status, ru = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            own_cpu += (ru.ru_utime + ru.ru_stime) * 1000.0
+            if proc.returncode != 0:
+                raise RuntimeError(f"{proc.args[0]} failed: {stderr[-500:]}")
+            outputs.append(stdout)
+        wall = (time.perf_counter() - start) * 1000.0
+    finally:
+        done.set()
+        sampler.join()
+    # Work done meanwhile by helpers of other programs. It is not counted, but a
+    # large value means something else was using the video hardware.
+    others = 0.0
+    for pid, before in older.items():
+        after = table.usage(pid)
+        if before and after:
+            others += after[0] - before[0]
     return {
-        "exit_code": exit_code,
-        "wall_ms": wall_ms,
-        "user_ms": ru.ru_utime * 1000.0,
-        "sys_ms": ru.ru_stime * 1000.0,
-        "cpu_ms": (ru.ru_utime + ru.ru_stime) * 1000.0,
-        "peak_rss_kib": rss_kib,
-        "stdout": stdout,
-        "stderr": stderr,
+        "wall_ms": round(wall, 1),
+        "cpu_ms": round(own_cpu + sum(helper_cpu.values()), 1),
+        "own_cpu_ms": round(own_cpu, 1),
+        "peak_mib": round(peak["total"] / 2**20, 1),
+        "own_peak_mib": round(peak["own"] / 2**20, 1),
+        "helpers": len(helper_cpu),
+        "other_helpers_cpu_ms": round(others, 1),
+        "outputs": outputs,
     }
 
 
-def verify_framemd5(ffmpeg: str, path: str) -> int:
+def decoded_frames(ffmpeg: str, path: str) -> int:
     res = subprocess.run(
         [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", path, "-f", "framemd5", "-"],
         check=True,
         capture_output=True,
         text=True,
     )
-    return sum(
-        1
-        for line in res.stdout.splitlines()
-        if line.strip() and not line.startswith("#")
-    )
+    return sum(1 for line in res.stdout.splitlines() if line.strip() and line[0] != "#")
 
 
-def generate_source(ffmpeg: str, out_path: str, frames: int, fps: int) -> None:
+def generate_source(ffmpeg: str, path: str, workload: str, frames: int) -> None:
+    size, fps, codec, mbps, _ = WORKLOADS[workload]
+    if codec == "h264":
+        encoder = ["libx264", "-preset", "ultrafast", "-profile:v", "high"]
+        encoder += ["-keyint_min", str(fps), "-maxrate", f"{mbps}M", "-bufsize", f"{mbps}M"]
+    else:
+        encoder = ["hevc_videotoolbox", "-tag:v", "hvc1"]
     subprocess.run(
-        [
-            ffmpeg,
-            "-nostdin",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            f"testsrc2=size=1920x1080:rate={fps}",
-            "-frames:v",
-            str(frames),
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "high",
-            "-preset",
-            "ultrafast",
-            "-g",
-            str(fps),
-            "-keyint_min",
-            str(fps),
-            "-bf",
-            "0",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            out_path,
-        ],
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "lavfi"]
+        + ["-i", f"testsrc2=size={size}:rate={fps},noise=alls=14:allf=t"]
+        + ["-frames:v", str(frames), "-pix_fmt", "yuv420p", "-c:v", *encoder]
+        + ["-b:v", f"{mbps}M", "-g", str(fps), "-bf", "0", *FRAGMENTED, path],
         check=True,
     )
 
 
-def run_sapflow(bench_bin: str, src: str, out_720: str, out_480: str, fps: int) -> dict:
-    res = run_timed(
-        [
-            bench_bin,
-            "--input",
-            src,
-            "--out-720",
-            out_720,
-            "--out-480",
-            out_480,
-            "--fps",
-            str(fps),
-            "--kf",
-            str(fps),
-            "--bitrate-720",
-            "2500000",
-            "--bitrate-480",
-            "1200000",
-        ]
-    )
-    if res["exit_code"] != 0:
-        raise RuntimeError(f"sapflow hw-transcode-bench failed: {res['stderr']}")
-    res["meta"] = json.loads(res["stdout"].strip().splitlines()[-1])
-    return res
+def engine_command(args: argparse.Namespace, engine: str, src: str, outs: list[str], workload: str) -> list[str]:
+    _, fps, _, _, rungs = WORKLOADS[workload]
+    if engine == "sapflow":
+        cmd = [args.bin, "--input", src, "--mode", args.mode, "--fps", str(fps), "--kf", str(fps)]
+        for (size, bitrate), out in zip(rungs, outs):
+            cmd += ["--rung", f"{size}:{bitrate}:{out}"]
+        return cmd
+    gpu = engine == "ffmpeg_gpu"
+    cmd = [args.ffmpeg, "-nostdin", "-y", "-v", "error", "-hwaccel", "videotoolbox"]
+    if gpu:
+        cmd += ["-hwaccel_output_format", "videotoolbox_vld"]
+    scale = "scale_vt" if gpu else "scale"
+    graph = f"[0:v]split={len(rungs)}" + "".join(f"[v{i}]" for i in range(len(rungs)))
+    for i, (size, _) in enumerate(rungs):
+        width, height = size.split("x")
+        graph += f";[v{i}]{scale}=w={width}:h={height}[s{i}]"
+    cmd += ["-i", src, "-filter_complex", graph]
+    for i, ((_, bitrate), out) in enumerate(zip(rungs, outs)):
+        cmd += ["-map", f"[s{i}]", "-c:v", "h264_videotoolbox", "-allow_sw", "0"]
+        cmd += ["-realtime", "1" if args.mode == "live" else "0"]
+        cmd += ["-b:v", str(bitrate), "-g", str(fps), "-bf", "0", *FRAGMENTED, out]
+    return cmd
 
 
-def run_ffmpeg_vt(ffmpeg: str, src: str, out_720: str, out_480: str, fps: int) -> dict:
-    res = run_timed(
-        [
-            ffmpeg,
-            "-nostdin",
-            "-y",
-            "-v",
-            "error",
-            "-hwaccel",
-            "videotoolbox",
-            "-i",
-            src,
-            "-filter_complex",
-            "[0:v]split=2[v0][v1];[v0]scale=1280:720[s0];[v1]scale=854:480[s1]",
-            "-map",
-            "[s0]",
-            "-c:v",
-            "h264_videotoolbox",
-            "-allow_sw",
-            "0",
-            "-b:v",
-            "2500k",
-            "-g",
-            str(fps),
-            "-bf",
-            "0",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            out_720,
-            "-map",
-            "[s1]",
-            "-c:v",
-            "h264_videotoolbox",
-            "-allow_sw",
-            "0",
-            "-b:v",
-            "1200k",
-            "-g",
-            str(fps),
-            "-bf",
-            "0",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            out_480,
-        ]
-    )
-    if res["exit_code"] != 0:
-        raise RuntimeError(f"ffmpeg videotoolbox failed: {res['stderr']}")
-    return res
+def run_engine(args: argparse.Namespace, engine: str, src: str, tmp: str, workload: str) -> dict:
+    rungs = WORKLOADS[workload][4]
+    outs = [
+        [os.path.join(tmp, f"{engine}_{s}_{r}.mp4") for r in range(len(rungs))]
+        for s in range(args.streams)
+    ]
+    row = measure([engine_command(args, engine, src, o, workload) for o in outs])
+    outputs = row.pop("outputs")
+    if engine == "sapflow":
+        for text in outputs:
+            meta = json.loads(text.strip().splitlines()[-1])
+            expected = (args.frames, args.frames * len(rungs), args.mode == "live", True)
+            keys = ("frames_decoded", "frames_encoded", "real_time_encoding", "hardware_accelerated")
+            if tuple(meta[k] for k in keys) != expected:
+                raise RuntimeError(f"incomplete Sapflow run: {meta}")
+    paths = [p for o in outs for p in o]
+    with ThreadPoolExecutor(4) as pool:
+        row["verified_frames"] = list(pool.map(lambda p: decoded_frames(args.ffmpeg, p), paths))
+    # Sapflow leaves the last LL-HLS part open, so its files may end up to one part early.
+    part = WORKLOADS[workload][1] // 5 if engine == "sapflow" else 0
+    if min(row["verified_frames"]) < args.frames - part:
+        raise RuntimeError(f"{engine} output is missing frames: {row['verified_frames']}")
+    for path in paths:
+        os.remove(path)
+    return row
 
 
-def median_summary(rows: list[dict]) -> dict:
+def run_workload(args: argparse.Namespace, workload: str) -> dict:
+    rows: dict[str, list[dict]] = {e: [] for e in ENGINES}
+    load_start = os.getloadavg()
+    with tempfile.TemporaryDirectory(prefix="sf-hw-bench-") as tmp:
+        src = os.path.join(tmp, "source.mp4")
+        generate_source(args.ffmpeg, src, workload, args.frames)
+        if decoded_frames(args.ffmpeg, src) != args.frames:
+            raise RuntimeError("generated source is missing frames")
+        # The first round only warms caches and is reported apart from the rest.
+        for _ in range(args.rounds + 1):
+            for engine in random.sample(ENGINES, len(ENGINES)):
+                rows[engine].append(run_engine(args, engine, src, tmp, workload))
+    size, fps, codec, mbps, rungs = WORKLOADS[workload]
+    summary = {}
+    for engine, runs in rows.items():
+        warm = runs[1:]
+        summary[engine] = {
+            f"{k}_median": statistics.median(r[k] for r in warm)
+            for k in ("wall_ms", "cpu_ms", "own_cpu_ms", "peak_mib", "own_peak_mib")
+        }
+        walls = [r["wall_ms"] for r in warm]
+        summary[engine]["wall_ms_range"] = [min(walls), max(walls)]
     return {
-        "wall_ms_median": round(statistics.median(r["wall_ms"] for r in rows), 2),
-        "cpu_ms_median": round(statistics.median(r["cpu_ms"] for r in rows), 2),
-        "peak_rss_kib_median": round(statistics.median(r["peak_rss_kib"] for r in rows), 1),
+        "source": f"{size} {fps} fps {codec} {mbps} Mbps testsrc2 with noise",
+        "outputs": [f"{s} H.264 {b} bps" for s, b in rungs],
+        "load_avg": [round(load_start[0], 2), round(os.getloadavg()[0], 2)],
+        "summary": summary,
+        "runs": rows,
     }
 
 
+def sha256_file(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def run_worker(args: argparse.Namespace) -> dict:
-    ffmpeg = args.ffmpeg
-    ver = subprocess.run([ffmpeg, "-version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]
-    hw_model = ""
-    if sys.platform == "darwin":
-        hw_model = subprocess.run(
-            ["sysctl", "-n", "hw.model"], check=False, capture_output=True, text=True
-        ).stdout.strip()
-    load_start = os.getloadavg()
-
-    with tempfile.TemporaryDirectory(prefix="sf-hw-bench-") as tmp:
-        src = os.path.join(tmp, "source_1080p.mp4")
-        generate_source(ffmpeg, src, args.frames, args.fps)
-        src_frames = verify_framemd5(ffmpeg, src)
-
-        cold: dict[str, dict] = {}
-        for idx, engine in enumerate(("sapflow", "ffmpeg")):
-            o720 = os.path.join(tmp, f"cold_{idx}_720.mp4")
-            o480 = os.path.join(tmp, f"cold_{idx}_480.mp4")
-            r = (
-                run_sapflow(args.bin, src, o720, o480, args.fps)
-                if engine == "sapflow"
-                else run_ffmpeg_vt(ffmpeg, src, o720, o480, args.fps)
-            )
-            r["verified_frames_720"] = verify_framemd5(ffmpeg, o720)
-            r["verified_frames_480"] = verify_framemd5(ffmpeg, o480)
-            cold[engine] = {
-                k: r[k]
-                for k in (
-                    "wall_ms",
-                    "cpu_ms",
-                    "peak_rss_kib",
-                    "verified_frames_720",
-                    "verified_frames_480",
-                )
-            }
-            if "meta" in r:
-                cold[engine]["meta"] = r["meta"]
-            os.remove(o720)
-            os.remove(o480)
-
-        warm_pairs = []
-        sap_rows = []
-        ff_rows = []
-        for pair_idx in range(args.pairs):
-            order = ("sapflow", "ffmpeg") if pair_idx % 2 == 0 else ("ffmpeg", "sapflow")
-            pair_entry = {"pair": pair_idx + 1, "order": list(order)}
-            for engine in order:
-                o720 = os.path.join(tmp, f"p{pair_idx}_{engine}_720.mp4")
-                o480 = os.path.join(tmp, f"p{pair_idx}_{engine}_480.mp4")
-                r = (
-                    run_sapflow(args.bin, src, o720, o480, args.fps)
-                    if engine == "sapflow"
-                    else run_ffmpeg_vt(ffmpeg, src, o720, o480, args.fps)
-                )
-                v720 = verify_framemd5(ffmpeg, o720)
-                v480 = verify_framemd5(ffmpeg, o480)
-                os.remove(o720)
-                os.remove(o480)
-                row = {
-                    "wall_ms": round(r["wall_ms"], 2),
-                    "cpu_ms": round(r["cpu_ms"], 2),
-                    "user_ms": round(r["user_ms"], 2),
-                    "sys_ms": round(r["sys_ms"], 2),
-                    "peak_rss_kib": round(r["peak_rss_kib"], 1),
-                    "verified_frames_720": v720,
-                    "verified_frames_480": v480,
-                }
-                if "meta" in r:
-                    row["meta"] = r["meta"]
-                pair_entry[engine] = row
-                if engine == "sapflow":
-                    sap_rows.append(row)
-                else:
-                    ff_rows.append(row)
-            warm_pairs.append(pair_entry)
-
-    load_end = os.getloadavg()
+    if sys.platform != "darwin":
+        raise SystemExit("this benchmark measures VideoToolbox and needs macOS")
+    version = subprocess.run([args.ffmpeg, "-version"], check=True, capture_output=True, text=True)
+    model = subprocess.run(["sysctl", "-n", "hw.model"], check=True, capture_output=True, text=True)
     return {
         "host_arch": platform.machine(),
-        "hw_model": hw_model or platform.platform(),
+        "hw_model": model.stdout.strip(),
         "cpu_count": os.cpu_count(),
-        "load_avg_start": [round(x, 2) for x in load_start],
-        "load_avg_end": [round(x, 2) for x in load_end],
-        "ffmpeg_version": ver,
+        "ffmpeg_version": version.stdout.splitlines()[0],
         "bench_bin_sha256": sha256_file(args.bin),
-        "workload": {
-            "source": "1920x1080 H.264 High fMP4 testsrc2",
-            "frames": args.frames,
-            "fps": args.fps,
-            "source_verified_frames": src_frames,
-            "outputs": ["1280x720 H.264 @ 2.5 Mbps", "854x480 H.264 @ 1.2 Mbps"],
-        },
-        "cold": cold,
-        "warm_summary": {
-            "sapflow": median_summary(sap_rows),
-            "ffmpeg": median_summary(ff_rows),
-        },
-        "warm_pairs": warm_pairs,
+        "mode": args.mode,
+        "streams": args.streams,
+        "frames": args.frames,
+        "rounds": args.rounds,
+        "workloads": {w: run_workload(args, w) for w in args.workload},
     }
 
 
 def run_remote(args: argparse.Namespace) -> dict:
-    script_path = os.path.abspath(__file__)
-    bin_path = os.path.abspath(args.bin)
-    if not os.path.isfile(bin_path):
-        raise FileNotFoundError(f"benchmark binary not found: {bin_path}")
-
-    git_rev = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], check=False, capture_output=True, text=True
+    host = args.remote_host
+    revision = subprocess.run(
+        ["git", "describe", "--always", "--dirty"], check=False, capture_output=True, text=True
     ).stdout.strip()
-    local_sha = sha256_file(bin_path)
-
     remote_dir = subprocess.run(
-        ["ssh", args.remote_host, "mktemp -d ~/sapflow-hw-bench-XXXXXX"],
+        ["ssh", host, "mktemp -d ~/sapflow-hw-bench-XXXXXX"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
     try:
-        subprocess.run(
-            ["scp", "-q", bin_path, script_path, f"{args.remote_host}:{remote_dir}/"],
-            check=True,
-        )
-        remote_bin = f"{remote_dir}/{os.path.basename(bin_path)}"
-        remote_script = f"{remote_dir}/{os.path.basename(script_path)}"
-        cmd = (
-            'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" '
-            f"python3 {shlex.quote(remote_script)} "
-            f"--bin {shlex.quote(remote_bin)} "
-            f"--ffmpeg {shlex.quote(args.ffmpeg)} "
-            f"--frames {args.frames} --fps {args.fps} --pairs {args.pairs}"
-        )
+        script = os.path.abspath(__file__)
+        subprocess.run(["scp", "-q", args.bin, script, f"{host}:{remote_dir}/"], check=True)
+        cmd = [f"{remote_dir}/{os.path.basename(script)}"]
+        cmd += ["--bin", f"{remote_dir}/{os.path.basename(args.bin)}", "--ffmpeg", args.ffmpeg]
+        cmd += ["--mode", args.mode, "--streams", str(args.streams)]
+        cmd += ["--frames", str(args.frames), "--rounds", str(args.rounds)]
+        for workload in args.workload:
+            cmd += ["--workload", workload]
         proc = subprocess.run(
-            ["ssh", args.remote_host, cmd],
+            ["ssh", host, f'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" python3 {shlex.join(cmd)}'],
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
             text=True,
         )
         payload = json.loads(proc.stdout)
-        payload["git_revision"] = git_rev
-        assert payload["bench_bin_sha256"] == local_sha
+        payload["git_revision"] = revision
+        assert payload["bench_bin_sha256"] == sha256_file(args.bin)
         return payload
     finally:
-        subprocess.run(
-            ["ssh", args.remote_host, f"rm -rf {shlex.quote(remote_dir)}"],
-            check=False,
-        )
+        subprocess.run(["ssh", host, f"rm -rf {shlex.quote(remote_dir)}"], check=False)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--bin", required=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", required=True, help="built hw-transcode-bench example")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--remote-host", default="")
+    parser.add_argument("--workload", action="append", choices=WORKLOADS, help="repeatable")
+    parser.add_argument("--mode", choices=("file", "live"), default="file")
+    parser.add_argument("--streams", type=int, default=1, help="copies run at the same time")
     parser.add_argument("--frames", type=int, default=300)
-    parser.add_argument("--fps", type=int, default=30)
-    parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--rounds", type=int, default=5, help="measured rounds after one warm-up")
     parser.add_argument("--json", default="")
     args = parser.parse_args()
+    args.workload = args.workload or ["1080p30"]
 
     payload = run_remote(args) if args.remote_host else run_worker(args)
     rendered = json.dumps(payload, indent=2)

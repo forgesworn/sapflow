@@ -34,6 +34,13 @@ typedef enum SapflowTranscodeBackend {
     SAPFLOW_TRANSCODE_BACKEND_MEDIACODEC_SURFACE = 3
 } SapflowTranscodeBackend;
 
+// LIVE is for frames that arrive as they are captured. FILE is for a source that
+// is already complete: the job finishes as soon as it can.
+typedef enum SapflowTranscodeMode {
+    SAPFLOW_TRANSCODE_MODE_LIVE = 0,
+    SAPFLOW_TRANSCODE_MODE_FILE = 1
+} SapflowTranscodeMode;
+
 typedef struct SapflowTranscodeCapabilities {
     uint8_t backend;
     bool metal_compatible_surfaces;
@@ -88,8 +95,20 @@ typedef struct SapflowTranscodeBatch {
 
 SapflowTranscodeCapabilities sapflow_transcode_probe(void);
 
-// `out_handle` is overwritten, and is null after a failure.
+// Opens a session in SAPFLOW_TRANSCODE_MODE_LIVE. `out_handle` is overwritten, and
+// is null after a failure.
 SapflowTranscodeStatus sapflow_transcode_session_create(
+    uint8_t source_codec,
+    const uint8_t *source_config_ptr,
+    size_t source_config_len,
+    const SapflowTranscodeRendition *renditions_ptr,
+    size_t renditions_len,
+    void **out_handle);
+
+// As above, with a SapflowTranscodeMode. An unknown mode is
+// SAPFLOW_TRANSCODE_INVALID_CONFIG.
+SapflowTranscodeStatus sapflow_transcode_session_create_with_mode(
+    uint8_t mode,
     uint8_t source_codec,
     const uint8_t *source_config_ptr,
     size_t source_config_len,

@@ -7,8 +7,9 @@ use libfuzzer_sys::fuzz_target;
 use sapflow_transcode_ffi::{
     CodecKind, MAX_HEIGHT, MAX_RENDITIONS, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, RenditionSpec,
     SapflowTranscodeRendition, SapflowTranscodeStatus, decode_wire_ladder,
-    sapflow_transcode_probe, sapflow_transcode_session_create, sapflow_transcode_session_free,
-    validate_ladder, validate_source_config,
+    sapflow_transcode_probe, sapflow_transcode_session_create,
+    sapflow_transcode_session_create_with_mode, sapflow_transcode_session_free, validate_ladder,
+    validate_source_config,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -62,6 +63,17 @@ fuzz_target!(|data: &[u8]| {
         allow_b_frames: false,
     };
     let status = sapflow_transcode_session_create(
+        0,
+        data.as_ptr(),
+        data.len(),
+        &bad_rendition,
+        1,
+        &mut handle,
+    );
+    assert_ne!(status, SapflowTranscodeStatus::Ok);
+    sapflow_transcode_session_free(handle);
+    let status = sapflow_transcode_session_create_with_mode(
+        data.first().copied().unwrap_or(0),
         0,
         data.as_ptr(),
         data.len(),

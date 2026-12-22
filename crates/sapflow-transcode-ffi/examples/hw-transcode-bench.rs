@@ -1,8 +1,8 @@
 //! Hardware-first zero-copy live ABR transcoding benchmark binary.
 //!
-//! Reads a generated H.264 fragmented MP4 source file, decodes and scales in GPU
-//! memory (`VideoToolbox` + `IOSurface` + `Metal`-compatible buffers on macOS),
-//! encodes a 2-rung H.264 ladder (`720p` + `480p`), packages both into LL-HLS
+//! Reads a generated H.264 or HEVC fragmented MP4 source file, decodes and scales
+//! in GPU memory (`VideoToolbox` + `IOSurface` + `Metal`-compatible buffers on
+//! macOS), encodes one H.264 rendition per `--rung`, packages each into LL-HLS
 //! fragmented MP4 via `sapflow-hls`, and prints scalar metrics as JSON.
 
 use std::env;
@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 use sapflow_hls::codec::{H264Config, access_unit_avcc};
 use sapflow_hls::fmp4_kit::read::{TrackCodec, parse_fragment_prefix, parse_init_prefix};
 use sapflow_hls::{EsIngest, MuxerConfig, PartLookup};
-use sapflow_transcode_ffi::{CodecKind, RenditionSpec, TranscodeSession, TranscodedSample};
+use sapflow_transcode_ffi::{
+    CodecKind, RenditionSpec, SessionMode, TranscodeSession, TranscodedSample,
+};
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -24,6 +26,22 @@ fn arg_u32(args: &[String], flag: &str, default: u32) -> u32 {
     arg_value(args, flag)
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// Parses one `WIDTHxHEIGHT:BITRATE:PATH` rung.
+fn parse_rung(text: &str) -> Option<(u16, u16, u32, PathBuf)> {
+    let mut parts = text.splitn(3, ':');
+    let (width, height) = parts.next()?.split_once('x')?;
+    let bitrate = parts.next()?.parse().ok()?;
+    let path = PathBuf::from(parts.next()?);
+    Some((width.parse().ok()?, height.parse().ok()?, bitrate, path))
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: hw-transcode-bench --input <fmp4> --rung <WxH:bitrate:out.mp4> [--rung ...] [--mode live|file] [--fps 30] [--kf 30]"
+    );
+    process::exit(2);
 }
 
 fn collect_fmp4(muxer: &sapflow_hls::Muxer) -> Vec<u8> {
@@ -39,28 +57,33 @@ fn collect_fmp4(muxer: &sapflow_hls::Muxer) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let Some(input_path) = arg_value(&args, "--input").map(PathBuf::from) else {
-        eprintln!(
-            "usage: hw-transcode-bench --input <fmp4> --out-720 <fmp4> --out-480 <fmp4> [--fps 30] [--kf 30] [--bitrate-720 2500000] [--bitrate-480 1200000]"
-        );
-        process::exit(2);
+        usage();
     };
-    let out_720 = arg_value(&args, "--out-720")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/out_720.mp4"));
-    let out_480 = arg_value(&args, "--out-480")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/out_480.mp4"));
+    let mode = match arg_value(&args, "--mode").as_deref() {
+        None | Some("file") => SessionMode::File,
+        Some("live") => SessionMode::Live,
+        Some(_) => usage(),
+    };
+    let Some(rungs) = args
+        .windows(2)
+        .filter(|w| w[0] == "--rung")
+        .map(|w| parse_rung(&w[1]))
+        .collect::<Option<Vec<_>>>()
+        .filter(|rungs| !rungs.is_empty())
+    else {
+        usage();
+    };
     let fps = arg_u32(&args, "--fps", 30) as u16;
     let kf = arg_u32(&args, "--kf", 30) as u16;
-    let bitrate_720 = arg_u32(&args, "--bitrate-720", 2_500_000);
-    let bitrate_480 = arg_u32(&args, "--bitrate-480", 1_200_000);
 
     let total_start = Instant::now();
     let mp4 = fs::read(&input_path).expect("read input fmp4");
     let (init, mut rest) = parse_init_prefix(&mp4).expect("parse init segment");
     let track = init.tracks().next().expect("video track in init");
-    let TrackCodec::Avc(avc) = track.codec else {
-        panic!("expected H.264 avc1 source track");
+    let (source_codec, source_config) = match track.codec {
+        TrackCodec::Avc(c) => (CodecKind::H264, c.raw),
+        TrackCodec::Hevc(c) => (CodecKind::Hevc, c.raw),
+        _ => panic!("expected an H.264 or HEVC source track"),
     };
     let fallback_duration = init
         .track_defaults(track.track_id)
@@ -70,31 +93,23 @@ fn main() {
         .track_defaults(track.track_id)
         .map(|d| d.default_sample_size);
 
-    let renditions = [
-        RenditionSpec {
-            id: 0,
+    let renditions: Vec<RenditionSpec> = rungs
+        .iter()
+        .enumerate()
+        .map(|(id, &(width, height, bitrate_bps, _))| RenditionSpec {
+            id: id as u8,
             codec: CodecKind::H264,
-            width: 1280,
-            height: 720,
-            bitrate_bps: bitrate_720,
+            width,
+            height,
+            bitrate_bps,
             fps,
             keyframe_interval_frames: kf,
             allow_b_frames: false,
-        },
-        RenditionSpec {
-            id: 1,
-            codec: CodecKind::H264,
-            width: 854,
-            height: 480,
-            bitrate_bps: bitrate_480,
-            fps,
-            keyframe_interval_frames: kf,
-            allow_b_frames: false,
-        },
-    ];
+        })
+        .collect();
 
     let transcode_start = Instant::now();
-    let mut session = TranscodeSession::new(CodecKind::H264, avc.raw, &renditions)
+    let mut session = TranscodeSession::with_mode(mode, source_codec, source_config, &renditions)
         .expect("create hardware transcode session");
 
     let cfg = MuxerConfig {
@@ -102,7 +117,7 @@ fn main() {
         segment_min: Duration::from_secs(1),
         ..MuxerConfig::default()
     };
-    let mut ingests = [EsIngest::new(cfg), EsIngest::new(cfg)];
+    let mut ingests: Vec<EsIngest> = rungs.iter().map(|_| EsIngest::new(cfg)).collect();
     for ing in &mut ingests {
         ing.set_expect_audio(false);
     }
@@ -171,17 +186,24 @@ fn main() {
     }
     let transcode_wall_ms = transcode_start.elapsed().as_secs_f64() * 1000.0;
 
-    let bytes_720 = collect_fmp4(ingests[0].muxer().expect("720p muxer"));
-    let bytes_480 = collect_fmp4(ingests[1].muxer().expect("480p muxer"));
-    fs::write(&out_720, &bytes_720).expect("write 720p output");
-    fs::write(&out_480, &bytes_480).expect("write 480p output");
+    let mut out_bytes = 0usize;
+    for (ingest, (_, _, _, path)) in ingests.iter().zip(&rungs) {
+        let bytes = collect_fmp4(ingest.muxer().expect("rendition muxer"));
+        out_bytes += bytes.len();
+        fs::write(path, &bytes).expect("write rendition output");
+    }
 
     let telemetry = session.telemetry();
     let total_wall_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     let secs = (transcode_wall_ms / 1000.0).max(1e-6);
 
     println!(
-        "{{\"input_frames\":{},\"encoded_packets\":{},\"frames_decoded\":{},\"frames_encoded\":{},\"hardware_accelerated\":{},\"zero_copy_surface\":{},\"metal_compatible_surfaces\":{},\"gpu_surface_transfers\":{},\"transcode_wall_ms\":{:.3},\"total_wall_ms\":{:.3},\"fps_in\":{:.2},\"fps_out_total\":{:.2},\"out_720_bytes\":{},\"out_480_bytes\":{}}}",
+        "{{\"mode\":\"{}\",\"input_frames\":{},\"encoded_packets\":{},\"frames_decoded\":{},\"frames_encoded\":{},\"hardware_accelerated\":{},\"zero_copy_surface\":{},\"metal_compatible_surfaces\":{},\"gpu_surface_transfers\":{},\"transcode_wall_ms\":{:.3},\"total_wall_ms\":{:.3},\"fps_in\":{:.2},\"fps_out_total\":{:.2},\"real_time_encoding\":{},\"out_bytes\":{}}}",
+        if mode == SessionMode::File {
+            "file"
+        } else {
+            "live"
+        },
         input_frames,
         encoded_packets,
         telemetry.frames_decoded,
@@ -194,7 +216,7 @@ fn main() {
         total_wall_ms,
         input_frames as f64 / secs,
         telemetry.frames_encoded as f64 / secs,
-        bytes_720.len(),
-        bytes_480.len(),
+        telemetry.real_time_encoding,
+        out_bytes,
     );
 }
