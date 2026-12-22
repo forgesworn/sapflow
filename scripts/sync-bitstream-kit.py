@@ -6,7 +6,7 @@ import argparse
 import re
 import subprocess
 
-REV = "fbc120833cbb0e902fd9aa0891132b16e67a3cd1"
+REV = "9125ddb4ac2dc9a4a96fd9a0cd4cc3e246149607"
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
     (ROOT / "crates/sapflow-hls/src/bitstream_kit", "sapflow_hls::bitstream_kit::"),

@@ -1,5 +1,5 @@
 //! The ForgeSworn bitstream-kit framing and parameter-set parsers.
-//! Source <https://github.com/forgesworn/bitstream-kit/tree/fbc120833cbb0e902fd9aa0891132b16e67a3cd1>
+//! Source <https://github.com/forgesworn/bitstream-kit/tree/9125ddb4ac2dc9a4a96fd9a0cd4cc3e246149607>
 //! Regenerate with scripts/sync-bitstream-kit.py.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

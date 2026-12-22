@@ -207,8 +207,8 @@ handling across modern live codecs:
   are clean for 20 minutes, `sapflow-hls` and `sapflow-client` have zero
   third-party container or bitstream parser crates in normal dependencies, and
   M1 paired runs show no regression.
-- **Status (2026-12-21, done):** `forgesworn/bitstream-kit` v0.1.0 (`fbc1208`)
-  and `forgesworn/fmp4-kit` v0.3.0 (`b1eb7d4`, adding `hvc1`/`hev1` `hvcC` and
+- **Status (2026-12-21, done):** `forgesworn/bitstream-kit` v0.1.0 (`9125ddb`)
+  and `forgesworn/fmp4-kit` v0.3.0 (`d830efd`, adding `hvc1`/`hev1` `hvcC` and
   `av01` `av1C`) are embedded via `scripts/sync-bitstream-kit.py` and
   `scripts/sync-fmp4-kit.py`, with both standalone crates passing 34 builds
   across 13 targets. `h264-reader` and `adts-reader` are removed from all normal

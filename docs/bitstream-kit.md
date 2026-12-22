@@ -1,6 +1,6 @@
 # Bitstream parsers (`bitstream-kit`) and `fmp4-kit` v0.3.0
 
-Sapflow embeds [ForgeSworn bitstream-kit v0.1.0](https://github.com/forgesworn/bitstream-kit) (`fbc1208`) for live H.264, HEVC, AV1, AAC and Opus framing and parameter-set parsing, alongside [ForgeSworn fmp4-kit v0.3.0](https://github.com/forgesworn/fmp4-kit) (`b1eb7d4`) extending init segment writing and reading to `hvc1`/`hev1` (`hvcC`) and `av01` (`av1C`). Both standalone crates are `#![no_std]` with optional `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, zero third-party dependencies, and no panicking constructs outside tests.
+Sapflow embeds [ForgeSworn bitstream-kit v0.1.0](https://github.com/forgesworn/bitstream-kit/releases/tag/v0.1.0) (`9125ddb`) for live H.264, HEVC, AV1, AAC and Opus framing and parameter-set parsing, alongside [ForgeSworn fmp4-kit v0.3.0](https://github.com/forgesworn/fmp4-kit/releases/tag/v0.3.0) (`d830efd`) extending init segment writing and reading to `hvc1`/`hev1` (`hvcC`) and `av01` (`av1C`). Both standalone crates are `#![no_std]` with optional `alloc`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, zero third-party dependencies, and no panicking constructs outside tests.
 
 `h264-reader` and `adts-reader` are removed from all normal runtime dependency trees across `sapflow-hls`, `sapflow-client` and `sapflow`. `crates/sapflow-hls/Cargo.toml` retains `h264-reader` and `adts-reader` solely under `[dev-dependencies]` for differential tests and paired micro-benchmarks alongside `mp4-atom` and `mpeg2ts`.
 

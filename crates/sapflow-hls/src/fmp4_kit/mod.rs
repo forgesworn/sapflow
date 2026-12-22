@@ -1,5 +1,5 @@
 //! The ForgeSworn fmp4-kit writer and demuxer with allocation enabled.
-//! Source <https://github.com/forgesworn/fmp4-kit/tree/b1eb7d4ef019dd92c179cbd972b67639029484de>
+//! Source <https://github.com/forgesworn/fmp4-kit/tree/d830efda44aa2cac3747283d7a2a5cea2c5d49d2>
 //! Regenerate with scripts/sync-fmp4-kit.py.
 #![forbid(unsafe_code)]
 
