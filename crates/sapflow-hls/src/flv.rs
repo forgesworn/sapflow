@@ -51,9 +51,17 @@ pub struct FlvIngest {
     /// Both counters start at the previous connection's sealed audio count.
     offered: Option<u64>,
     acknowledged: u64,
+    h264_aac_only: bool,
 }
 
 impl FlvIngest {
+    /// Refuses HEVC and AV1 as unsupported video and ignores Opus.
+    #[must_use]
+    pub fn with_h264_aac_only(mut self, enabled: bool) -> Self {
+        self.h264_aac_only = enabled;
+        self
+    }
+
     /// Starts FLV ingest with a shared encoded-backing budget.
     pub fn with_fragment_quota(
         cfg: MuxerConfig,
@@ -111,6 +119,7 @@ impl FlvIngest {
             keyframe: BytesMut::new(),
             offered: Some(0),
             acknowledged: 0,
+            h264_aac_only: false,
         }
     }
 
@@ -316,6 +325,7 @@ impl FlvIngest {
                 }
                 _ => Ok(Update::default()),
             },
+            b"hvc1" | b"av01" if self.h264_aac_only => Err(IngestError::UnsupportedVideo),
             b"hvc1" => match packet_type {
                 0 => {
                     let _ = self.timeline(ms);
@@ -524,6 +534,7 @@ impl FlvIngest {
         let packet_type = hdr[0] & 0x0f;
         match &hdr[1..5] {
             b"mp4a" => self.handle_aac_audio(ms, packet_type, body, now),
+            b"Opus" if self.h264_aac_only => Ok(Update::default()),
             b"Opus" => match packet_type {
                 0 => {
                     let head = crate::bitstream_kit::opus::parse_opus_head(body)
@@ -1032,6 +1043,26 @@ mod tests {
             ing.audio(0, junk).expect("bounded fixture AAC");
         }
         assert!(ing.muxer().is_none());
+    }
+
+    #[test]
+    fn h264_aac_only_refuses_modern_video_and_ignores_opus() {
+        let now = SystemTime::UNIX_EPOCH;
+        let ingest = |only| FlvIngest::new(MuxerConfig::default()).with_h264_aac_only(only);
+        for fourcc in [b"hvc1", b"av01"] {
+            let mut tag = vec![0x90];
+            tag.extend_from_slice(fourcc);
+            assert!(matches!(
+                ingest(true).video(0, &tag, now),
+                Err(IngestError::UnsupportedVideo)
+            ));
+            assert!(ingest(false).video(0, &tag, now).is_ok());
+        }
+        assert!(ingest(true).video(0, b"\x90avc1", now).is_ok());
+        // An Opus header too short to read is an error only if it is read.
+        let opus = b"\x90Opus";
+        assert!(ingest(true).audio_at(0, opus, now).is_ok());
+        assert!(ingest(false).audio_at(0, opus, now).is_err());
     }
 
     #[test]

@@ -786,6 +786,10 @@ Notes for the release after 0.2.0-rc.1.
   Enhanced RTMP `fourCcList` (`avc1`, `hvc1`, `av01`, `mp4a`, `Opus`) when
   clients signal Enhanced RTMP capability and exposes
   `Publisher::send_ex_{video,audio}{_config_at,}`.
+- **`SAPFLOW_H264_AAC_ONLY=1`** keeps the earlier codec contract over RTMP and
+  SRT: HEVC and AV1 are refused, Opus is ignored and Enhanced RTMP clients are
+  offered only `avc1` and `mp4a`. Off by default. Set it when upgrading a
+  server whose viewers cannot all play the newer codecs.
 - **Crate packaging check (`scripts/check-crate-packages.py`):**
   `sapflow-core`, `sapflow-srt`, `sapflow-hls` and `sapflow-rtmp` pass
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo package --list` and

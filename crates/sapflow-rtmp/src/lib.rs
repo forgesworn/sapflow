@@ -85,6 +85,13 @@ impl Connection {
         }
     }
 
+    /// See [`Session::with_h264_aac_only`].
+    #[must_use]
+    pub fn with_h264_aac_only(mut self, enabled: bool) -> Self {
+        self.session = self.session.with_h264_aac_only(enabled);
+        self
+    }
+
     /// Which handshake the client used, once it is known.
     pub fn handshake_form(&self) -> Option<Form> {
         self.form

@@ -1089,6 +1089,7 @@ pub struct TsIngest {
     early_audio: VecDeque<(i64, Bytes)>,
     preserve_lead: bool,
     concert_audio: bool,
+    h264_aac_only: bool,
     // A declared mixed programme can temporarily publish only the AAC
     // it has received. The TS declaration stays fixed. This is the PTS
     // origin for that first epoch, distinct from the first video DTS.
@@ -1128,6 +1129,13 @@ impl TsIngest {
     pub fn with_concert_audio(mut self, enabled: bool) -> Self {
         self.concert_audio = enabled;
         self.preserve_lead |= enabled;
+        self
+    }
+
+    /// Refuses HEVC and AV1 as unsupported video and ignores Opus.
+    #[must_use]
+    pub fn with_h264_aac_only(mut self, enabled: bool) -> Self {
+        self.h264_aac_only = enabled;
         self
     }
 
@@ -1224,6 +1232,7 @@ impl TsIngest {
             early_audio: VecDeque::new(),
             preserve_lead: false,
             concert_audio: false,
+            h264_aac_only: false,
             prelude: None,
             last_concert_fallback: None,
             concert_resume_after: None,
@@ -1895,6 +1904,10 @@ impl TsIngest {
                 for stream in &table.streams {
                     match stream.stream_type {
                         StreamType::H264 => program.h264 = true,
+                        StreamType::Hevc | StreamType::Av1 if self.h264_aac_only => {
+                            program.other_video = true;
+                        }
+                        StreamType::Opus if self.h264_aac_only => {}
                         StreamType::Hevc => program.hevc = true,
                         StreamType::Av1 => program.av1 = true,
                         StreamType::AdtsAac => program.aac = true,
@@ -1980,6 +1993,9 @@ impl TsIngest {
             }
             DemuxEvent::Pes(pes) => {
                 if pes.stream_type == StreamType::Opus {
+                    if self.h264_aac_only {
+                        return Ok(());
+                    }
                     let Some(pts) = pes.header.pts.map(|t| t.as_u64()) else {
                         self.pending.media_loss = true;
                         self.ingest_dropped = self.ingest_dropped.saturating_add(1);
@@ -3400,6 +3416,41 @@ mod declared_topology_tests {
             )
             .expect("an unseen PMT leaves topology undeclared");
         assert_eq!(ingest.es.declared_tracks(), None);
+    }
+
+    #[test]
+    fn h264_aac_only_refuses_modern_video_and_ignores_opus() {
+        use crate::mpegts_kit::{DemuxEvent, ProgramStream, ProgramTable};
+        let program = |types: &[StreamType], only: bool| {
+            let mut ingest = TsIngest::new(MuxerConfig::default()).with_h264_aac_only(only);
+            let table = ProgramTable {
+                streams: types
+                    .iter()
+                    .map(|&stream_type| ProgramStream {
+                        pid: crate::mpegts_kit::Pid::new(0x100).expect("PID"),
+                        stream_type,
+                        raw_stream_type: 0,
+                    })
+                    .collect(),
+                ..ProgramTable::default()
+            };
+            let now = SystemTime::UNIX_EPOCH;
+            ingest
+                .handle_demux_event(DemuxEvent::Program(&table), now)
+                .expect("table");
+            let program = ingest.program();
+            ingest
+                .declare_program(program, now)
+                .map(|()| ingest.es.declared_tracks())
+        };
+        for modern in [StreamType::Hevc, StreamType::Av1] {
+            let types = [StreamType::H264, modern, StreamType::AdtsAac];
+            assert_eq!(program(&types, true), Err(IngestError::UnsupportedVideo));
+            assert_eq!(program(&types, false), Ok(Some(TrackSet::AudioVideo)));
+        }
+        let types = [StreamType::H264, StreamType::Opus];
+        assert_eq!(program(&types, true), Ok(Some(TrackSet::VideoOnly)));
+        assert_eq!(program(&types, false), Ok(Some(TrackSet::AudioVideo)));
     }
 
     #[test]

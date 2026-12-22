@@ -248,6 +248,15 @@ spent waiting. hls.js logs a change of discontinuity sequence and may jump
 forward to the live edge. A shorter stall (up to a second) shows as one
 frame held while audio plays on.
 
+## H.264 and AAC only
+
+By default RTMP and SRT admit HEVC, AV1 and Opus beside H.264 and AAC.
+Nothing is transcoded, so a device that cannot decode the published codec
+shows no picture or plays no sound. `SAPFLOW_H264_AAC_ONLY=1` restores the
+narrower contract on both protocols: HEVC and AV1 end the publication as
+unsupported video, an Opus track is ignored, and an Enhanced RTMP client is
+offered only `avc1` and `mp4a`. WHIP keeps its own H.264 and Opus contract.
+
 ## Concert audio over TS
 
 `SAPFLOW_TS_CONCERT_AUDIO=1` opts new mixed H.264/AAC programmes into

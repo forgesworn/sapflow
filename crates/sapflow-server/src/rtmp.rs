@@ -228,7 +228,8 @@ async fn connection(
     let _ = sock.set_nodelay(true);
     let mut buf = vec![0u8; 64 * 1024];
     // S1 and S2's filler: unpredictable is nice, not needed.
-    let mut rtmp = Connection::new(RandomState::new().hash_one(from));
+    let mut rtmp = Connection::new(RandomState::new().hash_one(from))
+        .with_h264_aac_only(app.config.h264_aac_only);
     if !initial.is_empty() {
         rtmp.feed(initial)
             .map_err(|e| End::Protocol(e.to_string()))?;

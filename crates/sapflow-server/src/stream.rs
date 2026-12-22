@@ -138,11 +138,13 @@ impl Source {
             SourceKind::Ts => Self::Ts(Box::new(
                 TsIngest::with_fragment_budget(cfg, live, kept)
                     .with_audio_lead()
-                    .with_concert_audio(budget.ts_concert_audio),
+                    .with_concert_audio(budget.ts_concert_audio)
+                    .with_h264_aac_only(budget.h264_aac_only),
             )),
-            SourceKind::Flv => {
-                Self::Flv(Box::new(FlvIngest::with_fragment_budget(cfg, live, kept)))
-            }
+            SourceKind::Flv => Self::Flv(Box::new(
+                FlvIngest::with_fragment_budget(cfg, live, kept)
+                    .with_h264_aac_only(budget.h264_aac_only),
+            )),
             SourceKind::Es => Self::Es(Box::new(EsIngest::with_fragment_budget(cfg, live, kept))),
         }
     }
@@ -154,9 +156,12 @@ impl Source {
             (SourceKind::Ts, Some(m)) => Self::Ts(Box::new(
                 TsIngest::resume(cfg, m)
                     .with_audio_lead()
-                    .with_concert_audio(budget.ts_concert_audio),
+                    .with_concert_audio(budget.ts_concert_audio)
+                    .with_h264_aac_only(budget.h264_aac_only),
             )),
-            (SourceKind::Flv, Some(m)) => Self::Flv(Box::new(FlvIngest::resume(cfg, m))),
+            (SourceKind::Flv, Some(m)) => Self::Flv(Box::new(
+                FlvIngest::resume(cfg, m).with_h264_aac_only(budget.h264_aac_only),
+            )),
             (SourceKind::Es, Some(m)) => Self::Es(Box::new(EsIngest::resume(cfg, m))),
         }
     }
@@ -1244,6 +1249,7 @@ pub struct Registry {
     /// apart from `fragments` so that it never refuses live media.
     retained: Arc<sapflow_core::fragment::FragmentQuota>,
     ts_concert_audio: bool,
+    h264_aac_only: bool,
     /// Set by [`Registry::stop_all`] with the map locked: no claim after it.
     stopping: AtomicBool,
     /// Wake idle RTMP sockets once every live stream has drained. The
@@ -1272,6 +1278,7 @@ struct Budget {
     fragments: Arc<sapflow_core::fragment::FragmentQuota>,
     retained: Arc<sapflow_core::fragment::FragmentQuota>,
     ts_concert_audio: bool,
+    h264_aac_only: bool,
 }
 
 impl Default for Registry {
@@ -1308,6 +1315,7 @@ impl Registry {
             fragments: Arc::new(sapflow_core::fragment::FragmentQuota::new(fragment_bytes)),
             retained: Arc::new(sapflow_core::fragment::FragmentQuota::new(retained_bytes)),
             ts_concert_audio: false,
+            h264_aac_only: false,
             stopping: AtomicBool::new(false),
             rtmp_stop: watch::Sender::new(()),
             takeover_silence: Duration::ZERO,
@@ -1317,6 +1325,12 @@ impl Registry {
 
     pub fn with_ts_concert_audio(mut self, enabled: bool) -> Self {
         self.ts_concert_audio = enabled;
+        self
+    }
+
+    /// RTMP and SRT publishers may send only H.264 and AAC.
+    pub fn with_h264_aac_only(mut self, enabled: bool) -> Self {
+        self.h264_aac_only = enabled;
         self
     }
 
@@ -1409,6 +1423,7 @@ impl Registry {
             fragments: self.fragments.clone(),
             retained: self.retained.clone(),
             ts_concert_audio: self.ts_concert_audio,
+            h264_aac_only: self.h264_aac_only,
         }
     }
     #[cfg(test)]
@@ -1959,6 +1974,28 @@ mod tests {
 
     fn claim(reg: &Registry, p: &StreamPath) -> Option<(Arc<LiveStream>, u64, Claim)> {
         reg.claim(p, MuxerConfig::default(), SourceKind::Ts)
+    }
+
+    #[test]
+    fn h264_aac_only_reaches_new_and_resumed_sources() {
+        let (cfg, now) = (MuxerConfig::default(), SystemTime::UNIX_EPOCH);
+        for only in [false, true] {
+            let budget = Registry::default().with_h264_aac_only(only).budget();
+            let audio = sapflow_hls::codec::AacConfig {
+                object_type: 2,
+                sample_rate_index: 3,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let muxer = Muxer::audio_only(cfg, audio).expect("AAC");
+            for resumed in [None, Some(muxer)] {
+                let Source::Flv(mut flv) = Source::resume(SourceKind::Flv, cfg, resumed, &budget)
+                else {
+                    panic!("an FLV source");
+                };
+                assert_eq!(flv.video(0, b"\x90hvc1", now).is_err(), only);
+            }
+        }
     }
 
     #[test]
