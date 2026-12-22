@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use sapflow_hls::playlist::RuleCheck;
 
+use crate::stream::Registry;
 use crate::test_support::{Pending, app, viewer};
 use crate::{rtmp, srt};
 
@@ -389,4 +390,97 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
     }
 
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h264_aac_only_server_refuses_hevc_over_rtmp_and_srt_and_still_takes_h264() {
+    let Some(ffmpeg_bin) = find_live_tools() else {
+        return;
+    };
+    let (mut app, scratch) = app(true);
+    let sole = Arc::get_mut(&mut app).expect("sole app");
+    sole.config.reconnect_grace = Duration::ZERO;
+    sole.config.h264_aac_only = true;
+    sole.streams = Arc::new(Registry::default().with_h264_aac_only(true));
+    let viewer_addr = viewer(&app);
+    let (rtmp_addr, srt_addr) = (free_tcp_addr(), free_udp_addr());
+    let (rtmp_app, srt_app) = (app.clone(), app.clone());
+    let rtmp_task = tokio::spawn(async move {
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let _ = rtmp::listen(rtmp_app, rtmp_addr, rtmp::Front::Direct, sessions).await;
+    });
+    let srt_task = tokio::spawn(async move {
+        let _ = srt::listen(srt_app, srt_addr).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // FFmpeg speaks RTMP itself; SRT goes through srt-live-transmit, as above.
+    let publish = |event: &str, codec: &str, over_srt: bool| {
+        let output = if over_srt {
+            "-f mpegts pipe:1".to_owned()
+        } else {
+            format!("-f flv rtmp://{rtmp_addr}/live/{event}")
+        };
+        let args = format!(
+            "-nostdin -loglevel error -re -f lavfi -i testsrc2=size=320x240:rate=30:d=3 \
+             -f lavfi -i sine=frequency=440:sample_rate=48000:d=3 -c:v {codec} \
+             -preset ultrafast -g 30 -bf 0 -pix_fmt yuv420p -c:a aac -ac 2 {output}"
+        );
+        let mut ff = Command::new(&ffmpeg_bin)
+            .args(args.split_whitespace())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ffmpeg");
+        let feed = ff.stdout.take().expect("ffmpeg stdout");
+        let tx = over_srt.then(|| {
+            let url = format!("srt://{srt_addr}?streamid=publish:live/{event}");
+            Command::new("srt-live-transmit")
+                .args(["-q", "file://con", &url])
+                .stdin(Stdio::from(feed))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn srt-live-transmit")
+        });
+        tokio::task::spawn_blocking(move || {
+            let sent = ff.wait().expect("wait ffmpeg").success();
+            if let Some(mut tx) = tx {
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = tx.kill();
+                let _ = tx.wait();
+            }
+            sent
+        })
+    };
+    let hevc_rtmp = publish("event-only-hevc-rtmp", "libx265", false);
+    let hevc_srt = publish("event-only-hevc-srt", "libx265", true);
+    let h264_rtmp = publish("event-only-h264-rtmp", "libx264", false);
+    let h264_srt = publish("event-only-h264-srt", "libx264", true);
+
+    for event in ["event-only-h264-rtmp", "event-only-h264-srt"] {
+        wait_for_multivariant(viewer_addr, event, "avc1.").await;
+        for refused in ["event-only-hevc-rtmp", "event-only-hevc-srt"] {
+            let path = format!("/live/{refused}/index.m3u8");
+            let status = tokio::task::spawn_blocking(move || {
+                Pending::new(viewer_addr, "GET", &path)
+                    .response(false)
+                    .status
+            })
+            .await
+            .expect("viewer task");
+            assert_eq!(status, 404, "{refused} must not be served");
+        }
+    }
+    let _ = (hevc_rtmp.await, hevc_srt.await);
+    assert!(h264_rtmp.await.expect("join") && h264_srt.await.expect("join"));
+    app.recording_limits.writers_finished().await;
+    let recorded = |event: &str| {
+        std::fs::read_dir(scratch.0.join("live").join(event)).is_ok_and(|dir| dir.count() > 0)
+    };
+    assert!(recorded("event-only-h264-rtmp") && recorded("event-only-h264-srt"));
+    assert!(!recorded("event-only-hevc-rtmp") && !recorded("event-only-hevc-srt"));
+
+    rtmp_task.abort();
+    srt_task.abort();
 }

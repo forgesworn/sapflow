@@ -85,6 +85,9 @@ lower case with dashes overrides it (SAPFLOW_HTTP_ADDR = --http-addr).
   SAPFLOW_TS_CONCERT_AUDIO set to 1 for a 4 s minimum HLS target on mixed TS
                            streams and up to 4 s of contiguous AAC before a
                            delayed first picture after loss (default 0)
+  SAPFLOW_H264_AAC_ONLY    set to 1 to refuse HEVC and AV1 over RTMP and SRT and
+                           ignore Opus there, so every device can play the
+                           stream (default 0)
   SAPFLOW_SEGMENT_COUNT    segments the playlist keeps (default 24, 7 to 1000);
                            more while that many would last under three target
                            durations: up to 256 entries, with at most 64 MiB of
@@ -211,6 +214,7 @@ const KEYS: &[&str] = &[
     "SAPFLOW_CALLBACK_URL",
     "SAPFLOW_CALLBACK_SECRET",
     "SAPFLOW_TS_CONCERT_AUDIO",
+    "SAPFLOW_H264_AAC_ONLY",
     "SAPFLOW_SEGMENT_COUNT",
     "SAPFLOW_WINDOW_SECONDS",
     "SAPFLOW_HLS_MODE",
@@ -533,6 +537,8 @@ pub struct Config {
     pub callback_url: Option<String>,
     pub callback_secret: Option<String>,
     pub ts_concert_audio: bool,
+    /// Refuse HEVC and AV1 and ignore Opus over RTMP and SRT.
+    pub h264_aac_only: bool,
     pub segment_count: usize,
     /// The most media the playlist keeps (`SAPFLOW_WINDOW_SECONDS`), beside
     /// `segment_count`; `None` for no limit.
@@ -1124,6 +1130,13 @@ impl Config {
                     ));
                 }
             },
+            h264_aac_only: match vals.get("SAPFLOW_H264_AAC_ONLY").map(String::as_str) {
+                None | Some("0") => false,
+                Some("1") => true,
+                _ => {
+                    return Err(ConfigError::Invalid("SAPFLOW_H264_AAC_ONLY: 0 or 1".into()));
+                }
+            },
             segment_count,
             window,
         })
@@ -1480,6 +1493,19 @@ mod tests {
             load(&[open, (key, "1")], &[])
                 .expect("enabled")
                 .ts_concert_audio
+        );
+        assert!(load(&[open, (key, "on")], &[]).is_err());
+    }
+
+    #[test]
+    fn h264_aac_only_is_explicit() {
+        let open = ("SAPFLOW_OPEN_PUBLISH", "1");
+        let key = "SAPFLOW_H264_AAC_ONLY";
+        assert!(!load(&[open], &[]).expect("default").h264_aac_only);
+        assert!(
+            load(&[open, (key, "1")], &[])
+                .expect("enabled")
+                .h264_aac_only
         );
         assert!(load(&[open, (key, "on")], &[]).is_err());
     }

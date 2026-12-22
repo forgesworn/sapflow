@@ -173,6 +173,7 @@ pub struct Session {
     // a clean publisher close. Consumed once, after the terminal drain.
     confirm_close: bool,
     closed_stream: Option<u32>,
+    h264_aac_only: bool,
 }
 
 impl Default for Session {
@@ -202,6 +203,7 @@ impl Session {
             media_started: false,
             confirm_close: false,
             closed_stream: None,
+            h264_aac_only: false,
         };
         s.control(SET_CHUNK_SIZE, &OUT_CHUNK_SIZE.to_be_bytes());
         s.writer.set_chunk_size(OUT_CHUNK_SIZE);
@@ -309,6 +311,14 @@ impl Session {
             "Started publishing. SF1:{:032x}:{aac_units}",
             u128::from_be_bytes(epoch)
         ));
+    }
+
+    /// Offers only H.264 and AAC to an Enhanced RTMP client. Set it before
+    /// feeding any input.
+    #[must_use]
+    pub fn with_h264_aac_only(mut self, enabled: bool) -> Self {
+        self.h264_aac_only = enabled;
+        self
     }
 
     /// Accept with an explicit promise to acknowledge a complete
@@ -524,13 +534,15 @@ impl Session {
                     ("objectEncoding".into(), Value::Number(encoding)),
                 ];
                 if wants_ex_rtmp {
+                    let codecs: &[&str] = if self.h264_aac_only {
+                        &["avc1", "mp4a"]
+                    } else {
+                        &["avc1", "hvc1", "av01", "mp4a", "Opus"]
+                    };
                     props.push((
                         "fourCcList".into(),
                         Value::StrictArray(
-                            ["avc1", "hvc1", "av01", "mp4a", "Opus"]
-                                .into_iter()
-                                .map(|c| Value::String(c.into()))
-                                .collect(),
+                            codecs.iter().map(|&c| Value::String(c.into())).collect(),
                         ),
                     ));
                 }
@@ -1390,35 +1402,43 @@ pub(crate) mod tests {
             legacy_vals[3].get("fourCcList").is_none(),
             "legacy connect must omit fourCcList"
         );
-        let mut c_ex = Client::new();
-        let mut s_ex = Session::new();
-        let _ = c_ex.replies(&s_ex.take_output());
-        s_ex.feed(&c_ex.command(
-            0,
-            &[
-                s("connect"),
-                n(1.0),
-                Value::Object(vec![
-                    ("app".into(), s("live")),
-                    (
-                        "fourCcList".into(),
-                        Value::StrictArray(vec![s("hvc1"), s("av01"), s("Opus")]),
-                    ),
-                ]),
-            ],
-        ))
-        .expect("enhanced connect");
-        assert_eq!(all(&mut s_ex), vec![]);
-        let ex_msgs = c_ex.replies(&s_ex.take_output());
-        let ex_vals = amf0::decode_all(
-            &ex_msgs
-                .iter()
-                .find(|m| m.type_id == AMF0_COMMAND)
-                .expect("enhanced connect reply")
-                .payload,
-        )
-        .expect("valid amf0 reply");
-        assert!(ex_vals[3].get("fourCcList").is_some());
+        for (only, offered) in [
+            (false, vec!["avc1", "hvc1", "av01", "mp4a", "Opus"]),
+            (true, vec!["avc1", "mp4a"]),
+        ] {
+            let mut c_ex = Client::new();
+            let mut s_ex = Session::new().with_h264_aac_only(only);
+            let _ = c_ex.replies(&s_ex.take_output());
+            s_ex.feed(&c_ex.command(
+                0,
+                &[
+                    s("connect"),
+                    n(1.0),
+                    Value::Object(vec![
+                        ("app".into(), s("live")),
+                        (
+                            "fourCcList".into(),
+                            Value::StrictArray(vec![s("hvc1"), s("av01"), s("Opus")]),
+                        ),
+                    ]),
+                ],
+            ))
+            .expect("enhanced connect");
+            assert_eq!(all(&mut s_ex), vec![]);
+            let ex_msgs = c_ex.replies(&s_ex.take_output());
+            let ex_vals = amf0::decode_all(
+                &ex_msgs
+                    .iter()
+                    .find(|m| m.type_id == AMF0_COMMAND)
+                    .expect("enhanced connect reply")
+                    .payload,
+            )
+            .expect("valid amf0 reply");
+            assert_eq!(
+                ex_vals[3].get("fourCcList"),
+                Some(&Value::StrictArray(offered.into_iter().map(s).collect()))
+            );
+        }
         // Missing video fields and AAC sequence headers remain legacy hints,
         // never positive evidence that this publisher has no video track.
         assert_eq!(

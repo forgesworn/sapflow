@@ -160,6 +160,10 @@ is late or interrupted, audio can continue in a separate run. Each
 track change creates a new recording file. Keep all of them. See
 [concert audio limits and checks](docs/reference.md#concert-audio-over-ts).
 
+RTMP and SRT also take HEVC, AV1 and Opus, which some viewers' devices
+cannot play. Sapflow does not transcode, so set `SAPFLOW_H264_AAC_ONLY=1`
+to refuse HEVC and AV1 there and ignore Opus. WHIP is unaffected.
+
 Resident presentations are limited by `SAPFLOW_MAX_PRESENTATIONS` (also
 `--max-presentations`), defaulting to four times `SAPFLOW_MAX_PUBLISHERS`,
 capped at 4,096 (64 by default). Both protocols share the domain. A stream
