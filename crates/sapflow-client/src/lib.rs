@@ -3,6 +3,7 @@
 //! The caller owns scheduling, transports, destination authorisation and files.
 //! No public method performs network or file I/O, or starts a background task.
 
+pub mod bitstream_kit;
 pub mod media;
 pub mod mpegts;
 pub mod mpegts_kit;

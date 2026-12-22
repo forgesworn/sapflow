@@ -37,11 +37,11 @@ pub struct LiveStream {
     _presentation_permit: PresentationPermit,
 }
 
-/// Frozen nonempty track configs for one recorder initialization epoch. The
-/// audio track is AAC or Opus.
+/// Frozen nonempty track configs for one recorder initialization epoch.
+/// Video is AVC, HEVC or AV1; audio is AAC or Opus.
 #[derive(Clone)]
 pub struct Tracks {
-    video: Option<sapflow_hls::codec::H264Config>,
+    video: Option<sapflow_hls::codec::VideoConfig>,
     audio: Option<sapflow_hls::codec::AudioConfig>,
 }
 
@@ -59,10 +59,28 @@ impl Tracks {
         video: Option<sapflow_hls::codec::H264Config>,
         audio: Option<sapflow_hls::codec::AudioConfig>,
     ) -> Option<Self> {
+        Self::with_configs(video.map(sapflow_hls::codec::VideoConfig::H264), audio)
+    }
+
+    pub fn with_configs(
+        video: Option<sapflow_hls::codec::VideoConfig>,
+        audio: Option<sapflow_hls::codec::AudioConfig>,
+    ) -> Option<Self> {
         (video.is_some() || audio.is_some()).then_some(Self { video, audio })
     }
 
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
+    }
+
+    #[cfg(test)]
     pub fn video(&self) -> Option<&sapflow_hls::codec::H264Config> {
+        self.video
+            .as_ref()
+            .and_then(sapflow_hls::codec::VideoConfig::h264)
+    }
+
+    pub fn video_config(&self) -> Option<&sapflow_hls::codec::VideoConfig> {
         self.video.as_ref()
     }
 
@@ -87,8 +105,8 @@ impl Tracks {
 
     /// The recording init segment for these tracks.
     pub fn recording_init(&self, duration: Duration) -> Option<Bytes> {
-        sapflow_hls::fmp4::init_segment_for_audio_tracks(
-            self.video(),
+        sapflow_hls::fmp4::init_segment_for_configs(
+            self.video_config(),
             self.audio_config(),
             duration,
         )
@@ -667,7 +685,9 @@ impl LiveStream {
             return false;
         };
         let id = m.current_initialization_id();
-        let Some(tracks) = Tracks::with_audio(m.video().cloned(), m.audio_config().copied()) else {
+        let Some(tracks) =
+            Tracks::with_configs(m.video_config().cloned(), m.audio_config().copied())
+        else {
             return false;
         };
         if let Some((last, current)) = st.epoch_tracks.last_mut()
@@ -1050,7 +1070,7 @@ impl LiveStream {
             }
             let tracks = if after.is_some() {
                 // Not read by a recorder that has started.
-                Tracks::with_audio(m.video().cloned(), m.audio_config().copied())
+                Tracks::with_configs(m.video_config().cloned(), m.audio_config().copied())
             } else {
                 st.epoch_tracks
                     .iter()
@@ -1085,7 +1105,7 @@ impl LiveStream {
             id += 1;
         }
         Some((
-            Tracks::with_audio(m.video().cloned(), m.audio_config().copied())?,
+            Tracks::with_configs(m.video_config().cloned(), m.audio_config().copied())?,
             parts,
         ))
     }

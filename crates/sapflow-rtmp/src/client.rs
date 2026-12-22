@@ -216,6 +216,8 @@ pub struct Publisher {
     peer_acknowledgement: u32,
     avc_configured: bool,
     aac_configured: bool,
+    ex_video_fourcc: Option<[u8; 4]>,
+    ex_audio_fourcc: Option<[u8; 4]>,
     tracks: Option<TrackSet>,
 }
 
@@ -280,6 +282,8 @@ impl Publisher {
             peer_acknowledgement: 0,
             avc_configured: false,
             aac_configured: false,
+            ex_video_fourcc: None,
+            ex_audio_fourcc: None,
             tracks: None,
         })
     }
@@ -733,6 +737,110 @@ impl Publisher {
             return Err(ClientError::InvalidMedia);
         }
         self.media(4, 8, timestamp, &[0xaf, 1], data)
+    }
+
+    /// Enhanced RTMP video sequence start (`IsExHeader`, `PacketType = 0`).
+    /// Supports FourCCs `avc1`, `hvc1` and `av01`.
+    pub fn send_ex_video_config_at(
+        &mut self,
+        fourcc: [u8; 4],
+        timestamp: u32,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        self.require_track(true)?;
+        if data.is_empty() || !matches!(&fourcc, b"avc1" | b"hvc1" | b"av01") {
+            return Err(ClientError::InvalidMedia);
+        }
+        let header = [0x90, fourcc[0], fourcc[1], fourcc[2], fourcc[3]];
+        self.media(6, 9, timestamp, &header, data)?;
+        self.ex_video_fourcc = Some(fourcc);
+        Ok(())
+    }
+
+    /// Enhanced RTMP video coded frame (`IsExHeader`, `PacketType = 1` or `3`).
+    pub fn send_ex_video(
+        &mut self,
+        fourcc: [u8; 4],
+        timestamp: u32,
+        composition_ms: i32,
+        keyframe: bool,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        self.require_track(true)?;
+        if self.ex_video_fourcc != Some(fourcc)
+            || data.is_empty()
+            || !(-8_388_608..=8_388_607).contains(&composition_ms)
+        {
+            return Err(ClientError::InvalidMedia);
+        }
+        let ft = if keyframe { 1u8 } else { 2u8 };
+        if &fourcc == b"av01" {
+            let header = [
+                0x80 | (ft << 4) | 1,
+                fourcc[0],
+                fourcc[1],
+                fourcc[2],
+                fourcc[3],
+            ];
+            return self.media(6, 9, timestamp, &header, data);
+        }
+        let ptype = if composition_ms == 0 { 3u8 } else { 1u8 };
+        if ptype == 3 {
+            let header = [
+                0x80 | (ft << 4) | 3,
+                fourcc[0],
+                fourcc[1],
+                fourcc[2],
+                fourcc[3],
+            ];
+            self.media(6, 9, timestamp, &header, data)
+        } else {
+            let offset = composition_ms.to_be_bytes();
+            let header = [
+                0x80 | (ft << 4) | 1,
+                fourcc[0],
+                fourcc[1],
+                fourcc[2],
+                fourcc[3],
+                offset[1],
+                offset[2],
+                offset[3],
+            ];
+            self.media(6, 9, timestamp, &header, data)
+        }
+    }
+
+    /// Enhanced RTMP audio sequence start (`SoundFormat = 9`, `PacketType = 0`).
+    /// Supports FourCCs `mp4a` and `Opus`.
+    pub fn send_ex_audio_config_at(
+        &mut self,
+        fourcc: [u8; 4],
+        timestamp: u32,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        self.require_track(false)?;
+        if data.is_empty() || !matches!(&fourcc, b"mp4a" | b"Opus") {
+            return Err(ClientError::InvalidMedia);
+        }
+        let header = [0x90, fourcc[0], fourcc[1], fourcc[2], fourcc[3]];
+        self.media(4, 8, timestamp, &header, data)?;
+        self.ex_audio_fourcc = Some(fourcc);
+        Ok(())
+    }
+
+    /// Enhanced RTMP audio frame (`SoundFormat = 9`, `PacketType = 1`).
+    pub fn send_ex_audio(
+        &mut self,
+        fourcc: [u8; 4],
+        timestamp: u32,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        self.require_track(false)?;
+        if self.ex_audio_fourcc != Some(fourcc) || data.is_empty() {
+            return Err(ClientError::InvalidMedia);
+        }
+        let header = [0x91, fourcc[0], fourcc[1], fourcc[2], fourcc[3]];
+        self.media(4, 8, timestamp, &header, data)
     }
 
     fn require_track(&self, video: bool) -> Result<(), ClientError> {
@@ -2175,6 +2283,80 @@ mod tests {
         publisher.cancel();
         assert_eq!(publisher.output.capacity(), 0);
         assert!(!publisher.recycle_output(Vec::with_capacity(16)));
+    }
+
+    #[test]
+    fn enhanced_rtmp_client_round_trips_hevc_av1_and_opus_tags() {
+        let mut wire_pub = client();
+        publish_independently(&mut wire_pub, 7);
+        wire_pub
+            .send_ex_video_config_at(*b"hvc1", 0, &[1, 2, 3])
+            .expect("hvc1 config");
+        wire_pub
+            .send_ex_video(*b"hvc1", 10, 5, true, &[4, 5])
+            .expect("hvc1 frame with cts");
+        wire_pub
+            .send_ex_audio_config_at(*b"Opus", 0, b"OpusHead\x01\x02")
+            .expect("opus config");
+        wire_pub
+            .send_ex_audio(*b"Opus", 20, &[0x7c, 1, 2])
+            .expect("opus frame");
+        let mut expected = media_wire(6, 9, 0, &[0x90, b'h', b'v', b'c', b'1', 1, 2, 3]);
+        expected.extend(media_wire(
+            6,
+            9,
+            10,
+            &[0x91, b'h', b'v', b'c', b'1', 0, 0, 5, 4, 5],
+        ));
+        expected.extend(media_wire(4, 8, 0, b"\x90OpusOpusHead\x01\x02"));
+        expected.extend(media_wire(4, 8, 20, b"\x91Opus\x7c\x01\x02"));
+        assert_eq!(wire_pub.take_output(), expected);
+
+        let (mut publisher, mut peer) = ready_with_tracks(None);
+        publisher
+            .send_ex_video_config_at(*b"hvc1", 0, &[1, 2, 3])
+            .expect("hvc1 config");
+        publisher
+            .send_ex_video(*b"hvc1", 10, 5, true, &[4, 5])
+            .expect("hvc1 frame with cts");
+        publisher
+            .send_ex_video_config_at(*b"av01", 15, &[0x81, 0x04])
+            .expect("av01 config");
+        publisher
+            .send_ex_video(*b"av01", 25, 0, true, &[0x32, 0x02, 0x10, 0x00])
+            .expect("av01 frame without cts");
+        publisher
+            .send_ex_audio_config_at(*b"Opus", 0, b"OpusHead\x01\x02")
+            .expect("opus config");
+        publisher
+            .send_ex_audio(*b"Opus", 20, &[0x7c, 1, 2])
+            .expect("opus frame");
+        let wire = publisher.take_output();
+        peer.feed(&wire).expect("session parses ex rtmp");
+        assert!(matches!(
+            peer.poll().expect("hvc1 seq"),
+            Some(Event::Video { .. })
+        ));
+        assert!(matches!(
+            peer.poll().expect("hvc1 frame"),
+            Some(Event::Video { .. })
+        ));
+        assert!(matches!(
+            peer.poll().expect("av01 seq"),
+            Some(Event::Video { .. })
+        ));
+        assert!(matches!(
+            peer.poll().expect("av01 frame"),
+            Some(Event::Video { .. })
+        ));
+        assert!(matches!(
+            peer.poll().expect("a seq"),
+            Some(Event::Audio { .. })
+        ));
+        assert!(matches!(
+            peer.poll().expect("a frame"),
+            Some(Event::Audio { .. })
+        ));
     }
 
     #[test]

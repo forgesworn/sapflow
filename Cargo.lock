@@ -2088,7 +2088,6 @@ dependencies = [
 name = "sapflow-client"
 version = "0.2.0-rc.1"
 dependencies = [
- "h264-reader",
  "mpeg2ts",
  "sapflow-srt",
 ]

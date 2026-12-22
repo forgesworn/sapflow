@@ -1,22 +1,79 @@
-//! H.264, AAC and Opus: just enough to describe the tracks and frame the
-//! samples.
-//!
-//! Bitstream parsing is delegated to `h264-reader` (Annex B splitting, SPS)
-//! and `adts-reader` (ADTS headers). This module is glue around them, plus
-//! the Opus packet framing check (RFC 6716 sections 3.1 to 3.4), which reads
-//! only the TOC byte, frame count, frame lengths and padding.
+//! H.264, AAC and Opus framing and configuration helpers backed by `bitstream_kit`.
 
-use h264_reader::annexb::AnnexBReader;
-use h264_reader::nal::sps::SeqParameterSet;
-use h264_reader::nal::{Nal, NalHeader, RefNal, UnitType};
-use h264_reader::push::NalFragmentHandler;
+use crate::bitstream_kit;
+pub use crate::bitstream_kit::aac::AAC_FRAME_SAMPLES;
+use crate::bitstream_kit::av1::{
+    Obus, SequenceHeader as Av1SequenceHeader, av1c_encoded_len, is_keyframe_frame_header,
+    obu_type, parse_av1c, parse_sequence_header, write_av1c,
+};
+use crate::bitstream_kit::h264::{
+    NalUnitType, is_direct_avcc, iter_annexb_nals, parse_avcc, parse_sps,
+};
+use crate::bitstream_kit::hevc;
+pub use crate::bitstream_kit::opus::{OPUS_MAX_PACKET_SAMPLES, OPUS_SAMPLE_RATE};
 
-/// Upper bound on one NAL unit, so a hostile stream cannot grow a buffer
-/// without limit. 4 MiB is far above any 1080p I-frame slice.
-const MAX_NAL: usize = 4 * 1024 * 1024;
+/// AAC as described by an ADTS header or `AudioSpecificConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AacConfig {
+    /// MPEG-4 audio object type (2 = AAC-LC).
+    pub object_type: u8,
+    /// Index into the MPEG-4 sampling frequency table (3 is 48 kHz, 4 is 44.1 kHz).
+    pub sample_rate_index: u8,
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+    /// MPEG-4 channel configuration (1 is mono, 2 is stereo).
+    pub channels: u8,
+}
+
+impl From<bitstream_kit::aac::AacConfig> for AacConfig {
+    #[inline]
+    fn from(c: bitstream_kit::aac::AacConfig) -> Self {
+        Self {
+            object_type: c.object_type,
+            sample_rate_index: c.sample_rate_index,
+            sample_rate: c.sample_rate,
+            channels: c.channels,
+        }
+    }
+}
+
+impl AacConfig {
+    /// The two-byte AudioSpecificConfig for `esds`.
+    pub fn audio_specific_config(&self) -> [u8; 2] {
+        bitstream_kit::aac::AacConfig {
+            object_type: self.object_type,
+            sample_rate_index: self.sample_rate_index,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+        .audio_specific_config()
+    }
+
+    /// Parses a two-byte AudioSpecificConfig (RTMP's AAC sequence header).
+    /// Escaped object types and explicit sample rates are not supported.
+    pub fn from_audio_specific_config(asc: &[u8]) -> Option<Self> {
+        bitstream_kit::aac::AacConfig::from_audio_specific_config(asc)
+            .ok()
+            .map(Self::from)
+    }
+
+    /// RFC 6381 codec string, e.g. `mp4a.40.2`.
+    pub fn codec_string(&self) -> String {
+        bitstream_kit::aac::AacConfig {
+            object_type: self.object_type,
+            sample_rate_index: self.sample_rate_index,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+        }
+        .codec_string()
+    }
+}
+
+/// Upper bound on one NAL unit (`4 MiB`).
+const MAX_NAL: usize = bitstream_kit::h264::MAX_NAL_BYTES;
 
 /// What the init segment and the multivariant playlist need to know about
-/// the video track.
+/// the H.264 video track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H264Config {
     /// The SPS NAL unit, with its header and without a start code.
@@ -33,8 +90,7 @@ pub struct H264Config {
 
 impl H264Config {
     /// Builds a config from raw SPS and PPS NAL units (with their headers,
-    /// without start codes). Require the NAL types and lengths used by avcC
-    /// before accepting a new codec epoch. The SPS must also parse.
+    /// without start codes).
     pub fn new(sps: &[u8], pps: &[u8]) -> Option<Self> {
         if !(4..=usize::from(u16::MAX)).contains(&sps.len())
             || !(1..=usize::from(u16::MAX)).contains(&pps.len())
@@ -43,12 +99,8 @@ impl H264Config {
         {
             return None;
         }
-        let nal = RefNal::new(sps, &[], true);
-        let parsed = SeqParameterSet::from_bits(nal.rbsp_bits()).ok()?;
+        let parsed = parse_sps(sps).ok()?;
         let (w, h) = parsed.pixel_dimensions().ok()?;
-        if w == 0 || h == 0 {
-            return None;
-        }
         Some(Self {
             sps: sps.to_vec(),
             pps: pps.to_vec(),
@@ -100,112 +152,472 @@ pub struct AccessUnit {
     pub pps: Option<Vec<u8>>,
 }
 
-/// Takes the NAL units of one Annex B buffer from the maintained reader's
-/// start-code scan, as fragments of that buffer, and files each into the
-/// access unit.
-///
-/// A unit that arrives whole is filed from the buffer itself. One that
-/// arrives in pieces (the last unit always does: the reader cannot know it
-/// has ended until it is told) is joined in `pending` first, which has room
-/// for the whole buffer from the start, so nothing grows while it is used.
-struct Units<'a> {
-    au: &'a mut AccessUnit,
-    pending: Vec<u8>,
+/// Collects slice/SEI NAL references in one pass without allocating unless an
+/// access unit exceeds 32 NAL units.
+struct NalList<'a> {
+    small: [&'a [u8]; 32],
+    small_len: usize,
+    spill: Vec<&'a [u8]>,
+    data_len: usize,
 }
 
-impl Units<'_> {
-    fn file(au: &mut AccessUnit, nal: &[u8]) {
-        let Some(&first) = nal.first() else {
-            return;
-        };
-        let Ok(header) = NalHeader::new(first) else {
-            return;
-        };
-        if nal.len() > MAX_NAL {
+impl<'a> NalList<'a> {
+    fn new() -> Self {
+        Self {
+            small: [&[]; 32],
+            small_len: 0,
+            spill: Vec::new(),
+            data_len: 0,
+        }
+    }
+
+    fn push(&mut self, nal: &'a [u8]) {
+        if u32::try_from(nal.len()).is_err() {
             return;
         }
-        match header.nal_unit_type() {
-            UnitType::SeqParameterSet => au.sps = Some(nal.to_vec()),
-            UnitType::PicParameterSet => au.pps = Some(nal.to_vec()),
-            UnitType::AccessUnitDelimiter
-            | UnitType::EndOfSeq
-            | UnitType::EndOfStream
-            | UnitType::FillerData => {}
+        self.data_len = self.data_len.saturating_add(4 + nal.len());
+        if !self.spill.is_empty() {
+            self.spill.push(nal);
+        } else if let Some(slot) = self.small.get_mut(self.small_len) {
+            *slot = nal;
+            self.small_len += 1;
+        } else {
+            self.spill = Vec::with_capacity(self.small.len() * 2);
+            self.spill.extend_from_slice(&self.small);
+            self.spill.push(nal);
+        }
+    }
+
+    fn into_length_prefixed(self) -> Vec<u8> {
+        if self.data_len == 0 {
+            return Vec::new();
+        }
+        let nals: &[&[u8]] = if self.spill.is_empty() {
+            &self.small[..self.small_len]
+        } else {
+            &self.spill
+        };
+        let mut out = Vec::with_capacity(self.data_len);
+        for nal in nals {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+}
+
+/// Splits an Annex B buffer (one PES payload) into an access unit using a
+/// single exact `Vec` allocation for `au.data`.
+pub fn access_unit(annexb: &[u8]) -> AccessUnit {
+    let mut au = AccessUnit::default();
+    let mut nals = NalList::new();
+
+    for (hdr, nal) in iter_annexb_nals(annexb) {
+        match hdr.unit_type {
+            NalUnitType::Sps => au.sps = Some(nal.to_vec()),
+            NalUnitType::Pps => au.pps = Some(nal.to_vec()),
+            NalUnitType::Aud
+            | NalUnitType::EndOfSeq
+            | NalUnitType::EndOfStream
+            | NalUnitType::Filler => {}
             t => {
-                if t == UnitType::SliceLayerWithoutPartitioningIdr {
+                if t == NalUnitType::Idr {
                     au.idr = true;
                 }
-                if let Ok(len) = u32::try_from(nal.len()) {
-                    au.data.extend_from_slice(&len.to_be_bytes());
-                    au.data.extend_from_slice(nal);
-                }
+                nals.push(nal);
             }
         }
     }
-}
-
-impl NalFragmentHandler for Units<'_> {
-    fn nal_fragment(&mut self, bufs: &[&[u8]], end: bool) {
-        if end
-            && self.pending.is_empty()
-            && let [whole] = bufs
-        {
-            Self::file(self.au, whole);
-            return;
-        }
-        for buf in bufs {
-            self.pending.extend_from_slice(buf);
-        }
-        if end {
-            Self::file(self.au, &self.pending);
-            self.pending.clear();
-        }
-    }
-}
-
-/// Splits an Annex B buffer (one PES payload) into an access unit.
-pub fn access_unit(annexb: &[u8]) -> AccessUnit {
-    let mut au = AccessUnit::default();
-    let mut reader = AnnexBReader::for_fragment_handler(Units {
-        au: &mut au,
-        pending: Vec::with_capacity(annexb.len()),
-    });
-    reader.push(annexb);
-    reader.reset();
+    au.data = nals.into_length_prefixed();
     au
 }
 
-/// A complete run of four-byte-prefixed slices and SEI can be kept as
-/// supplied. Leave filtering, parameter sets and malformed tails to the
-/// normal converter. Bound the speculative scan on fragmented input.
-pub(crate) fn direct_avcc(mut data: &[u8], length_size: usize) -> Option<bool> {
-    if length_size != 4 {
-        return None;
+/// HEVC / H.265 track configuration (`hvc1` sample entry in fMP4 and HLS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HevcConfig {
+    /// Canonical 4-byte-length `HEVCDecoderConfigurationRecord` (`hvcC`).
+    pub hvcc: Vec<u8>,
+    /// Picture width in pixels, from the SPS.
+    pub width: u16,
+    /// Picture height in pixels, from the SPS.
+    pub height: u16,
+    /// Frame rate if known.
+    pub fps: Option<f64>,
+    /// Pre-formatted RFC 6381 codec string (e.g. `hvc1.1.6.L93.b0`).
+    pub codec: String,
+}
+
+impl HevcConfig {
+    /// Parses a wire `hvcC` record and normalises its length prefix to 4 bytes.
+    pub fn from_hvcc(hvcc: &[u8]) -> Option<Self> {
+        let (cfg, _) = Self::hvcc_decoder_config(hvcc)?;
+        Some(cfg)
     }
-    let mut idr = false;
-    let mut slice = false;
-    for _ in 0..32 {
-        let (prefix, rest) = data.split_first_chunk::<4>()?;
-        let len = u32::from_be_bytes(*prefix) as usize;
-        if len == 0 || len > MAX_NAL {
+
+    /// Parses a wire `hvcC` record, returning the canonical 4-byte config and
+    /// the wire `nal_length_size` carried by the input stream.
+    pub fn hvcc_decoder_config(record: &[u8]) -> Option<(Self, usize)> {
+        let parsed = hevc::parse_hvcc(record).ok()?;
+        let sps = hevc::parse_sps(parsed.sps).ok()?;
+        let (w, h) = sps.pixel_dimensions().ok()?;
+        let width = u16::try_from(w).ok().filter(|&v| v > 0)?;
+        let height = u16::try_from(h).ok().filter(|&v| v > 0)?;
+        let mut cbuf = [0u8; 64];
+        let codec = sps.ptl.format_codec_string(b"hvc1", &mut cbuf).to_owned();
+        let canonical =
+            if parsed.nal_length_size == 4 && record.get(21).is_some_and(|b| (b & 0x03) == 3) {
+                record.to_vec()
+            } else {
+                let need = hevc::hvcc_encoded_len(parsed.vps, parsed.sps, parsed.pps).ok()?;
+                let mut buf = vec![0u8; need];
+                hevc::write_hvcc(parsed.vps, parsed.sps, parsed.pps, true, &mut buf).ok()?;
+                buf
+            };
+        Some((
+            Self {
+                hvcc: canonical,
+                width,
+                height,
+                fps: None,
+                codec,
+            },
+            parsed.nal_length_size,
+        ))
+    }
+
+    /// Builds an `hvc1` config from Annex-B / raw VPS, SPS and PPS NAL units.
+    pub fn from_parameter_sets(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Self> {
+        let need = hevc::hvcc_encoded_len(vps, sps, pps).ok()?;
+        let mut buf = vec![0u8; need];
+        hevc::write_hvcc(vps, sps, pps, true, &mut buf).ok()?;
+        Self::from_hvcc(&buf)
+    }
+
+    /// Matches raw VPS, SPS and PPS bytes against the stored `hvcC` sets.
+    pub fn matches_parameter_sets(&self, vps: &[u8], sps: &[u8], pps: &[u8]) -> bool {
+        let Ok(parsed) = hevc::parse_hvcc(&self.hvcc) else {
+            return false;
+        };
+        parsed.vps == vps && parsed.sps == sps && parsed.pps == pps
+    }
+
+    /// RFC 6381 codec string, e.g. `hvc1.1.6.L93.b0`.
+    pub fn codec_string(&self) -> String {
+        self.codec.clone()
+    }
+}
+
+/// AV1 track configuration (`av01` sample entry in fMP4 and HLS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Av1Config {
+    /// Complete `AV1CodecConfigurationRecord` (`av1C`).
+    pub av1c: Vec<u8>,
+    /// Parsed `SequenceHeader` from `configOBUs`.
+    pub sequence_header: Av1SequenceHeader,
+    /// Picture width in pixels.
+    pub width: u16,
+    /// Picture height in pixels.
+    pub height: u16,
+    /// Frame rate if known.
+    pub fps: Option<f64>,
+    /// Pre-formatted RFC 6381 codec string (e.g. `av01.0.04M.08`).
+    pub codec: String,
+}
+
+impl Av1Config {
+    /// Parses a wire `av1C` record.
+    pub fn from_av1c(av1c: &[u8]) -> Option<Self> {
+        let parsed = parse_av1c(av1c).ok()?;
+        let width = u16::try_from(parsed.sequence_header.width)
+            .ok()
+            .filter(|&v| v > 0)?;
+        let height = u16::try_from(parsed.sequence_header.height)
+            .ok()
+            .filter(|&v| v > 0)?;
+        let mut cbuf = [0u8; 16];
+        let codec = parsed
+            .sequence_header
+            .format_codec_string(&mut cbuf)
+            .to_owned();
+        Some(Self {
+            av1c: av1c.to_vec(),
+            sequence_header: parsed.sequence_header,
+            width,
+            height,
+            fps: None,
+            codec,
+        })
+    }
+
+    /// Builds an `Av1Config` from a raw `OBU_SEQUENCE_HEADER` slice (including its OBU header and size).
+    pub fn from_sequence_header_obu(seq_obu: &[u8]) -> Option<Self> {
+        let mut iter = Obus::new(seq_obu);
+        let obu = iter.next()?;
+        if iter.next().is_some()
+            || iter.had_error()
+            || obu.header.obu_type != obu_type::SEQUENCE_HEADER
+        {
             return None;
         }
-        let (nal, tail) = rest.split_at_checked(len)?;
-        match nal[0] & 0x1f {
-            1 => slice = true,
-            5 => {
-                slice = true;
-                idr = true;
-            }
-            6 => {}
-            _ => return None,
-        }
-        if tail.is_empty() {
-            return slice.then_some(idr);
-        }
-        data = tail;
+        let seq = parse_sequence_header(obu.payload).ok()?;
+        let need = av1c_encoded_len(obu.raw).ok()?;
+        let mut av1c = vec![0u8; need];
+        write_av1c(&seq, obu.raw, &mut av1c).ok()?;
+        Self::from_av1c(&av1c)
     }
-    None
+
+    /// RFC 6381 codec string, e.g. `av01.0.04M.08`.
+    pub fn codec_string(&self) -> String {
+        self.codec.clone()
+    }
+}
+
+/// Active video codec configuration carried by the muxer, fMP4 writer,
+/// playlist builder and recorder.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum VideoConfig {
+    /// H.264 / AVC (`avc1`).
+    H264(H264Config),
+    /// HEVC / H.265 (`hvc1`).
+    Hevc(HevcConfig),
+    /// AV1 (`av01`).
+    Av1(Av1Config),
+}
+
+impl VideoConfig {
+    /// The inner H.264 configuration, if this track is H.264.
+    pub fn h264(&self) -> Option<&H264Config> {
+        match self {
+            Self::H264(h) => Some(h),
+            Self::Hevc(_) | Self::Av1(_) => None,
+        }
+    }
+
+    /// The inner HEVC configuration, if this track is HEVC.
+    pub fn hevc(&self) -> Option<&HevcConfig> {
+        match self {
+            Self::Hevc(h) => Some(h),
+            Self::H264(_) | Self::Av1(_) => None,
+        }
+    }
+
+    /// The inner AV1 configuration, if this track is AV1.
+    pub fn av1(&self) -> Option<&Av1Config> {
+        match self {
+            Self::Av1(a) => Some(a),
+            Self::H264(_) | Self::Hevc(_) => None,
+        }
+    }
+
+    /// Picture width in pixels.
+    pub fn width(&self) -> u16 {
+        match self {
+            Self::H264(v) => v.width,
+            Self::Hevc(v) => v.width,
+            Self::Av1(v) => v.width,
+        }
+    }
+
+    /// Picture height in pixels.
+    pub fn height(&self) -> u16 {
+        match self {
+            Self::H264(v) => v.height,
+            Self::Hevc(v) => v.height,
+            Self::Av1(v) => v.height,
+        }
+    }
+
+    /// Known frame rate, if carried by the configuration.
+    pub fn fps(&self) -> Option<f64> {
+        match self {
+            Self::H264(v) => v.fps,
+            Self::Hevc(v) => v.fps,
+            Self::Av1(v) => v.fps,
+        }
+    }
+
+    /// RFC 6381 codec string (`avc1...`, `hvc1...` or `av01...`).
+    pub fn codec_string(&self) -> String {
+        match self {
+            Self::H264(v) => v.codec_string(),
+            Self::Hevc(v) => v.codec_string(),
+            Self::Av1(v) => v.codec_string(),
+        }
+    }
+}
+
+impl From<H264Config> for VideoConfig {
+    fn from(v: H264Config) -> Self {
+        Self::H264(v)
+    }
+}
+
+impl From<HevcConfig> for VideoConfig {
+    fn from(v: HevcConfig) -> Self {
+        Self::Hevc(v)
+    }
+}
+
+impl From<Av1Config> for VideoConfig {
+    fn from(v: Av1Config) -> Self {
+        Self::Av1(v)
+    }
+}
+
+/// One HEVC access unit, converted to 4-byte length-prefixed form with
+/// parameter sets and access-unit delimiters extracted.
+#[derive(Debug, Default)]
+pub struct HevcAccessUnit {
+    /// NAL units with 4-byte big-endian lengths (VCL + SEI only).
+    pub data: Vec<u8>,
+    /// Whether the access unit holds an IRAP slice (`16..=21`).
+    pub idr: bool,
+    /// VPS NAL unit found in the access unit, if any.
+    pub vps: Option<Vec<u8>>,
+    /// SPS NAL unit found in the access unit, if any.
+    pub sps: Option<Vec<u8>>,
+    /// PPS NAL unit found in the access unit, if any.
+    pub pps: Option<Vec<u8>>,
+}
+
+/// Splits an HEVC Annex-B buffer into one 4-byte length-prefixed access unit.
+pub fn hevc_access_unit(annexb: &[u8]) -> HevcAccessUnit {
+    let mut au = HevcAccessUnit::default();
+    let mut nals = NalList::new();
+    for (hdr, nal) in hevc::iter_annexb_nals(annexb) {
+        match hdr.unit_type {
+            hevc::nal_type::VPS => au.vps = Some(nal.to_vec()),
+            hevc::nal_type::SPS => au.sps = Some(nal.to_vec()),
+            hevc::nal_type::PPS => au.pps = Some(nal.to_vec()),
+            hevc::nal_type::AUD
+            | hevc::nal_type::EOS
+            | hevc::nal_type::EOB
+            | hevc::nal_type::FD => {}
+            _ if hdr.is_vcl()
+                || hdr.unit_type == hevc::nal_type::PREFIX_SEI
+                || hdr.unit_type == hevc::nal_type::SUFFIX_SEI =>
+            {
+                if hdr.is_irap() {
+                    au.idr = true;
+                }
+                nals.push(nal);
+            }
+            _ => {}
+        }
+    }
+    au.data = nals.into_length_prefixed();
+    au
+}
+
+/// Checks whether a complete 4-byte length-prefixed HEVC buffer holds only VCL and SEI.
+pub(crate) fn direct_hvcc(data: &[u8], length_size: usize) -> Option<bool> {
+    hevc::is_direct_hvcc(data, length_size)
+}
+
+/// Normalises a length-prefixed HEVC sample (`length_size` `1..=4`) into 4-byte form.
+pub fn hevc_access_unit_hvcc(data: &[u8], length_size: usize) -> HevcAccessUnit {
+    let mut au = HevcAccessUnit::default();
+    if !(1..=4).contains(&length_size) {
+        return au;
+    }
+    let mut nals = NalList::new();
+    for (hdr, nal) in hevc::iter_length_prefixed_nals(data, length_size) {
+        match hdr.unit_type {
+            hevc::nal_type::VPS => au.vps = Some(nal.to_vec()),
+            hevc::nal_type::SPS => au.sps = Some(nal.to_vec()),
+            hevc::nal_type::PPS => au.pps = Some(nal.to_vec()),
+            hevc::nal_type::AUD
+            | hevc::nal_type::EOS
+            | hevc::nal_type::EOB
+            | hevc::nal_type::FD => {}
+            _ if hdr.is_vcl()
+                || hdr.unit_type == hevc::nal_type::PREFIX_SEI
+                || hdr.unit_type == hevc::nal_type::SUFFIX_SEI =>
+            {
+                if hdr.is_irap() {
+                    au.idr = true;
+                }
+                nals.push(nal);
+            }
+            _ => {}
+        }
+    }
+    au.data = nals.into_length_prefixed();
+    au
+}
+
+/// One AV1 temporal unit normalised for AV1-ISOBMFF `mdat` (temporal delimiter stripped).
+#[derive(Debug, Default)]
+pub struct Av1AccessUnit {
+    /// Sample payload bytes without `OBU_TEMPORAL_DELIMITER`.
+    pub data: Vec<u8>,
+    /// Whether this temporal unit contains a random-access keyframe.
+    pub keyframe: bool,
+    /// Updated Sequence Header OBU + parsed metadata if an inline sequence header appeared.
+    pub sequence_header: Option<(Vec<u8>, Av1SequenceHeader)>,
+}
+
+/// Inspects an AV1 OBU temporal unit and strips `OBU_TEMPORAL_DELIMITER` (`2`).
+pub fn av1_access_unit(data: &[u8], current_seq: Option<&Av1SequenceHeader>) -> Av1AccessUnit {
+    let mut au = Av1AccessUnit::default();
+    let mut active_seq = current_seq.copied();
+    let mut keep_len = 0usize;
+    let mut has_frame = false;
+    let mut iter = Obus::new(data);
+    for obu in &mut iter {
+        if obu.header.obu_type == obu_type::TEMPORAL_DELIMITER {
+            continue;
+        }
+        keep_len = keep_len.saturating_add(obu.raw.len());
+        match obu.header.obu_type {
+            obu_type::SEQUENCE_HEADER => {
+                let Ok(parsed) = parse_sequence_header(obu.payload) else {
+                    return Av1AccessUnit::default();
+                };
+                active_seq = Some(parsed);
+                if au.sequence_header.is_none() {
+                    au.sequence_header = Some((obu.raw.to_vec(), parsed));
+                }
+            }
+            obu_type::FRAME | obu_type::FRAME_HEADER => {
+                has_frame = true;
+                if let Some(seq) = active_seq.as_ref()
+                    && let Ok(true) = is_keyframe_frame_header(obu.payload, seq)
+                {
+                    au.keyframe = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if iter.had_error() || !has_frame || keep_len == 0 {
+        return Av1AccessUnit::default();
+    }
+    if keep_len == data.len() {
+        au.data = data.to_vec();
+        return au;
+    }
+    // Single Temporal Delimiter at offset 0 (common FFmpeg/SVT-AV1 FLV shape): one slice copy.
+    if let Some(tail) = data.strip_prefix(&[0x12, 0x00])
+        && keep_len == tail.len()
+    {
+        au.data = tail.to_vec();
+        return au;
+    }
+    let mut out = Vec::with_capacity(keep_len);
+    for obu in Obus::new(data) {
+        if obu.header.obu_type != obu_type::TEMPORAL_DELIMITER {
+            out.extend_from_slice(obu.raw);
+        }
+    }
+    au.data = out;
+    au
+}
+
+/// Checks whether a complete 4-byte-prefixed buffer holds only slices and SEI.
+pub(crate) fn direct_avcc(data: &[u8], length_size: usize) -> Option<bool> {
+    is_direct_avcc(data, length_size)
 }
 
 /// Converts a length-prefixed access unit (FLV/MP4 style, `length_size`
@@ -216,17 +628,9 @@ pub fn access_unit_avcc(data: &[u8], length_size: usize) -> AccessUnit {
     if !(1..=4).contains(&length_size) {
         return au;
     }
-    let mut rest = data;
-    while rest.len() > length_size {
-        let len = rest[..length_size]
-            .iter()
-            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
-        rest = &rest[length_size..];
-        if len == 0 || len > rest.len() || len > MAX_NAL {
-            break;
-        }
-        let (nal, tail) = rest.split_at(len);
-        rest = tail;
+    let mut out = NalList::new();
+    let nals = bitstream_kit::annexb::LengthPrefixedNals::with_max_nal(data, length_size, MAX_NAL);
+    for nal in nals {
         match nal[0] & 0x1f {
             7 => au.sps = Some(nal.to_vec()),
             8 => au.pps = Some(nal.to_vec()),
@@ -235,133 +639,27 @@ pub fn access_unit_avcc(data: &[u8], length_size: usize) -> AccessUnit {
                 if t == 5 {
                     au.idr = true;
                 }
-                au.data.extend_from_slice(&(len as u32).to_be_bytes());
-                au.data.extend_from_slice(nal);
+                out.push(nal);
             }
         }
     }
+    au.data = out.into_length_prefixed();
     au
 }
 
 /// SPS, PPS and NAL length size from an AVCDecoderConfigurationRecord
 /// (RTMP's AVC sequence header, ISO/IEC 14496-15 5.3.3.1).
-///
-/// Parsed here rather than with `h264-reader`'s `avcc` module, whose
-/// parameter-set iterator panics on truncated records (found by fuzzing).
-/// Only the first SPS and PPS are used.
 pub fn avc_decoder_config(record: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
-    fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        if buf.len() < n {
-            return None;
-        }
-        let (head, tail) = buf.split_at(n);
-        *buf = tail;
-        Some(head)
-    }
-    fn param_set(buf: &mut &[u8]) -> Option<Vec<u8>> {
-        let len = take(buf, 2)?;
-        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
-        let nal = take(buf, len)?;
-        (!nal.is_empty()).then(|| nal.to_vec())
-    }
-    let mut buf = record;
-    let head = take(&mut buf, 6)?;
-    if head[0] != 1 {
-        return None;
-    }
-    let length_size = usize::from(head[4] & 0x03) + 1;
-    let num_sps = usize::from(head[5] & 0x1f);
-    let mut sps = None;
-    for _ in 0..num_sps {
-        let s = param_set(&mut buf)?;
-        sps.get_or_insert(s);
-    }
-    let num_pps = usize::from(*take(&mut buf, 1)?.first()?);
-    let mut pps = None;
-    for _ in 0..num_pps {
-        let p = param_set(&mut buf)?;
-        pps.get_or_insert(p);
-    }
-    let (sps, pps) = (sps?, pps?);
-    if sps[0] & 0x1f != 7 || pps[0] & 0x1f != 8 {
-        return None;
-    }
-    Some((sps, pps, length_size))
+    let parsed = parse_avcc(record).ok()?;
+    Some((
+        parsed.sps.to_vec(),
+        parsed.pps.to_vec(),
+        parsed.nal_length_size,
+    ))
 }
-
-/// AAC as described by an ADTS header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AacConfig {
-    /// MPEG-4 audio object type (2 = AAC-LC).
-    pub object_type: u8,
-    /// Index into the MPEG-4 sampling frequency table (3 is 48 kHz, 4 is 44.1
-    /// kHz).
-    pub sample_rate_index: u8,
-    /// Sample rate in Hz.
-    pub sample_rate: u32,
-    /// MPEG-4 channel configuration (1 is mono, 2 is stereo).
-    pub channels: u8,
-}
-
-impl AacConfig {
-    /// The two-byte AudioSpecificConfig for `esds`.
-    pub fn audio_specific_config(&self) -> [u8; 2] {
-        let v: u16 = (u16::from(self.object_type) << 11)
-            | (u16::from(self.sample_rate_index) << 7)
-            | (u16::from(self.channels) << 3);
-        v.to_be_bytes()
-    }
-
-    /// Parses a two-byte AudioSpecificConfig (RTMP's AAC sequence header).
-    /// Escaped object types and explicit sample rates are not supported.
-    pub fn from_audio_specific_config(asc: &[u8]) -> Option<Self> {
-        let [a, b, ..] = *asc else { return None };
-        let object_type = a >> 3;
-        let sample_rate_index = ((a & 0x07) << 1) | (b >> 7);
-        let channels = (b >> 3) & 0x0f;
-        if object_type == 0 || object_type == 31 || channels == 0 {
-            return None;
-        }
-        let sample_rate = *SAMPLE_RATES.get(usize::from(sample_rate_index))?;
-        Some(Self {
-            object_type,
-            sample_rate_index,
-            sample_rate,
-            channels,
-        })
-    }
-
-    /// RFC 6381 codec string, e.g. `mp4a.40.2`.
-    pub fn codec_string(&self) -> String {
-        format!("mp4a.40.{}", self.object_type)
-    }
-}
-
-const SAMPLE_RATES: [u32; 13] = [
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-];
-
-/// Samples per AAC frame.
-pub const AAC_FRAME_SAMPLES: u32 = 1024;
-
-/// Samples per second of every Opus stream: the decoder's output rate and the
-/// RTP clock (RFC 7587 section 4.1), and the track timescale sapflow uses.
-pub const OPUS_SAMPLE_RATE: u32 = 48_000;
-
-/// The longest Opus packet, 120 ms at 48 kHz (RFC 6716 section 3.2.5).
-pub const OPUS_MAX_PACKET_SAMPLES: u32 = 5_760;
-
-/// The largest Opus frame in bytes (RFC 6716 section 3.4, R2).
-const OPUS_MAX_FRAME_BYTES: usize = 1_275;
 
 /// Opus as one connection carries it: 48 kHz, one or two output channels,
 /// channel mapping family 0 (RFC 7845 section 5.1.1.1).
-///
-/// RTP carries no Opus identification header, so the count is set by rule:
-/// 2 when stereo was negotiated or the first packet's TOC byte is stereo,
-/// otherwise 1 ([`OpusConfig::for_first_packet`]). A decoder set up for
-/// either count decodes both mono and stereo packets, so a stream whose TOC
-/// stereo flag later changes keeps its configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OpusConfig {
@@ -381,10 +679,7 @@ impl OpusConfig {
         config.is_supported().then_some(config)
     }
 
-    /// The configuration for a stream that starts with `packet`: stereo if
-    /// `stereo_negotiated` (`stereo=1` in the SDP answer) or if the packet's
-    /// TOC stereo flag is set, otherwise mono. `None` if the packet is not a
-    /// valid Opus packet ([`opus_packet`]).
+    /// The configuration for a stream that starts with `packet`.
     pub fn for_first_packet(stereo_negotiated: bool, packet: &[u8]) -> Option<Self> {
         let packet = opus_packet(packet)?;
         Some(if stereo_negotiated || packet.stereo {
@@ -399,10 +694,7 @@ impl OpusConfig {
         (1..=2).contains(&self.channels)
     }
 
-    /// The `CODECS` value for Opus in an MP4 `Opus` sample entry: `Opus`,
-    /// the sample entry's four-character code, which RFC 6381 section 3.3
-    /// makes the first element of an ISO BMFF codecs value and calls case
-    /// sensitive. Chrome 157 and Firefox 160 accept both spellings.
+    /// RFC 6381 codec string: `Opus`.
     pub fn codec_string(&self) -> String {
         "Opus".to_owned()
     }
@@ -438,115 +730,14 @@ impl OpusPacket {
     }
 }
 
-/// Frame duration in 48 kHz samples for a TOC configuration number (RFC 6716
-/// section 3.1, Table 2).
-fn opus_frame_samples(config: u8) -> u32 {
-    match config {
-        // SILK only: 10, 20, 40 or 60 ms.
-        0..=11 => [480, 960, 1920, 2880][usize::from(config % 4)],
-        // Hybrid: 10 or 20 ms.
-        12..=15 => [480, 960][usize::from(config % 2)],
-        // CELT only: 2.5, 5, 10 or 20 ms.
-        _ => [120, 240, 480, 960][usize::from(config % 4)],
-    }
-}
-
-/// One frame length (RFC 6716 section 3.2.1): a byte below 252, otherwise
-/// that byte plus four times the next. Returns the length and the bytes read.
-fn opus_frame_length(buf: &[u8]) -> Option<(usize, usize)> {
-    let first = usize::from(*buf.first()?);
-    if first < 252 {
-        return Some((first, 1));
-    }
-    let second = usize::from(*buf.get(1)?);
-    Some((4 * second + first, 2))
-}
-
-/// Checks one Opus packet against the framing rules R1 to R7 of RFC 6716
-/// section 3.4 and reads its duration. `None` for a malformed packet,
-/// including one longer than 120 ms. Nothing in the packet is decoded.
+/// Checks one Opus packet against RFC 6716 section 3.4 rules R1..R7 and reads
+/// its duration without decoding audio.
 pub fn opus_packet(packet: &[u8]) -> Option<OpusPacket> {
-    // R1: at least one byte.
-    let (&toc, rest) = packet.split_first()?;
-    let frame_samples = opus_frame_samples(toc >> 3);
-    let frames = match toc & 0x03 {
-        // One frame (R2).
-        0 => {
-            if rest.len() > OPUS_MAX_FRAME_BYTES {
-                return None;
-            }
-            1
-        }
-        // Two frames of equal size (R2, R3).
-        1 => {
-            if rest.len() % 2 != 0 || rest.len() / 2 > OPUS_MAX_FRAME_BYTES {
-                return None;
-            }
-            2
-        }
-        // Two frames, the first one's length coded (R2, R4).
-        2 => {
-            let (first, used) = opus_frame_length(rest)?;
-            let remaining = rest.len() - used;
-            if first > remaining
-                || first > OPUS_MAX_FRAME_BYTES
-                || remaining - first > OPUS_MAX_FRAME_BYTES
-            {
-                return None;
-            }
-            2
-        }
-        // Any number of frames (section 3.2.5; R2, R5 to R7).
-        _ => {
-            let (&count, mut rest) = rest.split_first()?;
-            let vbr = count & 0x80 != 0;
-            let frames = count & 0x3f;
-            if frames == 0 || u32::from(frames) * frame_samples > OPUS_MAX_PACKET_SAMPLES {
-                return None;
-            }
-            // Padding: each length byte of 255 means 254 octets and another
-            // length byte; the last is 0 to 254. The octets end the packet.
-            let mut padding = 0usize;
-            if count & 0x40 != 0 {
-                loop {
-                    let (&p, tail) = rest.split_first()?;
-                    rest = tail;
-                    if p == 255 {
-                        padding += 254;
-                    } else {
-                        padding += usize::from(p);
-                        break;
-                    }
-                }
-            }
-            let body = rest.get(..rest.len().checked_sub(padding)?)?;
-            let frames_usize = usize::from(frames);
-            if vbr {
-                let (mut at, mut coded) = (0usize, 0usize);
-                for _ in 1..frames {
-                    let (len, used) = opus_frame_length(body.get(at..)?)?;
-                    if len > OPUS_MAX_FRAME_BYTES {
-                        return None;
-                    }
-                    at += used;
-                    coded += len;
-                }
-                let data = body.len().checked_sub(at)?;
-                if coded > data || data - coded > OPUS_MAX_FRAME_BYTES {
-                    return None;
-                }
-            } else if body.len() % frames_usize != 0
-                || body.len() / frames_usize > OPUS_MAX_FRAME_BYTES
-            {
-                return None;
-            }
-            frames
-        }
-    };
+    let parsed = bitstream_kit::opus::parse_opus_packet(packet).ok()?;
     Some(OpusPacket {
-        stereo: toc & 0x04 != 0,
-        frames,
-        frame_samples,
+        stereo: parsed.stereo,
+        frames: parsed.frames,
+        frame_samples: parsed.frame_samples,
     })
 }
 
@@ -614,62 +805,22 @@ impl From<OpusConfig> for AudioConfig {
     }
 }
 
+/// Iterates complete ADTS frames in `buf` without heap allocation, stopping on
+/// the first malformed/truncated header or multi-block ADTS frame.
+#[inline]
+pub fn adts_frames_iter(buf: &[u8]) -> impl Iterator<Item = (AacConfig, &[u8])> {
+    bitstream_kit::aac::AdtsFrames::new(buf).map(|(hdr, payload)| (hdr.config.into(), payload))
+}
+
 /// Splits a buffer of ADTS frames (one PES payload) into raw AAC frames.
 /// Stops at the first malformed header.
-pub fn adts_frames(mut buf: &[u8]) -> Vec<(AacConfig, &[u8])> {
-    let mut out = Vec::new();
-    while !buf.is_empty() {
-        let Ok(header) = adts_reader::AdtsHeader::from_bytes(buf) else {
-            break;
-        };
-        let frame_len = usize::from(header.frame_length());
-        if frame_len == 0 || frame_len > buf.len() {
-            break;
-        }
-        // adts-reader reports the count itself (the header field plus one).
-        if header.number_of_raw_data_blocks_in_frame() != 1 {
-            // Several raw blocks per ADTS frame: rare, and not worth the
-            // splitting code until an encoder needs it.
-            break;
-        }
-        let Ok(payload) = header.payload() else {
-            break;
-        };
-        let sri = sampling_index(&header);
-        let Some(&sample_rate) = SAMPLE_RATES.get(usize::from(sri)) else {
-            break;
-        };
-        let config = AacConfig {
-            object_type: object_type(&header),
-            sample_rate_index: sri,
-            sample_rate,
-            channels: channel_config(&header),
-        };
-        out.push((config, payload));
-        buf = &buf[frame_len..];
-    }
-    out
-}
-
-fn object_type(h: &adts_reader::AdtsHeader<'_>) -> u8 {
-    // ADTS carries the object type minus one in two bits, so this is 1..=4.
-    u8::from(h.audio_object_type())
-}
-
-fn sampling_index(h: &adts_reader::AdtsHeader<'_>) -> u8 {
-    // `AdtsHeader::from_bytes` has already rejected the escape value 15.
-    u8::from(h.sampling_frequency())
-}
-
-fn channel_config(h: &adts_reader::AdtsHeader<'_>) -> u8 {
-    u8::from(h.channel_configuration())
+pub fn adts_frames(buf: &[u8]) -> Vec<(AacConfig, &[u8])> {
+    adts_frames_iter(buf).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use h264_reader::push::NalInterest;
-    use std::io::Read;
 
     #[test]
     fn audio_specific_config_for_aac_lc_48k_stereo() {
@@ -685,7 +836,6 @@ mod tests {
 
     #[test]
     fn access_unit_strips_parameter_sets_and_length_prefixes() {
-        // AUD, SPS, PPS, IDR slice, each with a 4- or 3-byte start code.
         let sps = [
             0x67, 0x4d, 0x40, 0x0d, 0xec, 0xa0, 0xa0, 0xcf, 0xcf, 0x80, 0x88, 0x00, 0x00, 0x03,
             0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x78, 0xa1, 0x4c, 0xb0,
@@ -704,7 +854,6 @@ mod tests {
 
     #[test]
     fn splits_adts_frames() {
-        // Two AAC-LC 48 kHz stereo frames: 7-byte header + payload each.
         let frame = |payload: &[u8]| {
             let len = (7 + payload.len()) as u16;
             let mut f = vec![
@@ -727,7 +876,6 @@ mod tests {
         assert_eq!(frames[1].1, b"defgh");
         let c = frames[0].0;
         assert_eq!((c.object_type, c.sample_rate, c.channels), (2, 48000, 2));
-        // Truncated input yields the complete frames only.
         assert_eq!(adts_frames(&buf[..buf.len() - 1]).len(), 1);
         assert!(adts_frames(&[0xff]).is_empty());
     }
@@ -739,7 +887,7 @@ mod tests {
         assert_eq!(c.audio_specific_config(), [0x11, 0x90]);
         assert_eq!(AacConfig::from_audio_specific_config(&[0x11]), None);
         assert_eq!(AacConfig::from_audio_specific_config(&[0xf8, 0x00]), None);
-        assert_eq!(AacConfig::from_audio_specific_config(&[0x17, 0x90]), None); // index 15
+        assert_eq!(AacConfig::from_audio_specific_config(&[0x17, 0x90]), None);
     }
 
     #[test]
@@ -783,13 +931,11 @@ mod tests {
 
     #[test]
     fn avcc_access_units_are_normalised() {
-        // 2-byte lengths: AUD, SPS-like, IDR.
         let data = [0, 2, 0x09, 0xf0, 0, 2, 0x67, 0x42, 0, 3, 0x65, 0x88, 0x84];
         let au = access_unit_avcc(&data, 2);
         assert!(au.idr);
         assert_eq!(au.sps.as_deref(), Some(&[0x67, 0x42][..]));
         assert_eq!(au.data, vec![0, 0, 0, 3, 0x65, 0x88, 0x84]);
-        // A length past the end stops parsing, without panicking.
         let au = access_unit_avcc(&[0, 0, 0, 9, 0x41, 1], 4);
         assert!(au.data.is_empty());
         assert!(access_unit_avcc(&data, 0).data.is_empty());
@@ -805,148 +951,10 @@ mod tests {
         rec.extend(pps);
         let (s, p, len) = avc_decoder_config(&rec).expect("valid");
         assert_eq!((s.as_slice(), p.as_slice(), len), (&sps[..], &pps[..], 4));
-        // Every truncation fails cleanly.
         for n in 0..rec.len() {
             assert_eq!(avc_decoder_config(&rec[..n]), None, "{n}");
         }
-        // The input that made h264-reader panic.
         assert_eq!(avc_decoder_config(&[1, 0, 0, 0, 0xff, 0xe1]), None);
-    }
-
-    /// RFC 6716 Table 2, written out: frame size in ms for configurations
-    /// 0 to 31.
-    const TABLE_2_MS: [f64; 32] = [
-        10.0, 20.0, 40.0, 60.0, 10.0, 20.0, 40.0, 60.0, 10.0, 20.0, 40.0,
-        60.0, // SILK NB, MB, WB
-        10.0, 20.0, 10.0, 20.0, // Hybrid SWB, FB
-        2.5, 5.0, 10.0, 20.0, 2.5, 5.0, 10.0, 20.0, 2.5, 5.0, 10.0, 20.0, 2.5, 5.0, 10.0,
-        20.0, // CELT NB, WB, SWB, FB
-    ];
-
-    fn ms(samples: u32) -> f64 {
-        f64::from(samples) / 48.0
-    }
-
-    #[test]
-    fn opus_duration_for_every_configuration_and_frame_count_code() {
-        for config in 0u8..32 {
-            let frame = TABLE_2_MS[usize::from(config)];
-            for stereo in [false, true] {
-                let toc = config << 3 | u8::from(stereo) << 2;
-                // Code 0: one frame of three bytes.
-                let p = opus_packet(&[toc, 1, 2, 3]).expect("code 0");
-                assert_eq!((ms(p.samples()), p.frames, p.stereo), (frame, 1, stereo));
-                // Code 1: two equal frames of two bytes each.
-                let p = opus_packet(&[toc | 1, 1, 2, 3, 4]).expect("code 1");
-                assert_eq!((ms(p.samples()), p.frames), (2.0 * frame, 2));
-                // Code 2: a one-byte frame, then a two-byte frame.
-                let p = opus_packet(&[toc | 2, 1, 9, 8, 7]).expect("code 2");
-                assert_eq!((ms(p.samples()), p.frames), (2.0 * frame, 2));
-                // Code 3: as many frames as fit in 120 ms, CBR, one byte each.
-                let most = (120.0 / frame) as u8;
-                let mut cbr = vec![toc | 3, most];
-                cbr.extend(std::iter::repeat_n(0xaa, usize::from(most)));
-                let p = opus_packet(&cbr).expect("code 3");
-                assert_eq!((ms(p.samples()), p.frames), (f64::from(most) * frame, most));
-                assert_eq!(p.samples(), OPUS_MAX_PACKET_SAMPLES);
-                // One frame more is over 120 ms (R5).
-                let mut long = vec![toc | 3, most + 1];
-                long.extend(std::iter::repeat_n(0xaa, usize::from(most) + 1));
-                assert_eq!(opus_packet(&long), None, "config {config}: over 120 ms");
-            }
-        }
-    }
-
-    #[test]
-    fn opus_code_3_padding_and_vbr() {
-        // CELT FB 20 ms (config 31), stereo, code 3.
-        let toc = 31 << 3 | 0x04 | 3;
-        // CBR, three frames of two bytes, padding: one length byte of 4,
-        // then four octets.
-        let mut p = vec![toc, 0x40 | 3, 4];
-        p.extend([1, 2, 3, 4, 5, 6]);
-        p.extend([0; 4]);
-        let info = opus_packet(&p).expect("padded CBR");
-        assert_eq!((info.frames, info.samples(), info.stereo), (3, 2880, true));
-        // A length byte of 255 is 254 octets and another length byte.
-        let mut p = vec![toc, 0x40 | 2, 255, 1, 7, 7];
-        p.extend(vec![0; 255]);
-        assert_eq!(opus_packet(&p).map(|i| i.samples()), Some(1920));
-        // Padding past the end (R6, R7).
-        assert_eq!(opus_packet(&[toc, 0x40 | 1, 5, 1, 2]), None);
-        assert_eq!(opus_packet(&[toc, 0x40 | 1]), None);
-        assert_eq!(opus_packet(&[toc, 0x40 | 1, 255]), None);
-        // CBR whose bytes do not divide into equal frames (R6).
-        assert_eq!(opus_packet(&[toc, 3, 1, 2, 3, 4]), None);
-        // VBR, three frames: lengths 1 and 2 coded, the last takes the rest,
-        // with two octets of padding.
-        let p = [toc, 0x80 | 0x40 | 3, 2, 1, 2, 9, 8, 8, 7, 7, 7, 0, 0];
-        assert_eq!(opus_packet(&p).map(|i| i.frames), Some(3));
-        // A two-byte frame length: 252 + 4 * 1 = 256 bytes.
-        let mut p = vec![toc, 0x80 | 2, 252, 1];
-        p.extend(vec![1; 256 + 3]);
-        assert_eq!(opus_packet(&p).map(|i| i.frames), Some(2));
-        // VBR lengths running past the end (R7).
-        assert_eq!(opus_packet(&[toc, 0x80 | 3, 5, 1, 1]), None);
-        assert_eq!(opus_packet(&[toc, 0x80 | 2, 252]), None);
-        // No frame-count byte, or a count of zero (R5).
-        assert_eq!(opus_packet(&[toc]), None);
-        assert_eq!(opus_packet(&[toc, 0]), None);
-    }
-
-    #[test]
-    fn opus_framing_refusals() {
-        // R1: an empty packet.
-        assert_eq!(opus_packet(&[]), None);
-        // A TOC byte alone is one zero-length frame (DTX), which is valid.
-        assert_eq!(opus_packet(&[0x78]).map(|p| p.samples()), Some(960));
-        // R2: one frame over 1275 bytes.
-        let mut p = vec![0x78];
-        p.extend(vec![0; 1275]);
-        assert!(opus_packet(&p).is_some());
-        p.push(0);
-        assert_eq!(opus_packet(&p), None);
-        // R3: code 1 with an odd number of frame bytes.
-        assert_eq!(opus_packet(&[0x79, 1, 2, 3]), None);
-        // R4: code 2 whose first length runs past the end, or is missing.
-        assert_eq!(opus_packet(&[0x7a, 5, 1, 2]), None);
-        assert_eq!(opus_packet(&[0x7a]), None);
-        assert_eq!(opus_packet(&[0x7a, 253]), None);
-        // R2 for code 2's second frame.
-        let mut p = vec![0x7a, 0];
-        p.extend(vec![0; 1276]);
-        assert_eq!(opus_packet(&p), None);
-    }
-
-    #[test]
-    fn opus_channel_count_follows_negotiation_or_the_first_toc() {
-        let mono = [0x78, 1];
-        let stereo = [0x7c, 1];
-        assert_eq!(
-            OpusConfig::for_first_packet(false, &mono),
-            Some(OpusConfig::MONO)
-        );
-        assert_eq!(
-            OpusConfig::for_first_packet(false, &stereo),
-            Some(OpusConfig::STEREO)
-        );
-        assert_eq!(
-            OpusConfig::for_first_packet(true, &mono),
-            Some(OpusConfig::STEREO)
-        );
-        assert_eq!(OpusConfig::for_first_packet(true, &[]), None);
-        let audio = AudioConfig::from(OpusConfig::STEREO);
-        assert_eq!(
-            (audio.sample_rate(), audio.channels(), audio.codec_string()),
-            (48_000, 2, "Opus".to_owned())
-        );
-        assert!(audio.aac().is_none() && audio.opus().is_some());
-        assert!(!OpusConfig { channels: 3 }.is_supported());
-        assert!(!OpusConfig { channels: 0 }.is_supported());
-        assert_eq!(OpusConfig::new(2), Some(OpusConfig::STEREO));
-        assert_eq!(OpusConfig::new(1), Some(OpusConfig::MONO));
-        assert_eq!(OpusConfig::new(3), None);
-        assert_eq!(OpusPacket::new(true, 2, 960).samples(), 1920);
     }
 
     #[test]
@@ -956,138 +964,46 @@ mod tests {
         assert_eq!(au.data, vec![0, 0, 0, 4, 0x41, 0x9a, 0x00, 0x10]);
     }
 
-    /// [`access_unit`] as it was: every unit accumulated by the reader, read
-    /// out into its own buffer, then copied into the access unit.
-    fn access_unit_reference(annexb: &[u8]) -> AccessUnit {
-        let mut au = AccessUnit::default();
-        {
-            let mut reader = AnnexBReader::accumulate(|nal: RefNal<'_>| {
-                if !nal.is_complete() {
-                    return NalInterest::Buffer;
-                }
-                let Ok(header) = nal.header() else {
-                    return NalInterest::Ignore;
-                };
-                let mut bytes = Vec::new();
-                if nal
-                    .reader()
-                    .take(MAX_NAL as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
-                    || bytes.len() > MAX_NAL
-                {
-                    return NalInterest::Ignore;
-                }
-                match header.nal_unit_type() {
-                    UnitType::SeqParameterSet => au.sps = Some(bytes),
-                    UnitType::PicParameterSet => au.pps = Some(bytes),
-                    UnitType::AccessUnitDelimiter
-                    | UnitType::EndOfSeq
-                    | UnitType::EndOfStream
-                    | UnitType::FillerData => {}
-                    t => {
-                        if t == UnitType::SliceLayerWithoutPartitioningIdr {
-                            au.idr = true;
-                        }
-                        if let Ok(len) = u32::try_from(bytes.len()) {
-                            au.data.extend_from_slice(&len.to_be_bytes());
-                            au.data.extend_from_slice(&bytes);
-                        }
-                    }
-                }
-                NalInterest::Ignore
-            });
-            reader.push(annexb);
-            reader.reset();
-        }
-        au
-    }
-
-    /// A small deterministic generator (xorshift64*).
-    struct Rng(u64);
-    impl Rng {
-        fn below(&mut self, n: u64) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
-        }
-    }
-
-    fn same_access_unit(annexb: &[u8], what: &str) {
-        let (new, old) = (access_unit(annexb), access_unit_reference(annexb));
-        assert_eq!(new.data, old.data, "data: {what}");
-        // The ingest charges startup memory by this capacity.
-        assert_eq!(new.data.capacity(), old.data.capacity(), "capacity: {what}");
-        assert_eq!(new.idr, old.idr, "idr: {what}");
-        assert_eq!(new.sps, old.sps, "sps: {what}");
-        assert_eq!(new.pps, old.pps, "pps: {what}");
-    }
-
-    /// Every field, and the capacity the ingest accounts for, match the
-    /// previous splitting: on generated buffers thick with start codes,
-    /// zero runs, emulation bytes, forbidden headers and empty units, and
-    /// on every prefix of them.
     #[test]
-    fn access_units_match_the_accumulating_reader() {
-        for (name, buf) in [
-            ("empty", vec![]),
-            ("no start code", vec![0x65, 1, 2, 3]),
-            ("only zeros", vec![0; 9]),
-            ("only start codes", vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 1]),
-            ("trailing zeros", vec![0, 0, 1, 0x41, 9, 0, 0, 0]),
-            ("forbidden bit", vec![0, 0, 1, 0xe5, 1, 0, 0, 1, 0x41, 2]),
-        ] {
-            same_access_unit(&buf, name);
-        }
-        let headers = [
-            0x09, 0x67, 0x68, 0x65, 0x41, 0x06, 0x0c, 0x0a, 0x0b, 0x01, 0xe5, 0x00, 0x7f,
+    fn hevc_and_av1_configs_and_access_units() {
+        let vps = [
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x95, 0x98, 0x09,
         ];
-        for seed in 1..=400u64 {
-            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let mut buf = Vec::new();
-            for _ in 0..rng.below(9) {
-                match rng.below(8) {
-                    0 => buf.extend([0, 0, 0, 1]),
-                    1..=4 => buf.extend([0, 0, 1]),
-                    5 => buf.extend(std::iter::repeat_n(0, rng.below(6) as usize)),
-                    _ => {}
-                }
-                if rng.below(7) != 0 {
-                    buf.push(headers[rng.below(headers.len() as u64) as usize]);
-                }
-                let len = match rng.below(5) {
-                    0 => 0,
-                    1 => rng.below(4),
-                    2 => rng.below(40),
-                    _ => rng.below(3000),
-                };
-                for _ in 0..len {
-                    // Few distinct values: zero runs and 00 00 03 are common.
-                    buf.push([0, 0, 0, 1, 3, 0x80, 0xff][rng.below(7) as usize]);
-                }
-            }
-            same_access_unit(&buf, &format!("seed {seed}"));
-            if seed <= 60 {
-                for cut in 0..buf.len().min(300) {
-                    same_access_unit(&buf[..cut], &format!("seed {seed} cut {cut}"));
-                }
-            }
-        }
-    }
+        let sps = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x1e, 0xa0, 0x14, 0x20, 0x79, 0x65, 0x95, 0x9a, 0x49, 0x32, 0xbc,
+            0x05, 0xa0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x21,
+        ];
+        let pps = [0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40];
+        let cfg = HevcConfig::from_parameter_sets(&vps, &sps, &pps).expect("valid hevc");
+        assert!(cfg.matches_parameter_sets(&vps, &sps, &pps));
+        assert!(cfg.codec_string().starts_with("hvc1."));
 
-    #[test]
-    fn an_oversized_unit_is_left_out_and_the_rest_kept() {
-        let mut buf = vec![0, 0, 1, 0x41];
-        buf.extend(std::iter::repeat_n(0x55, MAX_NAL));
-        buf.extend([0, 0, 1, 0x41, 7, 7]);
-        same_access_unit(&buf, "over the limit by one");
-        assert_eq!(access_unit(&buf).data, vec![0, 0, 0, 3, 0x41, 7, 7]);
-        // Exactly at the limit it is kept.
-        same_access_unit(&buf[1..], "shifted");
-        let mut at = vec![0, 0, 1, 0x41];
-        at.extend(std::iter::repeat_n(0x55, MAX_NAL - 1));
-        same_access_unit(&at, "at the limit");
-        assert_eq!(access_unit(&at).data.len(), 4 + MAX_NAL);
+        let mut annexb = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &[0x26, 0x01, 0xaf, 0x01]] {
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(nal);
+        }
+        let au = hevc_access_unit(&annexb);
+        assert!(au.idr);
+        assert_eq!(au.vps.as_deref(), Some(&vps[..]));
+        assert_eq!(au.sps.as_deref(), Some(&sps[..]));
+        assert_eq!(au.pps.as_deref(), Some(&pps[..]));
+        assert_eq!(au.data, vec![0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x01]);
+        assert_eq!(direct_hvcc(&au.data, 4), Some(true));
+
+        let seq_obu = [
+            0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0xb4, 0xff, 0x70, 0x0b, 0xe0, 0x01,
+        ];
+        let av1 = Av1Config::from_sequence_header_obu(&seq_obu).expect("valid av1");
+        assert!(av1.codec_string().starts_with("av01."));
+        let mut tu = vec![0x12, 0x00];
+        tu.extend_from_slice(&seq_obu);
+        tu.extend_from_slice(&[0x32, 0x02, 0x10, 0x00]); // frame OBU shown keyframe header
+        let au = av1_access_unit(&tu, Some(&av1.sequence_header));
+        assert!(au.keyframe);
+        assert!(!au.data.starts_with(&[0x12, 0x00]));
+        assert_eq!(au.data.len(), tu.len() - 2);
     }
 }

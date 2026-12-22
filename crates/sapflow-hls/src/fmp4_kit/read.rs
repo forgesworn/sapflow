@@ -34,6 +34,10 @@ pub const MAX_TRUNS_PER_TRAF: usize = 8;
 pub const MAX_SAMPLES_PER_TRUN: usize = 65_536;
 /// Maximum parameter sets scanned inside one `avcC` box.
 pub const MAX_AVCC_PARAM_SETS: usize = 32;
+/// Maximum parameter-set arrays scanned inside one `hvcC` box.
+pub const MAX_HVCC_ARRAYS: usize = 32;
+/// Maximum NAL units scanned per array inside one `hvcC` box.
+pub const MAX_HVCC_NALUS_PER_ARRAY: usize = 32;
 
 const MAX_ESDS_DEPTH: usize = 8;
 
@@ -222,6 +226,78 @@ pub struct AvcConfig<'a> {
     pub raw: &'a [u8],
 }
 
+/// Parsed `hvc1`/`hev1` + `hvcC` configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HevcConfig<'a> {
+    /// Sample entry kind (`*b"hvc1"` or `*b"hev1"`).
+    pub sample_entry: [u8; 4],
+    /// `HEVCDecoderConfigurationRecord` configuration version (1).
+    pub configuration_version: u8,
+    /// `general_profile_space` (`0..=3`).
+    pub profile_space: u8,
+    /// `general_tier_flag`.
+    pub tier_flag: bool,
+    /// `general_profile_idc` (`0..=31`).
+    pub profile_idc: u8,
+    /// `general_profile_compatibility_flags`.
+    pub profile_compatibility_flags: [u8; 4],
+    /// `general_constraint_indicator_flags`.
+    pub constraint_indicator_flags: [u8; 6],
+    /// `general_level_idc`.
+    pub level_idc: u8,
+    /// `chromaFormat` (`0..=3`).
+    pub chroma_format_idc: u8,
+    /// `bitDepthLumaMinus8` (`0..=7`).
+    pub bit_depth_luma_minus8: u8,
+    /// `bitDepthChromaMinus8` (`0..=7`).
+    pub bit_depth_chroma_minus8: u8,
+    /// Length-prefix size in bytes (`1..=4`).
+    pub nal_length_size: u8,
+    /// Visual sample entry width in pixels.
+    pub width: u16,
+    /// Visual sample entry height in pixels.
+    pub height: u16,
+    /// First VPS NAL unit in `hvcC`, if present.
+    pub vps: &'a [u8],
+    /// First SPS NAL unit in `hvcC`.
+    pub sps: &'a [u8],
+    /// First PPS NAL unit in `hvcC`.
+    pub pps: &'a [u8],
+    /// Raw `hvcC` box payload (`HEVCDecoderConfigurationRecord`).
+    pub raw: &'a [u8],
+}
+
+/// Parsed `av01`/`av1C` configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av1Config<'a> {
+    /// `seq_profile` (`0..=7`).
+    pub seq_profile: u8,
+    /// `seq_level_idx_0` (`0..=31`).
+    pub seq_level_idx_0: u8,
+    /// `seq_tier_0`.
+    pub seq_tier_0: bool,
+    /// `high_bitdepth`.
+    pub high_bitdepth: bool,
+    /// `twelve_bit`.
+    pub twelve_bit: bool,
+    /// `monochrome`.
+    pub monochrome: bool,
+    /// `chroma_subsampling_x`.
+    pub chroma_subsampling_x: bool,
+    /// `chroma_subsampling_y`.
+    pub chroma_subsampling_y: bool,
+    /// `chroma_sample_position` (`0..=3`).
+    pub chroma_sample_position: u8,
+    /// Visual sample entry width in pixels.
+    pub width: u16,
+    /// Visual sample entry height in pixels.
+    pub height: u16,
+    /// Raw `configOBUs` slice following the 4-byte `av1C` header.
+    pub config_obus: &'a [u8],
+    /// Raw `av1C` box payload (`AV1CodecConfigurationRecord`).
+    pub raw: &'a [u8],
+}
+
 /// Parsed `mp4a`/`esds` AAC configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AacConfig<'a> {
@@ -255,6 +331,10 @@ pub struct OpusConfig {
 pub enum TrackCodec<'a> {
     /// H.264 / AVC (`avc1` or `avc3`).
     Avc(AvcConfig<'a>),
+    /// HEVC / H.265 (`hvc1` or `hev1`).
+    Hevc(HevcConfig<'a>),
+    /// AV1 (`av01`).
+    Av1(Av1Config<'a>),
     /// MPEG-4 Audio / AAC (`mp4a`).
     Aac(AacConfig<'a>),
     /// Opus audio (`Opus`).
@@ -1083,13 +1163,19 @@ fn parse_stsd<'a>(body: &'a [u8], depth: usize) -> Result<TrackCodec<'a>, Error>
     let entry = next_box(&mut r)?;
     match &entry.kind {
         b"avc1" | b"avc3" => parse_avc_entry(entry.body, depth + 1),
+        b"hvc1" | b"hev1" => parse_hevc_entry(entry.kind, entry.body, depth + 1),
+        b"av01" => parse_av1_entry(entry.body, depth + 1),
         b"mp4a" => parse_mp4a_entry(entry.body, depth + 1),
         b"Opus" => parse_opus_entry(entry.body, depth + 1),
         other => Ok(TrackCodec::Unknown(*other)),
     }
 }
 
-fn parse_avc_entry<'a>(body: &'a [u8], depth: usize) -> Result<TrackCodec<'a>, Error> {
+fn parse_visual_entry<'a>(
+    body: &'a [u8],
+    depth: usize,
+    config_kind: &[u8; 4],
+) -> Result<(u16, u16, &'a [u8]), Error> {
     if depth >= MAX_BOX_DEPTH {
         return Err(Error::LimitExceeded);
     }
@@ -1100,19 +1186,145 @@ fn parse_avc_entry<'a>(body: &'a [u8], depth: usize) -> Result<TrackCodec<'a>, E
     r.skip(50)?; // horiz/vert/reserved/frame_count/compressorname/depth/pre_defined
 
     let mut boxes = 0usize;
-    let mut avcc_raw: Option<&'a [u8]> = None;
+    let mut raw: Option<&'a [u8]> = None;
     while !r.is_empty() {
         boxes += 1;
         if boxes > MAX_BOXES_PER_CONTAINER {
             return Err(Error::LimitExceeded);
         }
         let child = next_box(&mut r)?;
-        if &child.kind == b"avcC" {
-            avcc_raw = Some(child.body);
+        if &child.kind == config_kind {
+            raw = Some(child.body);
         }
     }
-    let raw = avcc_raw.ok_or(Error::InvalidFormat)?;
+    let raw = raw.ok_or(Error::InvalidFormat)?;
+    Ok((width, height, raw))
+}
+
+fn parse_avc_entry<'a>(body: &'a [u8], depth: usize) -> Result<TrackCodec<'a>, Error> {
+    let (width, height, raw) = parse_visual_entry(body, depth, b"avcC")?;
     parse_avcc(raw, width, height).map(TrackCodec::Avc)
+}
+
+fn parse_hevc_entry<'a>(
+    sample_entry: [u8; 4],
+    body: &'a [u8],
+    depth: usize,
+) -> Result<TrackCodec<'a>, Error> {
+    let (width, height, raw) = parse_visual_entry(body, depth, b"hvcC")?;
+    parse_hvcc(sample_entry, raw, width, height).map(TrackCodec::Hevc)
+}
+
+fn parse_av1_entry<'a>(body: &'a [u8], depth: usize) -> Result<TrackCodec<'a>, Error> {
+    let (width, height, raw) = parse_visual_entry(body, depth, b"av1C")?;
+    parse_av1c(raw, width, height).map(TrackCodec::Av1)
+}
+
+fn parse_hvcc<'a>(
+    sample_entry: [u8; 4],
+    raw: &'a [u8],
+    width: u16,
+    height: u16,
+) -> Result<HevcConfig<'a>, Error> {
+    let mut r = Reader::new(raw);
+    let configuration_version = r.u8()?;
+    if configuration_version != 1 {
+        return Err(Error::InvalidFormat);
+    }
+    let profile_byte = r.u8()?;
+    let profile_space = (profile_byte >> 6) & 0x03;
+    let tier_flag = (profile_byte & 0x20) != 0;
+    let profile_idc = profile_byte & 0x1f;
+    let profile_compatibility_flags = r.take_array::<4>()?;
+    let constraint_indicator_flags = r.take_array::<6>()?;
+    let level_idc = r.u8()?;
+    r.skip(3)?; // min_spatial_segmentation_idc(2) + parallelismType(1)
+    let chroma_format_idc = r.u8()? & 0x03;
+    let bit_depth_luma_minus8 = r.u8()? & 0x07;
+    let bit_depth_chroma_minus8 = r.u8()? & 0x07;
+    r.skip(2)?; // avgFrameRate
+    let nal_length_size = (r.u8()? & 0x03) + 1;
+    let num_arrays = usize::from(r.u8()?);
+    if num_arrays > MAX_HVCC_ARRAYS {
+        return Err(Error::LimitExceeded);
+    }
+    let mut vps: Option<&'a [u8]> = None;
+    let mut sps: Option<&'a [u8]> = None;
+    let mut pps: Option<&'a [u8]> = None;
+    for _ in 0..num_arrays {
+        let arr_hdr = r.u8()?;
+        let kind = arr_hdr & 0x3f;
+        let count = usize::from(r.u16()?);
+        if count > MAX_HVCC_NALUS_PER_ARRAY {
+            return Err(Error::LimitExceeded);
+        }
+        for _ in 0..count {
+            let len = usize::from(r.u16()?);
+            if len < 2 {
+                return Err(Error::InvalidFormat);
+            }
+            let nal = r.take(len)?;
+            match kind {
+                32 => {
+                    vps.get_or_insert(nal);
+                }
+                33 => {
+                    sps.get_or_insert(nal);
+                }
+                34 => {
+                    pps.get_or_insert(nal);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(HevcConfig {
+        sample_entry,
+        configuration_version,
+        profile_space,
+        tier_flag,
+        profile_idc,
+        profile_compatibility_flags,
+        constraint_indicator_flags,
+        level_idc,
+        chroma_format_idc,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+        nal_length_size,
+        width,
+        height,
+        vps: vps.unwrap_or(&[]),
+        sps: sps.ok_or(Error::InvalidFormat)?,
+        pps: pps.ok_or(Error::InvalidFormat)?,
+        raw,
+    })
+}
+
+fn parse_av1c<'a>(raw: &'a [u8], width: u16, height: u16) -> Result<Av1Config<'a>, Error> {
+    let mut r = Reader::new(raw);
+    let marker_version = r.u8()?;
+    if marker_version != 0x81 {
+        return Err(Error::InvalidFormat);
+    }
+    let profile_level = r.u8()?;
+    let flags = r.u8()?;
+    let _delay_flags = r.u8()?;
+    let config_obus = r.take(r.remaining())?;
+    Ok(Av1Config {
+        seq_profile: (profile_level >> 5) & 0x07,
+        seq_level_idx_0: profile_level & 0x1f,
+        seq_tier_0: (flags & 0x80) != 0,
+        high_bitdepth: (flags & 0x40) != 0,
+        twelve_bit: (flags & 0x20) != 0,
+        monochrome: (flags & 0x10) != 0,
+        chroma_subsampling_x: (flags & 0x08) != 0,
+        chroma_subsampling_y: (flags & 0x04) != 0,
+        chroma_sample_position: flags & 0x03,
+        width,
+        height,
+        config_obus,
+        raw,
+    })
 }
 
 fn parse_avcc<'a>(raw: &'a [u8], width: u16, height: u16) -> Result<AvcConfig<'a>, Error> {

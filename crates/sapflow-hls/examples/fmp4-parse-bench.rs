@@ -249,6 +249,14 @@ fn parse_kit_init(bytes: &[u8]) -> u64 {
                 acc = digest_bytes(acc, c.sps);
                 acc = digest_bytes(acc, c.pps);
             }
+            TrackCodec::Hevc(c) => {
+                acc = digest_bytes(acc, c.vps);
+                acc = digest_bytes(acc, c.sps);
+                acc = digest_bytes(acc, c.pps);
+            }
+            TrackCodec::Av1(c) => {
+                acc = digest_bytes(acc, c.config_obus);
+            }
             TrackCodec::Aac(c) => {
                 acc = acc.wrapping_add(c.channels as u64);
                 acc = digest_bytes(acc, c.audio_specific_config);

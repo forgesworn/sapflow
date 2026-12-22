@@ -3,7 +3,7 @@
 //! Track 1 is optional H.264 video at 90 kHz. Track 2 is optional AAC
 //! at its sample rate or Opus at 48 kHz.
 
-use crate::codec::{AacConfig, AudioConfig, H264Config};
+use crate::codec::{AacConfig, AudioConfig, H264Config, VideoConfig};
 use crate::fmp4_kit as kit;
 use crate::muxer::SegmentData;
 use crate::recording_programme::ProgrammeRecordingPresentation;
@@ -89,6 +89,17 @@ pub fn init_segment_for_audio_tracks(
     audio: Option<&AudioConfig>,
     duration: std::time::Duration,
 ) -> Option<Bytes> {
+    let video = video.cloned().map(VideoConfig::H264);
+    init_segment_for_configs(video.as_ref(), audio, duration)
+}
+
+/// [`init_segment_for_tracks`] for AVC, HEVC (`hvc1`) or AV1 (`av01`) video
+/// paired with AAC or Opus audio.
+pub fn init_segment_for_configs(
+    video: Option<&VideoConfig>,
+    audio: Option<&AudioConfig>,
+    duration: std::time::Duration,
+) -> Option<Bytes> {
     if (video.is_none() && audio.is_none())
         || audio
             .and_then(AudioConfig::opus)
@@ -97,7 +108,7 @@ pub fn init_segment_for_audio_tracks(
         return None;
     }
     let duration_ms = u64::try_from(duration.as_millis()).ok()?;
-    let bytes = init(video, audio, Some(duration_ms));
+    let bytes = Bytes::from(init_buffer_configs(video, audio, Some(duration_ms)));
     (!bytes.is_empty()).then_some(bytes)
 }
 
@@ -191,18 +202,43 @@ fn init(
 }
 
 #[cfg(test)]
+fn init_buffer(
+    video: Option<&H264Config>,
+    audio: Option<&AudioConfig>,
+    duration_ms: Option<u64>,
+) -> Vec<u8> {
+    let video = video.cloned().map(VideoConfig::H264);
+    init_buffer_configs(video.as_ref(), audio, duration_ms)
+}
+
+#[cfg(not(test))]
+fn init_buffer(
+    video: Option<&H264Config>,
+    audio: Option<&AudioConfig>,
+    duration_ms: Option<u64>,
+) -> Vec<u8> {
+    let video = video.cloned().map(VideoConfig::H264);
+    init_buffer_configs(video.as_ref(), audio, duration_ms)
+}
+
+#[cfg(test)]
 pub(crate) fn init_with_quota(
     video: Option<&H264Config>,
     audio: Option<&AudioConfig>,
     duration_ms: Option<u64>,
     quota: Option<&std::sync::Arc<sapflow_core::fragment::FragmentQuota>>,
 ) -> Result<Bytes, sapflow_core::fragment::FragmentLimit> {
-    crate::fragment::retain(init_buffer(video, audio, duration_ms), quota)
+    let video = video.cloned().map(VideoConfig::H264);
+    crate::fragment::retain(
+        init_buffer_configs(video.as_ref(), audio, duration_ms),
+        quota,
+    )
 }
 
-/// Builds an init, as `init_with_quota` does, with its allocation's charge.
-pub(crate) fn init_charged(
-    video: Option<&H264Config>,
+/// Builds an init segment for AVC, HEVC or AV1 video paired with AAC or Opus,
+/// charging the returned buffer against `quota`.
+pub(crate) fn init_charged_configs(
+    video: Option<&VideoConfig>,
     audio: Option<&AudioConfig>,
     duration_ms: Option<u64>,
     quota: Option<&std::sync::Arc<sapflow_core::fragment::FragmentQuota>>,
@@ -210,11 +246,11 @@ pub(crate) fn init_charged(
     (Bytes, Option<std::sync::Arc<crate::fragment::Charge>>),
     sapflow_core::fragment::FragmentLimit,
 > {
-    crate::fragment::retain_charged(init_buffer(video, audio, duration_ms), quota)
+    crate::fragment::retain_charged(init_buffer_configs(video, audio, duration_ms), quota)
 }
 
-fn init_buffer(
-    video: Option<&H264Config>,
+fn init_buffer_configs(
+    video: Option<&VideoConfig>,
     audio: Option<&AudioConfig>,
     duration_ms: Option<u64>,
 ) -> Vec<u8> {
@@ -222,7 +258,7 @@ fn init_buffer(
         Some(duration_ms) => kit::Presentation::Recording { duration_ms },
         None => kit::Presentation::Live,
     };
-    write_init(video, audio, presentation).unwrap_or_default()
+    write_init_configs(video, audio, presentation).unwrap_or_default()
 }
 
 fn write_init(
@@ -230,31 +266,50 @@ fn write_init(
     audio: Option<&AudioConfig>,
     presentation: kit::Presentation,
 ) -> Result<Vec<u8>, TimingError> {
-    let video = video.map(|v| kit::Avc {
-        width: v.width,
-        height: v.height,
-        sps: &v.sps,
-        pps: &v.pps,
+    let video = video.cloned().map(VideoConfig::H264);
+    write_init_configs(video.as_ref(), audio, presentation)
+}
+
+fn write_init_configs(
+    video: Option<&VideoConfig>,
+    audio: Option<&AudioConfig>,
+    presentation: kit::Presentation,
+) -> Result<Vec<u8>, TimingError> {
+    let video = video.map(|v| match v {
+        VideoConfig::H264(h) => kit::VideoConfig::Avc(kit::Avc {
+            width: h.width,
+            height: h.height,
+            sps: &h.sps,
+            pps: &h.pps,
+        }),
+        VideoConfig::Hevc(h) => kit::VideoConfig::Hevc(kit::Hevc {
+            sample_entry: kit::HevcSampleEntry::Hvc1,
+            width: h.width,
+            height: h.height,
+            hvcc: &h.hvcc,
+        }),
+        VideoConfig::Av1(a) => kit::VideoConfig::Av1(kit::Av1 {
+            width: a.width,
+            height: a.height,
+            av1c: &a.av1c,
+        }),
     });
-    let init = match audio {
-        Some(AudioConfig::Opus(o)) => kit::Init::with_opus(video, o.channels, presentation),
-        _ => {
-            let audio = audio
-                .and_then(AudioConfig::aac)
-                .map(|a| {
-                    let config =
-                        kit::Aac::from_indexed(a.object_type, a.sample_rate_index, a.channels)
-                            .map_err(|_| TimingError::Unsupported)?;
-                    if config.sample_rate() != a.sample_rate {
-                        return Err(TimingError::Unsupported);
-                    }
-                    Ok(config)
-                })
-                .transpose()?;
-            kit::Init::new(video, audio, presentation)
+    let audio = match audio {
+        Some(AudioConfig::Opus(o)) => Some(kit::AudioConfig::Opus {
+            channels: o.channels,
+        }),
+        Some(AudioConfig::Aac(a)) => {
+            let config = kit::Aac::from_indexed(a.object_type, a.sample_rate_index, a.channels)
+                .map_err(|_| TimingError::Unsupported)?;
+            if config.sample_rate() != a.sample_rate {
+                return Err(TimingError::Unsupported);
+            }
+            Some(kit::AudioConfig::Aac(config))
         }
+        None => None,
     };
-    init.and_then(|init| init.to_vec())
+    kit::Init::with_tracks(video, audio, presentation)
+        .and_then(|init| init.to_vec())
         .map_err(|error| match error {
             kit::Error::Overflow => TimingError::Overflow,
             kit::Error::Timing => TimingError::Inconsistent,

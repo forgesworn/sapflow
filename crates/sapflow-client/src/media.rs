@@ -2,10 +2,7 @@
 
 use std::sync::Arc;
 
-use h264_reader::Context;
-use h264_reader::nal::pps::PicParameterSet;
-use h264_reader::nal::sps::SeqParameterSet;
-use h264_reader::nal::{Nal, RefNal};
+use crate::bitstream_kit::h264::{parse_pps, parse_sps};
 
 /// Bounds work at the compressed ingress boundary, before walking NAL lengths.
 pub const MAX_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
@@ -34,7 +31,7 @@ impl std::fmt::Display for MediaError {
 impl std::error::Error for MediaError {}
 
 /// One SPS/PPS pair and a fixed four-byte AVCC NAL length prefix.
-/// Parameter-set syntax is checked by the existing maintained H.264 reader.
+/// Parameter-set syntax is checked by `crate::bitstream_kit::h264`.
 #[derive(Debug, Clone)]
 pub struct H264Config {
     sps: Arc<[u8]>,
@@ -54,20 +51,14 @@ impl H264Config {
         if !valid(sps, 7) || !valid(pps, 8) {
             return Err(MediaError::InvalidH264Config);
         }
-        let sps_nal = RefNal::new(sps, &[], true);
-        let parsed = SeqParameterSet::from_bits(sps_nal.rbsp_bits())
-            .map_err(|_| MediaError::InvalidH264Config)?;
+        let parsed = parse_sps(sps).map_err(|_| MediaError::InvalidH264Config)?;
         let (width, height) = parsed
             .pixel_dimensions()
             .map_err(|_| MediaError::InvalidH264Config)?;
         if width == 0 || height == 0 {
             return Err(MediaError::InvalidH264Config);
         }
-        let mut context = Context::new();
-        context.put_seq_param_set(parsed);
-        let pps_nal = RefNal::new(pps, &[], true);
-        PicParameterSet::from_bits(&context, pps_nal.rbsp_bits())
-            .map_err(|_| MediaError::InvalidH264Config)?;
+        parse_pps(pps, &parsed).map_err(|_| MediaError::InvalidH264Config)?;
         Ok(Self {
             sps: Arc::from(sps),
             pps: Arc::from(pps),

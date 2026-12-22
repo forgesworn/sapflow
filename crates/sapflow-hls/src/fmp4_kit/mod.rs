@@ -1,5 +1,5 @@
 //! The ForgeSworn fmp4-kit writer and demuxer with allocation enabled.
-//! Source <https://github.com/forgesworn/fmp4-kit/tree/bd8bb6a492eaa3607a74740b34d6b6ae618b9ee5>
+//! Source <https://github.com/forgesworn/fmp4-kit/tree/d830efda44aa2cac3747283d7a2a5cea2c5d49d2>
 //! Regenerate with scripts/sync-fmp4-kit.py.
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,10 @@ pub use parts::Parts;
 
 pub use fragment::mixed_header;
 pub use fragment::{AudioMode, Fragment, Sample, TrackRun};
-pub use init::{Aac, Avc, EDIT_TIMESCALE, Edit, Init, Presentation};
+pub use init::{
+    Aac, AudioConfig, Av1, Avc, EDIT_TIMESCALE, Edit, Hevc, HevcSampleEntry, Init, Presentation,
+    VideoConfig,
+};
 
 /// Fixed identifiers used in the initialisation segment and each fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

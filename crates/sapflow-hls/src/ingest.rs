@@ -10,7 +10,10 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 
-use crate::codec::{self, AAC_FRAME_SAMPLES, AacConfig, AudioConfig, H264Config, OpusConfig};
+use crate::codec::{
+    self, AAC_FRAME_SAMPLES, AacConfig, AudioConfig, Av1Config, H264Config, HevcConfig, OpusConfig,
+    VideoConfig,
+};
 use crate::mpegts_kit::{DemuxConfig, DemuxError, DemuxEvent, Demuxer, PesHeader, StreamType};
 use crate::muxer::{ConcertFallback, MuxError, Muxer, MuxerConfig, Update};
 
@@ -66,11 +69,61 @@ impl Default for StartupLimits {
         }
     }
 }
+enum StartupFrame {
+    H264(codec::AccessUnit),
+    Hevc(codec::HevcAccessUnit),
+    Av1(codec::Av1AccessUnit),
+}
+
+impl StartupFrame {
+    fn idr(&self) -> bool {
+        match self {
+            Self::H264(au) => au.idr,
+            Self::Hevc(au) => au.idr,
+            Self::Av1(au) => au.keyframe,
+        }
+    }
+
+    fn has_picture(&self) -> bool {
+        match self {
+            Self::H264(au) => !au.data.is_empty(),
+            Self::Hevc(au) => !au.data.is_empty(),
+            Self::Av1(au) => !au.data.is_empty(),
+        }
+    }
+
+    fn byte_capacity(&self) -> usize {
+        match self {
+            Self::H264(au) => startup_au_bytes(au),
+            Self::Hevc(au) => au
+                .data
+                .capacity()
+                .saturating_add(au.vps.as_ref().map_or(0, Vec::capacity))
+                .saturating_add(au.sps.as_ref().map_or(0, Vec::capacity))
+                .saturating_add(au.pps.as_ref().map_or(0, Vec::capacity)),
+            Self::Av1(au) => au
+                .data
+                .capacity()
+                .saturating_add(au.sequence_header.as_ref().map_or(0, |(v, _)| v.capacity())),
+        }
+    }
+}
+
 struct StartupVideo {
     dts: i64,
     pts: i64,
-    au: codec::AccessUnit,
+    frame: StartupFrame,
     now: SystemTime,
+}
+
+#[cfg(test)]
+impl StartupVideo {
+    fn h264(&self) -> &codec::AccessUnit {
+        match &self.frame {
+            StartupFrame::H264(au) => au,
+            _ => unreachable!("H.264 startup frame expected"),
+        }
+    }
 }
 
 fn startup_au_bytes(au: &codec::AccessUnit) -> usize {
@@ -143,8 +196,22 @@ impl From<MuxError> for IngestError {
 struct Program {
     seen: bool,
     h264: bool,
+    hevc: bool,
+    av1: bool,
     other_video: bool,
     aac: bool,
+    opus: bool,
+    opus_channels: Option<u8>,
+}
+
+impl Program {
+    fn has_video(self) -> bool {
+        self.h264 || self.hevc || self.av1
+    }
+
+    fn has_audio(self) -> bool {
+        self.aac || self.opus
+    }
 }
 
 /// Whether `config` was built from these parameter sets ([`same_nal`]).
@@ -178,6 +245,11 @@ pub struct EsIngest {
     origin: Option<i64>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
+    vps: Option<Vec<u8>>,
+    hevc_sps: Option<Vec<u8>>,
+    hevc_pps: Option<Vec<u8>>,
+    pending_video: Option<VideoConfig>,
+    av1_seq: Option<crate::bitstream_kit::av1::SequenceHeader>,
     audio: Option<AudioConfig>,
     /// Whether to hold the first keyframe until the audio config is known.
     expect_audio: bool,
@@ -200,6 +272,11 @@ impl EsIngest {
             origin: None,
             sps: None,
             pps: None,
+            vps: None,
+            hevc_sps: None,
+            hevc_pps: None,
+            pending_video: None,
+            av1_seq: None,
             audio: None,
             expect_audio: true,
             declared: None,
@@ -347,10 +424,36 @@ impl EsIngest {
     pub fn parameter_sets(&mut self, sps: Option<Vec<u8>>, pps: Option<Vec<u8>>) {
         if let Some(sps) = sps {
             self.sps = Some(sps);
+            self.pending_video = None;
         }
         if let Some(pps) = pps {
             self.pps = Some(pps);
+            self.pending_video = None;
         }
+    }
+
+    /// Sets an explicit video track configuration (used for Enhanced RTMP
+    /// `hvcC` / `av1C` sequence headers and AV1/HEVC resets).
+    pub fn set_video_config(&mut self, config: VideoConfig) {
+        match &config {
+            VideoConfig::H264(h) => {
+                self.sps = Some(h.sps.clone());
+                self.pps = Some(h.pps.clone());
+                self.pending_video = None;
+            }
+            VideoConfig::Hevc(_) => {
+                self.pending_video = Some(config);
+            }
+            VideoConfig::Av1(a) => {
+                self.av1_seq = Some(a.sequence_header);
+                self.pending_video = Some(config);
+            }
+        }
+    }
+
+    /// Returns the most recently parsed AV1 sequence header, if any.
+    pub(crate) fn av1_seq(&self) -> Option<&crate::bitstream_kit::av1::SequenceHeader> {
+        self.av1_seq.as_ref()
     }
 
     /// The AAC configuration, once one has been seen; `None` for Opus (see
@@ -390,6 +493,21 @@ impl EsIngest {
         Ok(())
     }
 
+    /// Records an authoritative Opus configuration (e.g. from `OpusHead` or a
+    /// PMT descriptor), including mono streams.
+    pub fn opus_head_config(&mut self, config: OpusConfig) -> Result<(), IngestError> {
+        if !config.is_supported() {
+            return Err(IngestError::InvalidAudio);
+        }
+        if let Some(existing) = self.audio
+            && existing != AudioConfig::Opus(config)
+        {
+            return Err(IngestError::InvalidAudio);
+        }
+        self.record_audio(AudioConfig::Opus(config));
+        Ok(())
+    }
+
     fn record_audio(&mut self, config: AudioConfig) {
         if self.audio.is_none() {
             if let Some(muxer) = &self.muxer
@@ -419,7 +537,7 @@ impl EsIngest {
         }
     }
 
-    /// One access unit, already length-prefixed (4 bytes).
+    /// One H.264 access unit, already length-prefixed (4 bytes).
     pub fn video(
         &mut self,
         dts: i64,
@@ -437,6 +555,82 @@ impl EsIngest {
         self.video_sample(dts, pts, au.idr, Bytes::from(au.data), now)
     }
 
+    /// One HEVC access unit, 4-byte length-prefixed (`hvc1`).
+    pub fn hevc_video(
+        &mut self,
+        dts: i64,
+        pts: i64,
+        mut au: codec::HevcAccessUnit,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
+        if self.declared == Some(TrackSet::AudioOnly) {
+            return Err(IngestError::TrackConflict);
+        }
+        self.record_hevc_sets(au.vps.take(), au.sps.take(), au.pps.take());
+        if au.data.is_empty() {
+            return Ok(Update::default());
+        }
+        self.video_sample(dts, pts, au.idr, Bytes::from(au.data), now)
+    }
+
+    /// One AV1 temporal unit with `OBU_TEMPORAL_DELIMITER` stripped.
+    pub fn av1_video(
+        &mut self,
+        dts: i64,
+        pts: i64,
+        au: codec::Av1AccessUnit,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
+        if self.declared == Some(TrackSet::AudioOnly) {
+            return Err(IngestError::TrackConflict);
+        }
+        if let Some((seq_obu, seq)) = au.sequence_header {
+            self.av1_seq = Some(seq);
+            if let Some(cfg) = Av1Config::from_sequence_header_obu(&seq_obu)
+                && self
+                    .pending_video
+                    .as_ref()
+                    .and_then(VideoConfig::av1)
+                    .is_none_or(|old| old.av1c != cfg.av1c)
+            {
+                self.pending_video = Some(VideoConfig::Av1(cfg));
+            }
+        }
+        if au.data.is_empty() {
+            return Ok(Update::default());
+        }
+        self.video_sample(dts, pts, au.keyframe, Bytes::from(au.data), now)
+    }
+
+    fn record_hevc_sets(
+        &mut self,
+        vps: Option<Vec<u8>>,
+        sps: Option<Vec<u8>>,
+        pps: Option<Vec<u8>>,
+    ) {
+        let changed = vps.is_some() || sps.is_some() || pps.is_some();
+        if let Some(vps) = vps {
+            self.vps = Some(vps);
+        }
+        if let Some(sps) = sps {
+            self.hevc_sps = Some(sps);
+        }
+        if let Some(pps) = pps {
+            self.hevc_pps = Some(pps);
+        }
+        if changed
+            && let (Some(vps), Some(sps), Some(pps)) = (&self.vps, &self.hevc_sps, &self.hevc_pps)
+            && !self
+                .pending_video
+                .as_ref()
+                .and_then(VideoConfig::hevc)
+                .is_some_and(|c| c.matches_parameter_sets(vps, sps, pps))
+            && let Some(cfg) = HevcConfig::from_parameter_sets(vps, sps, pps)
+        {
+            self.pending_video = Some(VideoConfig::Hevc(cfg));
+        }
+    }
+
     pub(crate) fn video_sample(
         &mut self,
         dts: i64,
@@ -451,7 +645,7 @@ impl EsIngest {
         let mut reconfigured = Update::default();
         if let Some(origin) = self.origin
             && idr
-            && let Some(update) = self.change_parameter_sets(dts - origin, now)?
+            && let Some(update) = self.change_video_config(dts - origin, now)?
         {
             reconfigured.merge(update);
             restarted = true;
@@ -460,10 +654,7 @@ impl EsIngest {
             if !idr {
                 return Ok(Update::default());
             }
-            let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
-                return Ok(Update::default());
-            };
-            let Some(video) = H264Config::new(sps, pps) else {
+            let Some(video) = self.active_video_config() else {
                 return Ok(Update::default());
             };
             // If audio is expected, wait for its config before the init
@@ -472,27 +663,36 @@ impl EsIngest {
                 return Ok(Update::default());
             }
             let audio = if self.expect_audio { self.audio } else { None };
-            if let Some(m) = &mut self.muxer
-                && (!m.video().is_some_and(|v| same_parameter_sets(v, sps, pps))
-                    || m.audio_config().copied() != audio)
-            {
+            let muxer_changed = self.muxer.as_ref().is_some_and(|m| {
+                !self.matches_muxer_video(m) || m.audio_config().copied() != audio
+            });
+            if muxer_changed && let Some(m) = &mut self.muxer {
                 tracing::warn!(
                     "reconnected encoder changed configuration; starting a new codec epoch on the existing timeline"
                 );
-                reconfigured.merge(m.reconfigure_with_audio(Some(video.clone()), audio, now)?);
+                reconfigured.merge(m.reconfigure_with_configs(Some(video.clone()), audio, now)?);
                 restarted = true;
             }
             if self.muxer.is_none() {
-                let muxer = match (&self.fragment_quota, audio) {
-                    (Some(quota), audio) => {
-                        Muxer::with_audio_config(self.cfg, Some(video), audio, Some(quota.clone()))?
+                let muxer = match (&video, &self.fragment_quota, audio) {
+                    (VideoConfig::H264(h264), Some(quota), audio) => Muxer::with_audio_config(
+                        self.cfg,
+                        Some(h264.clone()),
+                        audio,
+                        Some(quota.clone()),
+                    )?,
+                    (VideoConfig::H264(h264), None, Some(AudioConfig::Opus(_))) => {
+                        Muxer::with_audio_config(self.cfg, Some(h264.clone()), audio, None)?
                     }
-                    (None, Some(AudioConfig::Opus(_))) => {
-                        Muxer::with_audio_config(self.cfg, Some(video), audio, None)?
+                    (VideoConfig::H264(h264), None, audio) => {
+                        Muxer::new(self.cfg, h264.clone(), audio.and_then(|a| a.aac().copied()))
                     }
-                    (None, audio) => {
-                        Muxer::new(self.cfg, video, audio.and_then(|a| a.aac().copied()))
-                    }
+                    (video, quota, audio) => Muxer::with_video_config(
+                        self.cfg,
+                        Some(video.clone()),
+                        audio,
+                        quota.clone(),
+                    )?,
                 };
                 self.muxer = Some(self.pooled(muxer));
             }
@@ -507,6 +707,61 @@ impl EsIngest {
         update.restarted |= restarted;
         update.merge(reconfigured);
         Ok(update)
+    }
+
+    fn active_video_config(&self) -> Option<VideoConfig> {
+        if let Some(video) = &self.pending_video {
+            return Some(video.clone());
+        }
+        let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
+            return None;
+        };
+        H264Config::new(sps, pps).map(VideoConfig::H264)
+    }
+
+    fn matches_muxer_video(&self, muxer: &Muxer) -> bool {
+        if let Some(pending) = &self.pending_video {
+            muxer.video_config() == Some(pending)
+        } else if let (Some(current), Some(sps), Some(pps)) = (muxer.video(), &self.sps, &self.pps)
+        {
+            same_parameter_sets(current, sps, pps)
+        } else {
+            false
+        }
+    }
+
+    fn change_video_config(
+        &mut self,
+        dts: i64,
+        now: SystemTime,
+    ) -> Result<Option<Update>, IngestError> {
+        if let Some(next) = self.pending_video.clone() {
+            let Some(muxer) = &mut self.muxer else {
+                return Ok(None);
+            };
+            let Some(current) = muxer.video_config() else {
+                return Ok(None);
+            };
+            if current == &next {
+                return Ok(None);
+            }
+            let (from, to) = (
+                format!("{}x{}", current.width(), current.height()),
+                format!("{}x{}", next.width(), next.height()),
+            );
+            let first = muxer.epoch_first_part_id();
+            let audio = muxer.audio_config().copied();
+            let update = muxer.reconfigure_with_configs_at(Some(next), audio, dts, now)?;
+            let previous_parts = muxer.epoch_first_part_id().saturating_sub(first);
+            tracing::info!(
+                from,
+                to,
+                previous_parts,
+                "encoder changed its video configuration mid-stream; starting a new codec epoch"
+            );
+            return Ok(Some(update));
+        }
+        self.change_parameter_sets(dts, now)
     }
 
     /// At an IDR on a running timeline: if the latest SPS or PPS differs
@@ -887,7 +1142,7 @@ impl TsIngest {
         self.concert_picture_deferred = self.concert_audio.then(|| {
             defer
                 && self.es.declared != Some(TrackSet::AudioOnly)
-                && self.es.muxer().is_some_and(|m| m.video().is_none())
+                && self.es.muxer().is_some_and(|m| m.video_config().is_none())
         });
         if self.concert_picture_deferred == Some(true) {
             self.startup.clear();
@@ -1211,7 +1466,7 @@ impl TsIngest {
     fn waiting_for_startup_audio(&self) -> bool {
         self.es.origin.is_none()
             && self.es.declared == Some(TrackSet::AudioVideo)
-            && self.es.known_audio().is_none()
+            && self.es.known_audio_config().is_none()
     }
 
     fn waiting_for_concert_audio(&self) -> bool {
@@ -1317,6 +1572,14 @@ impl TsIngest {
         self.startup_now = None;
     }
 
+    fn push_startup_frame(&mut self, frame: StartupVideo) -> Result<Update, IngestError> {
+        match frame.frame {
+            StartupFrame::H264(au) => self.es.video(frame.dts, frame.pts, au, frame.now),
+            StartupFrame::Hevc(au) => self.es.hevc_video(frame.dts, frame.pts, au, frame.now),
+            StartupFrame::Av1(au) => self.es.av1_video(frame.dts, frame.pts, au, frame.now),
+        }
+    }
+
     fn replay_startup_video(&mut self) -> Result<(), IngestError> {
         while let Some(frame) = self.startup.front() {
             let ready = self
@@ -1333,24 +1596,28 @@ impl TsIngest {
                 break;
             }
             let frame = self.startup.pop_front().expect("checked replay head");
-            self.startup_bytes -= startup_au_bytes(&frame.au);
-            if self.breaks_concert_startup(frame.dts, &frame.au) {
+            self.startup_bytes -= frame.frame.byte_capacity();
+            if let StartupFrame::H264(ref au) = frame.frame
+                && self.breaks_concert_startup(frame.dts, au)
+            {
                 // The AAC successor may have arrived after this IDR.
                 // Recover at replay time as well as at original receipt.
                 // The bounded suffix belongs to the new picture, not to
                 // the unpublished GOP we are about to release.
                 let suffix = std::mem::take(&mut self.startup);
                 self.recover_concert_startup(frame.now)?;
-                if frame.au.idr && self.concert_picture_deferred != Some(true) {
+                if frame.frame.idr() && self.concert_picture_deferred != Some(true) {
                     for next in std::iter::once(frame).chain(suffix) {
-                        let update = self.startup_video(next.dts, next.pts, next.au, next.now)?;
-                        self.pending.merge(update);
+                        if let StartupFrame::H264(au) = next.frame {
+                            let update = self.startup_video(next.dts, next.pts, au, next.now)?;
+                            self.pending.merge(update);
+                        }
                     }
                 }
                 return Ok(());
             }
-            let picture = !frame.au.data.is_empty();
-            match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
+            let picture = frame.frame.has_picture();
+            match self.push_startup_frame(frame) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
             }
@@ -1472,18 +1739,66 @@ impl TsIngest {
             return Ok(Update::default());
         }
         self.startup_bytes = bytes.expect("checked startup byte sum");
-        self.startup.push_back(StartupVideo { dts, pts, au, now });
+        self.startup.push_back(StartupVideo {
+            dts,
+            pts,
+            frame: StartupFrame::H264(au),
+            now,
+        });
         if self.startup_replaying {
             self.replay_startup_video()?;
         }
         Ok(Update::default())
     }
 
+    fn queue_modern_startup(
+        &mut self,
+        dts: i64,
+        pts: i64,
+        frame: StartupFrame,
+        now: SystemTime,
+    ) -> Result<Update, IngestError> {
+        if self.startup.is_empty()
+            && (self.es.origin.is_none() || self.waiting_keyframe)
+            && !frame.idr()
+        {
+            return Ok(Update::default());
+        }
+        let span_exceeded =
+            if let (Some(first), Some(last)) = (self.startup.front(), self.startup.back()) {
+                if dts < last.dts {
+                    return Err(self.refuse_startup(IngestError::InvalidTimestamp));
+                }
+                dts.checked_sub(first.dts)
+                    .is_none_or(|span| span > self.startup_limits.ticks)
+            } else {
+                false
+            };
+        let frame_bytes = frame.byte_capacity();
+        let Some(bytes) = self.startup_bytes.checked_add(frame_bytes) else {
+            return Ok(Update::default());
+        };
+        if span_exceeded
+            || self.startup.len() >= self.startup_limits.aus
+            || bytes > self.startup_limits.bytes
+        {
+            return Ok(Update::default());
+        }
+        self.startup_bytes = bytes;
+        self.startup.push_back(StartupVideo {
+            dts,
+            pts,
+            frame,
+            now,
+        });
+        Ok(Update::default())
+    }
+
     #[cfg(test)]
     fn release_startup_video(&mut self) -> Result<(), IngestError> {
         while let Some(frame) = self.startup.pop_front() {
-            self.startup_bytes -= startup_au_bytes(&frame.au);
-            match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
+            self.startup_bytes -= frame.frame.byte_capacity();
+            match self.push_startup_frame(frame) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
             }
@@ -1505,12 +1820,18 @@ impl TsIngest {
             return Err(self.refuse_startup(IngestError::InvalidAudio));
         }
         self.es.audio_config(config);
+        self.release_first_startup_with_audio()?;
+        Ok(())
+    }
+
+    fn release_first_startup_with_audio(&mut self) -> Result<(), IngestError> {
         if let Some(frame) = self.startup.pop_front() {
             self.startup_replaying = true;
             self.startup_has_successor = false;
             self.startup_now = Some(frame.now);
-            self.startup_bytes -= startup_au_bytes(&frame.au);
-            match self.es.video(frame.dts, frame.pts, frame.au, frame.now) {
+            self.startup_bytes -= frame.frame.byte_capacity();
+            let now = frame.now;
+            match self.push_startup_frame(frame) {
                 Ok(update) => self.pending.merge(update),
                 Err(error) => return Err(self.refuse_startup(error)),
             }
@@ -1519,9 +1840,9 @@ impl TsIngest {
                     muxer.enable_concert_audio();
                 }
                 // The immutable A/V config and one real IDR are known. Open
-                // metadata only, so AAC can precede replayed video cuts. No
+                // metadata only, so audio can precede replayed video cuts. No
                 // duration or servable part is produced by this preparation.
-                muxer.prepare_startup_audio(frame.now);
+                muxer.prepare_startup_audio(now);
             }
         }
         Ok(())
@@ -1574,16 +1895,25 @@ impl TsIngest {
                 for stream in &table.streams {
                     match stream.stream_type {
                         StreamType::H264 => program.h264 = true,
+                        StreamType::Hevc => program.hevc = true,
+                        StreamType::Av1 => program.av1 = true,
                         StreamType::AdtsAac => program.aac = true,
-                        StreamType::Hevc
-                        | StreamType::Mpeg1Video
+                        StreamType::Opus => {
+                            program.opus = true;
+                        }
+                        StreamType::Mpeg1Video
                         | StreamType::Mpeg2Video
-                        | StreamType::Mpeg4Video
-                        | StreamType::Av1 => program.other_video = true,
+                        | StreamType::Mpeg4Video => program.other_video = true,
                         _ => {}
                     }
                 }
                 self.program = program;
+                if let Some(ch) = program.opus_channels
+                    && program.opus
+                    && let Some(cfg) = OpusConfig::new(ch)
+                {
+                    let _ = self.es.opus_head_config(cfg);
+                }
                 Ok(())
             }
             DemuxEvent::Reset { clock_cut } => {
@@ -1649,6 +1979,14 @@ impl TsIngest {
                 Ok(())
             }
             DemuxEvent::Pes(pes) => {
+                if pes.stream_type == StreamType::Opus {
+                    let Some(pts) = pes.header.pts.map(|t| t.as_u64()) else {
+                        self.pending.media_loss = true;
+                        self.ingest_dropped = self.ingest_dropped.saturating_add(1);
+                        return Ok(());
+                    };
+                    return self.on_ts_opus(pts, pes.data, now);
+                }
                 if pes.header.stream_id.is_audio() {
                     if pes.header.pts.is_none() {
                         self.pending.media_loss = true;
@@ -1662,7 +2000,7 @@ impl TsIngest {
                         self.ingest_dropped = self.ingest_dropped.saturating_add(1);
                     }
                 }
-                self.on_pes(&pes.header, pes.data, now)
+                self.on_pes_typed(pes.stream_type, &pes.header, pes.data, now)
             }
         }
     }
@@ -1671,8 +2009,9 @@ impl TsIngest {
         self.program
     }
 
-    fn on_pes(
+    fn on_pes_typed(
         &mut self,
+        stream_type: StreamType,
         header: &PesHeader,
         data: &[u8],
         now: SystemTime,
@@ -1682,10 +2021,93 @@ impl TsIngest {
             return Ok(());
         };
         match id {
-            0xE0..=0xEF => self.on_video(pts, header.dts.map(|t| t.as_u64()), data, now),
+            0xE0..=0xEF => {
+                let dts = header.dts.map(|t| t.as_u64());
+                match stream_type {
+                    StreamType::Hevc => self.on_hevc_video(pts, dts, data, now),
+                    StreamType::Av1 => self.on_av1_video(pts, dts, data, now),
+                    _ => self.on_video(pts, dts, data, now),
+                }
+            }
             0xC0..=0xDF => self.on_audio(pts, data, now),
+            _ if matches!(stream_type, StreamType::Hevc) => {
+                self.on_hevc_video(pts, header.dts.map(|t| t.as_u64()), data, now)
+            }
+            _ if matches!(stream_type, StreamType::Av1) => {
+                self.on_av1_video(pts, header.dts.map(|t| t.as_u64()), data, now)
+            }
             _ => Ok(()),
         }
+    }
+
+    fn on_hevc_video(
+        &mut self,
+        pts_raw: u64,
+        dts_raw: Option<u64>,
+        data: &[u8],
+        now: SystemTime,
+    ) -> Result<(), IngestError> {
+        let program = self.program();
+        if program.other_video {
+            return Err(IngestError::UnsupportedVideo);
+        }
+        self.declare_program(program, now)?;
+        self.es.set_expect_audio(program.has_audio());
+        let dts_raw = dts_raw.unwrap_or(pts_raw);
+        let dts = self.clock.unwrap(dts_raw);
+        let pts = dts + signed_delta(pts_raw, dts_raw);
+        let mut au = codec::hevc_access_unit(data);
+        self.es
+            .record_hevc_sets(au.vps.take(), au.sps.take(), au.pps.take());
+        if self.waiting_for_startup_audio() || self.startup_replaying || !self.startup.is_empty() {
+            if au.data.is_empty() {
+                return Ok(Update::default()).map(|u| {
+                    self.pending.merge(u);
+                });
+            }
+            let up = self.queue_modern_startup(dts, pts, StartupFrame::Hevc(au), now)?;
+            self.pending.merge(up);
+            if self.startup_replaying {
+                self.replay_startup_video()?;
+            }
+            return Ok(());
+        }
+        let up = self.es.hevc_video(dts, pts, au, now)?;
+        self.pending.merge(up);
+        Ok(())
+    }
+
+    fn on_av1_video(
+        &mut self,
+        pts_raw: u64,
+        dts_raw: Option<u64>,
+        data: &[u8],
+        now: SystemTime,
+    ) -> Result<(), IngestError> {
+        let program = self.program();
+        if program.other_video {
+            return Err(IngestError::UnsupportedVideo);
+        }
+        self.declare_program(program, now)?;
+        self.es.set_expect_audio(program.has_audio());
+        let dts_raw = dts_raw.unwrap_or(pts_raw);
+        let dts = self.clock.unwrap(dts_raw);
+        let pts = dts + signed_delta(pts_raw, dts_raw);
+        let au = codec::av1_access_unit(data, self.es.av1_seq());
+        if self.waiting_for_startup_audio() || self.startup_replaying || !self.startup.is_empty() {
+            if au.data.is_empty() {
+                return Ok(());
+            }
+            let up = self.queue_modern_startup(dts, pts, StartupFrame::Av1(au), now)?;
+            self.pending.merge(up);
+            if self.startup_replaying {
+                self.replay_startup_video()?;
+            }
+            return Ok(());
+        }
+        let up = self.es.av1_video(dts, pts, au, now)?;
+        self.pending.merge(up);
+        Ok(())
     }
 
     fn on_video(
@@ -1700,7 +2122,7 @@ impl TsIngest {
             return Err(IngestError::UnsupportedVideo);
         }
         self.declare_program(program, now)?;
-        self.es.set_expect_audio(program.aac);
+        self.es.set_expect_audio(program.has_audio());
         let dts_raw = dts_raw.unwrap_or(pts_raw);
         let dts = self.clock.unwrap(dts_raw);
         let pts = dts + signed_delta(pts_raw, dts_raw);
@@ -2236,7 +2658,7 @@ impl TsIngest {
         if program.other_video {
             return Err(IngestError::UnsupportedVideo);
         }
-        let tracks = match (program.h264, program.aac) {
+        let tracks = match (program.has_video(), program.has_audio()) {
             (true, true) => TrackSet::AudioVideo,
             (true, false) => TrackSet::VideoOnly,
             (false, true) => TrackSet::AudioOnly,
@@ -2246,13 +2668,59 @@ impl TsIngest {
         Ok(())
     }
 
+    fn on_ts_opus(
+        &mut self,
+        pts_raw: u64,
+        data: &[u8],
+        now: SystemTime,
+    ) -> Result<(), IngestError> {
+        let program = self.program();
+        self.declare_program(program, now)?;
+        let pts = self.clock.unwrap(pts_raw);
+        let mut elapsed_samples = 0i64;
+        let mut aus = crate::bitstream_kit::opus::OpusTsAus::new(data);
+        for pkt in &mut aus {
+            let parsed = codec::opus_packet(pkt).ok_or(IngestError::InvalidAudio)?;
+            if self.es.known_audio_config().is_none() {
+                let config = program
+                    .opus_channels
+                    .and_then(OpusConfig::new)
+                    .or_else(|| OpusConfig::for_first_packet(false, pkt))
+                    .ok_or(IngestError::InvalidAudio)?;
+                self.es.opus_head_config(config)?;
+                if !self.startup.is_empty() {
+                    self.release_first_startup_with_audio()?;
+                }
+            } else if !self.startup.is_empty()
+                && !self.startup_replaying
+                && self.es.origin.is_none()
+            {
+                self.release_first_startup_with_audio()?;
+            }
+            let offset = i128::from(elapsed_samples) * 90_000 / i128::from(codec::OPUS_SAMPLE_RATE);
+            let timestamp = pts
+                .checked_add(i64::try_from(offset).map_err(|_| IngestError::InvalidTimestamp)?)
+                .ok_or(IngestError::InvalidTimestamp)?;
+            elapsed_samples += i64::from(parsed.samples());
+            self.pending.merge(self.es.opus_at(timestamp, pkt, now)?);
+            if self.startup_replaying {
+                self.replay_startup_video()?;
+            }
+        }
+        if aus.had_error() {
+            self.pending.media_loss = true;
+            self.ingest_dropped = self.ingest_dropped.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn on_audio(&mut self, pts_raw: u64, data: &[u8], now: SystemTime) -> Result<(), IngestError> {
         self.declare_program(self.program(), now)?;
         let pts = self.clock.unwrap(pts_raw);
         let mut touched_startup = self.startup_replaying;
         let result = (|| {
             let mut elapsed_samples = 0i64;
-            for (config, payload) in codec::adts_frames(data) {
+            for (config, payload) in codec::adts_frames_iter(data) {
                 if self.concert_audio && payload.is_empty() {
                     self.pending.media_loss = true;
                     continue;
@@ -2411,18 +2879,13 @@ fn complete_adts(mut data: &[u8]) -> bool {
         return false;
     }
     while !data.is_empty() {
-        let Ok(header) = adts_reader::AdtsHeader::from_bytes(data) else {
+        let Ok(header) = crate::bitstream_kit::aac::parse_adts_header(data) else {
             return false;
         };
-        let length = usize::from(header.frame_length());
-        if length == 0
-            || length > data.len()
-            || header.number_of_raw_data_blocks_in_frame() != 1
-            || header.payload().is_err()
-        {
+        if header.frame_len == 0 || header.frame_len > data.len() || header.raw_data_blocks != 1 {
             return false;
         }
-        data = &data[length..];
+        data = &data[header.frame_len..];
     }
     true
 }
@@ -2949,7 +3412,8 @@ mod declared_topology_tests {
                         seen: true,
                         aac: true,
                         h264,
-                        other_video: true
+                        other_video: true,
+                        ..Program::default()
                     },
                     SystemTime::UNIX_EPOCH
                 ),
@@ -2978,7 +3442,8 @@ mod declared_topology_tests {
                     seen: true,
                     aac: true,
                     h264: true,
-                    other_video: false
+                    other_video: false,
+                    ..Program::default()
                 },
                 SystemTime::UNIX_EPOCH
             ),

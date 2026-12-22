@@ -207,6 +207,26 @@ handling across modern live codecs:
   are clean for 20 minutes, `sapflow-hls` and `sapflow-client` have zero
   third-party container or bitstream parser crates in normal dependencies, and
   M1 paired runs show no regression.
+- **Status (2026-12-21, done):** `forgesworn/bitstream-kit` v0.1.0 (`9125ddb`)
+  and `forgesworn/fmp4-kit` v0.3.0 (`d830efd`, adding `hvc1`/`hev1` `hvcC` and
+  `av01` `av1C`) are embedded via `scripts/sync-bitstream-kit.py` and
+  `scripts/sync-fmp4-kit.py`, with both standalone crates passing 34 builds
+  across 13 targets. `h264-reader` and `adts-reader` are removed from all normal
+  dependencies across `sapflow-hls`, `sapflow-client` and `sapflow`, leaving
+  zero third-party container or bitstream parser crates in normal runtime
+  trees (`THIRD_PARTY_LICENSES.txt` regenerated cleanly). Differential tests
+  (`400` random H.264 Annex-B cases, ADTS, HEVC `hvcC`, AV1 `av1C`, `framemd5`
+  decode), all `21/21` `sapflow-hls` golden digests, `small_parsers` regression
+  replay (`11` runs) and full workspace checks pass. Twenty-minute (`1,201 s`)
+  ASan fuzz campaigns completed clean with zero findings on `bitstream_kit_h264`
+  (`8,764,848` runs), `bitstream_kit_hevc` (`11,363,857`), `bitstream_kit_av1`
+  (`34,102,681`), `bitstream_kit_audio` (`78,346,664`) and `fmp4_kit_init`
+  (`63,699,719`). On Apple M4 Max (`6/6` alternating pairs), `h264-annexb`
+  improved `3.34x` over `h264-reader` (`3.440` vs `11.505 us/part`, warm
+  `ts-full` `14.689 us/part`) and `adts` improved `3.32x` over `adts-reader`
+  (`0.034` vs `0.113 us/part`); Linux Arm64 `LD_PRELOAD` allocs dropped from
+  `44.360` to `6.407` allocs/part on `h264-annexb` (`6.9x`) and `2.347` to
+  `0.000` on `adts`. See [bitstream-kit.md](bitstream-kit.md).
 
 ### M5: Modern live ingest and remux parity
 
@@ -227,6 +247,26 @@ packaging, recording and verification:
   Enhanced RTMP into `sapflow`, outputs decode cleanly in FFmpeg and target
   players, every new parser has a clean 20-minute fuzz run, and the final
   FFmpeg scorecard is committed with reproducible commands and limitations.
+- **Status (2026-12-21, done):** Enhanced RTMP (`fourCcList`, `hvc1`, `av01`,
+  `Opus`, `avc1`, `mp4a`) and MPEG-TS (`StreamType::Hevc`, `StreamType::Av1`,
+  `StreamType::Opus` `0xBD`) are wired end to end across `sapflow-rtmp`,
+  `sapflow-hls` and `sapflow`, emitting RFC 6381 `CODECS` playlists, passing
+  `RuleCheck`, supporting mid-stream `HEVC -> AV1` codec epoch transitions and
+  recording clean fragmented MP4s. `modern_ingest_tests` and
+  `modern_end_to_end_tests` verify real FFmpeg HEVC+AAC, AV1+Opus and
+  H.264+Opus feeds over SRT and Enhanced RTMP with `framemd5` decode checks.
+  Reverse-proxy TLS termination via `SAPFLOW_RTMP_PROXY_ADDR` is retained for
+  RTMPS (preserving zero-TLS server deps and client IP throttling), and
+  outbound pull readers remain deferred. Twenty-minute (`1,201 s`) ASan fuzz
+  campaigns on `flv_ingest` (`1,530,872` runs), `ts_ingest` (`129,510` runs)
+  and `rtmp_session` (`3,358,174` runs) passed with zero findings. Across
+  paired alternating benchmarks on Apple M4 Max (`10` and `50` streams) and
+  Linux Arm64 (`10` streams), `sapflow` achieved `5.24x` faster `ts-full` on
+  M4 Max (`14.542` vs `76.169 us/part` M1) and `20.9x` fewer Linux allocations
+  (`15.040` vs `314.347` allocs/part), beating FFmpeg 8.1 cold readiness and
+  peak RSS across all six single-stream live codecs. See
+  [modern-live-remux-m5.md](modern-live-remux-m5.md) and
+  [ffmpeg-remux-scorecard-2026-12-21.md](ffmpeg-remux-scorecard-2026-12-21.md).
 
 ## Standing verification and delivery rules
 

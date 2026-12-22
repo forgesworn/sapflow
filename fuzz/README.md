@@ -140,10 +140,14 @@ source-EOF qualification. No Rust build is involved.
 | `whip_router` | Two scripted publishers' sessions in one router (`sapflow_whip::Router`): honest checks with and without USE-CANDIDATE, from the publisher's tuple or the other publisher's, DTLS, audio and video, raw bytes from four strangers, copies of anything sent so far from a stranger or the other publisher's tuple, time and closes. After every datagram in and every one out: every tuple has been sent at most four times what it sent, across both sessions; a stranger that has sent only its own bytes gets nothing; none is over 1500 bytes; feedback to a publisher authenticates with its keys, unless a check or copy for the other publisher's session has come from its tuple (that session may then send its feedback there). After every step: the router's deadline index holds exactly each session's deadline, every owned tuple's owner is live, and a closed session is gone |
 | `whip_request` | The WHIP listener's request rules (`whip_request.rs`) over the heads `http_lite.rs` parses: the route and method (404, or 405 with `Allow`), the offer's content type and single `content-length` against 16 KiB (415, 413, 400), CORS only for a configured origin, `X-Forwarded-For` believed only from the trusted proxy and then only its own last entry, and one bearer rule for the token's split and the token `DELETE` repeats. The seed replay test (`whip_request::tests::seeds_hold_the_fuzz_checks`) runs the same checks |
 | `whip_tcp_front` | The ICE-TCP listener's view of one connection (`whip_tcp_front.rs`): a mode byte picks a direct connection or PROXY protocol v2 from the trusted proxy (as itself or IPv4-mapped) or from another peer, then the stream is pushed in two different cuts of at most 4096 bytes. Both cuts give the same frames, client address and close; another peer is refused before a byte is read; frames are non-empty and at most 1500 bytes; a direct connection's frames are exactly the RFC 4571 decoder's; behind the proxy, frames come only after a PROXY header, whose canonical source is the client, and LOCAL or a refused header yields none. The seed replay test (`whip_tcp_front::tests::seeds_hold_the_fuzz_checks`) runs the same checks |
-| `fmp4_kit_init` | `fmp4_kit::read` initialisation segment parser (`ftyp` + `moov`/`trak`/`mdia`/`stsd`/`avcC`/`esds`/`dOps` and `mvex`): checks `parse_init` / `parse_init_prefix` agreement, `MAX_TRACKS`, prefix slice re-parse idempotency, and codec field accessors |
+| `fmp4_kit_init` | `fmp4_kit::read` initialisation segment parser (`ftyp` + `moov`/`trak`/`mdia`/`stsd`/`avcC`/`hvcC`/`av1C`/`esds`/`dOps` and `mvex`): checks `parse_init` / `parse_init_prefix` agreement, `MAX_TRACKS`, prefix slice re-parse idempotency, and H.264/HEVC/AV1/AAC/Opus codec field accessors |
 | `fmp4_kit_fragment` | `fmp4_kit::read` fragment parser (`moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun` + `mdat`): checks `parse_fragment` / `parse_fragment_prefix` agreement, `MAX_TRAFS`, `MAX_TRUNS_PER_TRAF`, bounded `sample_slices`, and prefix re-parse idempotency |
 | `mpegts_kit_demux` | `mpegts_kit::Demuxer` plus packet/PSI/PES parsers with arbitrary chunk cuts, `transport_gap()` injections, resource cap enforcement, both `defer_bounded_pes_flush` modes, and clean-close `finish()` |
 | `mpegts_kit_mux` | `mpegts_kit` 188-byte packet writers (`write_null_packet`, `write_pat`, `write_pmt`, `write_pcr`, `write_pes_continuation`, `push_pes_continuation`, `write_pes_start`, `push_pes_start`) verified for parse round-trip, `push_pes_*` byte parity, and error immutability |
+| `bitstream_kit_h264` | `bitstream_kit::annexb` and `bitstream_kit::h264` parsers (`parse_sps`, `parse_pps`, `write_avcc`, `parse_avcc`, `access_unit`, `avcc_to_annexb`): verifies round-trip bounds, idempotency, and arbitrary Annex-B/AVCC input safety |
+| `bitstream_kit_hevc` | `bitstream_kit::hevc` parsers (`parse_vps`, `parse_sps`, `parse_pps`, `write_hvcc`, `parse_hvcc`, `access_unit`, `hvcc_to_annexb`): verifies `hvcC` build/parse round-trips, bounded `st_ref_pic_set` loops, and arbitrary NAL input safety |
+| `bitstream_kit_av1` | `bitstream_kit::av1` OBU and `av1C` parsers (`obu_iter`, `parse_sequence_header`, `write_av1c`, `parse_av1c`, `access_unit`): verifies LEB128 bounds, `av1C` round-trips, TD stripping, and arbitrary OBU input safety |
+| `bitstream_kit_audio` | `bitstream_kit::aac` and `bitstream_kit::opus` parsers (`parse_adts`, `adts_frames`, `parse_asc`, `write_asc`, `parse_packet`, `parse_opus_head`, `write_opus_head`): verifies ADTS/ASC round-trips, Opus TOC/frame invariants, and arbitrary audio input safety |
 
 The pinned toolchain is newer than the installed nightly, so unlock nightly
 features on it for these builds only. Builds share the repository's
@@ -503,3 +507,17 @@ run against temporary corpus copies):
   `20,711` executions in `61` s (`339` exec/s, `cov: 1925`, `ft: 7341`, peak RSS `419` MiB), `0` crashes, `0` leaks, `0` timeouts.
 - `mpegts_kit_mux` (`mpegts-kit` `6f5ec15`, `-max_total_time=1200 -max_len=4096`):
   `110,273,227` executions in `1,201` s (`91,817` exec/s, `cov: 523`, `ft: 665`, peak RSS `198` MiB), `0` crashes, `0` leaks, `0` timeouts.
+
+### Milestone 5 Enhanced RTMP and MPEG-TS ingest (`flv_ingest`, `ts_ingest`, `rtmp_session`)
+
+Seeded with temporary synthetic Enhanced RTMP (`fourCcList`, `hvc1`+`mp4a`,
+`av01`+`Opus`) and MPEG-TS (`HEVC`+`AAC`, `H.264`+`Opus`) inputs alongside all
+existing seeds and historical regression inputs.
+
+Local AddressSanitizer + overflow campaigns (`RUSTC_BOOTSTRAP=1 cargo fuzz build -O -a`,
+run concurrently with `-max_total_time=1200 -max_len=65536` against temporary
+seed copies on `db6fb52` + M5 changes):
+
+- `flv_ingest`: `1,530,872` executions in `1,201` s (`1,274` exec/s, `cov: 6420`, `ft: 21005`, peak RSS `453` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `ts_ingest`: `129,510` executions in `1,201` s (`107` exec/s, `cov: 2837`, `ft: 10614`, peak RSS `464` MiB), `0` crashes, `0` leaks, `0` timeouts.
+- `rtmp_session`: `3,358,174` executions in `1,201` s (`2,796` exec/s, `cov: 3225`, `ft: 12518`, peak RSS `511` MiB), `0` crashes, `0` leaks, `0` timeouts.

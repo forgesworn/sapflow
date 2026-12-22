@@ -1115,7 +1115,7 @@ impl RecordingWriter {
         };
         let entry = Entry::new(
             file,
-            tracks.video().is_some(),
+            tracks.has_video(),
             tracks.audio_config().is_some(),
             tracks.audio_rate(),
             scoped,
@@ -1191,7 +1191,7 @@ impl RecordingWriter {
         entry: Option<&OutboxEntry>,
     ) -> Option<Written> {
         let recording_tracks =
-            RecordingTracks::new(tracks.video().is_some(), tracks.audio_config().is_some())?;
+            RecordingTracks::new(tracks.has_video(), tracks.audio_config().is_some())?;
         if let Some(observation) = &self.observation {
             observation.active();
         }

@@ -7,7 +7,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-h264-reader = "=0.10.0"
 sapflow-srt = { path = "../sapflow-srt" }
 
 [dev-dependencies]
