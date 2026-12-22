@@ -144,6 +144,9 @@ pub struct RenditionSpec {
     /// Maximum frames between IDRs (`1..=600`).
     pub keyframe_interval_frames: u16,
     /// Whether B-frame reordering is permitted (disable for minimal latency).
+    ///
+    /// Not ready for use: VideoToolbox then gives some samples a decode time later
+    /// than their presentation time, and this crate does not correct it.
     pub allow_b_frames: bool,
 }
 
@@ -279,12 +282,14 @@ impl TranscodeSession {
     /// until `dts_90khz` reaches its presentation time, so a source whose two
     /// times are equal gains no delay. No more than 16 frames are held.
     ///
-    /// When the times jump back by more than half a second the frame starts a new
-    /// timeline. This call then finishes every frame before it, and the first frame
-    /// of the new timeline to be shown is a keyframe. Any other frame that has
-    /// missed its place, or whose presentation time is more than a minute ahead of
-    /// the frames around it or over 198 years from zero, is left out of every
-    /// rendition and counted in [`SessionTelemetry::frames_dropped_late`].
+    /// When the times jump back by more than half a second, or ahead by more than a
+    /// minute, the frame starts a new timeline. Every earlier frame is then finished,
+    /// and the first frame of the new timeline to be shown is a keyframe.
+    ///
+    /// Any other frame that has missed its place is left out of every rendition and
+    /// counted in [`SessionTelemetry::frames_dropped_late`]. So is one whose
+    /// presentation time leaps ahead by more than a minute without its decode time,
+    /// or is over 198 years from zero.
     ///
     /// With `force_keyframe` this frame is a keyframe in every rendition. If it
     /// cannot be encoded, the next frame that is encoded takes the keyframe over.

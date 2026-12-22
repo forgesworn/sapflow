@@ -53,6 +53,8 @@ typedef struct SapflowTranscodeRendition {
     uint32_t bitrate_bps;
     uint16_t fps;
     uint16_t keyframe_interval_frames;
+    // Not ready for use: some samples then have a decode time later than their
+    // presentation time.
     bool allow_b_frames;
 } SapflowTranscodeRendition;
 
@@ -100,14 +102,14 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
 // frame is held until `dts_90khz` reaches its presentation time, and no more than
 // 16 are held.
 //
-// When the times jump back by more than half a second, the frame starts a new
-// timeline. This call then finishes every earlier frame, and the first frame of
-// the new timeline to be shown is a keyframe.
+// When the times jump back by more than half a second, or ahead by more than a
+// minute, the frame starts a new timeline. Every earlier frame is then finished,
+// and the first frame of the new timeline to be shown is a keyframe.
 //
 // Any other frame that has missed its place is left out of every rendition. So is
-// one whose presentation time is more than a minute ahead of the frames around it,
-// or over 198 years from zero. The call still succeeds, and `frames_dropped_late`
-// counts them.
+// one whose presentation time leaps ahead by more than a minute without its decode
+// time, or is over 198 years from zero. The call still succeeds, and
+// `frames_dropped_late` counts them.
 //
 // With `force_keyframe` this frame is a keyframe in every rendition. If it cannot
 // be encoded, the next frame that is encoded takes the keyframe over.

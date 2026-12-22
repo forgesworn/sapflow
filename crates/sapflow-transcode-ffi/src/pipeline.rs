@@ -13,7 +13,7 @@ const ENCODER_WAIT: Duration = Duration::from_secs(5);
 const TIMELINE_GAP_TICKS: i64 = 90_000 / 30;
 
 /// The longest step between two pictures on the encoders' clock. At a minute each
-/// it has room for over a trillion pictures.
+/// it has room for over a trillion pictures. A longer one starts a new timeline.
 const MAX_CLOCK_STEP: i64 = 90_000 * 60;
 
 /// The furthest a presentation time can be from zero: 198 years, enough for clocks
@@ -73,17 +73,21 @@ struct EncoderClock {
 }
 
 impl EncoderClock {
-    /// The offset for the next picture. It changes only when the times start again
-    /// or leap ahead.
+    /// Whether the offset has to change for a picture at `pts`, because the times
+    /// start again or leap ahead.
+    fn changes_at(&self, pts: i64) -> bool {
+        self.newest
+            .is_some_and(|newest| !(1..=MAX_CLOCK_STEP).contains(&(pts + self.offset - newest)))
+    }
+
+    /// The offset for the next picture.
     fn offset_for(&mut self, pts: i64) -> i64 {
-        let mut at = pts + self.offset;
         if let Some(newest) = self.newest
-            && !(1..=MAX_CLOCK_STEP).contains(&(at - newest))
+            && self.changes_at(pts)
         {
-            at = newest + TIMELINE_GAP_TICKS;
-            self.offset = at - pts;
+            self.offset = newest + TIMELINE_GAP_TICKS - pts;
         }
-        self.newest = Some(at);
+        self.newest = Some(pts + self.offset);
         self.offset
     }
 }
@@ -97,8 +101,10 @@ pub(crate) struct Pipeline<B> {
     /// The next frame to reach the encoders has to be a keyframe.
     keyframe_owed: bool,
     clock: EncoderClock,
+    /// The encoders may still hold pictures.
+    encoding: bool,
     frames_dropped_late: u64,
-    /// Samples finished by a restart and not yet returned.
+    /// Samples finished by a new timeline and not yet returned.
     finished: Vec<TranscodedSample>,
 }
 
@@ -110,6 +116,7 @@ impl<B: Backend> Pipeline<B> {
             next_token: 0,
             keyframe_owed: false,
             clock: EncoderClock::default(),
+            encoding: false,
             frames_dropped_late: 0,
             finished: Vec::new(),
         }
@@ -171,8 +178,8 @@ impl<B: Backend> Pipeline<B> {
             self.frames_dropped_late += 1;
             self.keyframe_owed |= late.force_keyframe;
         }
-        self.encode_in_order(released.ready, deadline);
-        restarted?;
+        let encoded = self.encode_in_order(released.ready, deadline);
+        restarted.and(encoded)?;
         // A failure loses samples that later ones are predicted from.
         let ready = self
             .backend
@@ -201,20 +208,42 @@ impl<B: Backend> Pipeline<B> {
         deadline: Option<Instant>,
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         let held = self.reorder.finish();
-        self.encode_in_order(held, deadline);
+        let encoded = self.encode_in_order(held, deadline);
+        let done = self.flush_encoders(deadline);
+        encoded.and(done)
+    }
+
+    fn flush_encoders(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         self.keyframe_owed = true;
+        self.encoding = false;
         self.backend.flush(deadline)
     }
 
     /// Queues frames on every rendition. If the encoders stop taking them, the
     /// rest are dropped rather than waited for one by one, and the next collect
     /// or flush reports the failure.
-    fn encode_in_order(&mut self, frames: Vec<DecodedFrame>, deadline: Option<Instant>) {
+    ///
+    /// An error is from finishing an earlier timeline. The frames are still queued.
+    fn encode_in_order(
+        &mut self,
+        frames: Vec<DecodedFrame>,
+        deadline: Option<Instant>,
+    ) -> Result<(), TranscodeError> {
+        let mut finished = Ok(());
         let mut stalled = false;
         for frame in frames {
             if stalled {
                 self.backend.discard(frame.token);
                 continue;
+            }
+            // With B-frames an encoder takes a decode time from an earlier picture,
+            // so pictures with different offsets must not be in it together.
+            if self.encoding && self.clock.changes_at(frame.pts) {
+                let done = self.flush_encoders(deadline);
+                finished = finished.and(done.map(|done| self.finished.extend(done)));
             }
             let picture = Picture {
                 token: frame.token,
@@ -222,9 +251,11 @@ impl<B: Backend> Pipeline<B> {
                 clock_offset: self.clock.offset_for(frame.pts),
                 force_keyframe: frame.force_keyframe || self.keyframe_owed,
             };
+            self.encoding = true;
             stalled = !self.backend.encode(picture, deadline);
             self.keyframe_owed = stalled;
         }
+        finished
     }
 
     fn after_finished(&mut self, ready: Vec<TranscodedSample>) -> Vec<TranscodedSample> {
@@ -252,6 +283,8 @@ mod tests {
         fails_to_collect: bool,
         /// The newest time on the encoders' clock.
         newest: Option<i64>,
+        /// The clock offset of the pictures encoded since the last flush.
+        offset: Option<i64>,
         /// How long each call was allowed to wait.
         deadlines: Vec<Option<Instant>>,
     }
@@ -279,6 +312,8 @@ mod tests {
             let at = Some(picture.pts_90khz + picture.clock_offset);
             assert!(at > self.newest, "the encoders' clock has to rise");
             self.newest = at;
+            let offset = *self.offset.get_or_insert(picture.clock_offset);
+            assert_eq!(offset, picture.clock_offset, "changed without a flush");
             self.deadlines.push(deadline);
             if self.stalls_at == Some(picture.pts_90khz) {
                 return false;
@@ -312,6 +347,7 @@ mod tests {
             deadline: Option<Instant>,
         ) -> Result<Vec<TranscodedSample>, TranscodeError> {
             self.deadlines.push(deadline);
+            self.offset = None;
             if self.fails_to_flush {
                 return Err(TranscodeError::BackendExecutionFailed);
             }
@@ -344,6 +380,66 @@ mod tests {
         );
         assert_eq!(send(&mut p, 3_000, 3_000, false), [(3_000, false)]);
         assert!(p.backend.kept.is_empty());
+    }
+
+    #[test]
+    fn a_leap_ahead_of_over_a_minute_starts_a_new_timeline() {
+        for (step, leaps) in [(MAX_CLOCK_STEP, false), (MAX_CLOCK_STEP + 1, true)] {
+            let mut p = Pipeline::new(Fake::default());
+            assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+            assert_eq!(send(&mut p, 9_000, 3_000, false), []);
+            let at = 9_000 + step;
+            assert_eq!(send(&mut p, at, at, false), [(9_000, false), (at, leaps)]);
+            assert_eq!(send(&mut p, at + 3_000, at + 3_000, false).len(), 1);
+            // Two pictures, the end of their timeline, then two more.
+            assert_eq!(p.backend.deadlines.len(), 4 + usize::from(leaps));
+            assert!(p.backend.deadlines.iter().all(Option::is_some));
+            assert_eq!(p.telemetry().frames_dropped_late, 0);
+        }
+
+        // The end of the old timeline fails, and the new frame is still encoded.
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+        p.backend.fails_to_flush = true;
+        let at = MAX_CLOCK_STEP * 2;
+        assert_eq!(
+            p.submit(b"ok", at, at, false),
+            Err(TranscodeError::BackendExecutionFailed)
+        );
+        assert_eq!(
+            send(&mut p, at + 3_000, at + 3_000, false),
+            [(at, true), (at + 3_000, false)]
+        );
+
+        // The presentation time alone is corrupt.
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+        assert_eq!(send(&mut p, at, 3_000, false), []);
+        assert_eq!(send(&mut p, 6_000, 6_000, false), [(6_000, false)]);
+        assert_eq!(p.telemetry().frames_dropped_late, 1);
+    }
+
+    /// The fake backend checks the encoders' clock on every picture.
+    #[test]
+    fn no_order_of_times_breaks_the_encoders_clock() {
+        const BASES: [i64; 6] = [0, 0, 0, 5_400_001, 9_000_000, MAX_PTS as i64];
+        let mut state = 1_u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        for _ in 0..2_000 {
+            let mut p = Pipeline::new(Fake::default());
+            for at in 0..40 {
+                let pts = BASES[next(6)] - BASES[next(6)] + (at + next(4) as i64) * 3_000;
+                let dts = BASES[next(6)] - BASES[next(6)] + at * 3_000;
+                send(&mut p, pts, dts, false);
+            }
+            p.flush().expect("flush");
+            assert!(p.backend.kept.is_empty());
+        }
     }
 
     #[test]

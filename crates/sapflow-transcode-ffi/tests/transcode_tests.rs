@@ -1038,6 +1038,45 @@ mod macos_hw_tests {
     }
 
     #[test]
+    fn macos_decode_times_rise_when_the_source_leaps_ahead() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 60));
+        let mut hevc = rung(0, CodecKind::Hevc, 1280, 720, 1_800_000);
+        hevc.allow_b_frames = true;
+        let samples = finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &[hevc])
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for (i, frame) in frames.iter().enumerate() {
+                // Two minutes are missing after the first 32 frames.
+                let gap = if i < 32 { 0 } else { 2 * 60 * 90_000 };
+                let (pts, dts) = (frame.pts_90k + gap, frame.dts_90k + gap);
+                samples.extend(
+                    session
+                        .submit_frame(&frame.data, pts, dts, false)
+                        .expect("submit hardware frame"),
+                );
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+            samples
+        });
+        assert_eq!(samples.len(), 60);
+        let times: Vec<_> = samples.iter().map(|s| (s.dts_90khz, s.pts_90khz)).collect();
+        assert!(
+            times.windows(2).any(|w| w[1].1 < w[0].1),
+            "the encoder made no B-frames"
+        );
+        assert!(times.windows(2).all(|w| w[0].0 < w[1].0), "{times:?}");
+        let first = samples.iter().find(|s| s.pts_90khz > 60 * 90_000);
+        assert!(first.is_some_and(|s| s.keyframe));
+    }
+
+    #[test]
     fn macos_hevc_keyframes_never_open_a_group() {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;

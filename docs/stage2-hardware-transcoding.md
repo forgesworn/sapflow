@@ -39,12 +39,14 @@ A submit waits about five seconds in all for encoders that have stopped, however
 Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source whose two times are equal gains no delay. No more than 16 frames are held.
 
 - **Caller's part:** decode times must rise from frame to frame and be no later than presentation times. fMP4 with negative composition offsets needs its decode times moved earlier first.
-- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, is more than a minute ahead of the frames around it, or is over 198 years from zero. A wrong time less than a minute ahead is not recognised: its frame is held and shown when the stream reaches that time.
-- **New timelines:** when the times jump back by more than half a second, the session finishes every earlier frame, and the first frame shown in the new timeline is a keyframe. A smaller step back counts as a late frame. VideoToolbox requires times that rise for the whole session, so the encoders run on a clock of their own and the output carries the source's times.
+- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, leaps ahead by more than a minute without its decode time, or is over 198 years from zero. A wrong time less than a minute ahead is not recognised: its frame is held and shown when the stream reaches that time.
+- **New timelines:** when the times jump back by more than half a second, or ahead by more than a minute, the session finishes every earlier frame, and the first frame shown in the new timeline is a keyframe. A smaller step back counts as a late frame. VideoToolbox requires times that rise for the whole session, so the encoders run on a clock of their own and the output carries the source's times.
 - **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and the first one shown is a keyframe.
 - **Forced keyframes:** a keyframe asked for on a frame that cannot be encoded moves to the next frame that is.
 
 HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own. A session is refused if an HEVC encoder with B-frames will not close its groups.
+
+`allow_b_frames` is not ready for use. VideoToolbox then gives some samples a decode time later than their presentation time, and the session does not correct it.
 
 ## 2. Boundary safety, privacy and fuzzing
 
