@@ -212,6 +212,7 @@ fn capi_checks_null_pointers_and_bounds() {
         height: h,
         ..r
     };
+    handle = ptr::dangling_mut();
     assert_eq!(
         sapflow_transcode_session_create_with_mode(
             2,
