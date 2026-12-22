@@ -223,7 +223,7 @@ pub struct State {
     pub multivariant: Option<Bytes>,
     /// The tracks of the current codec epoch and the one before, as the
     /// muxer had them after a push, so an epoch's recording can still be
-    /// started once the muxer has moved on ([`Stream::feed_outgoing`]).
+    /// started once the muxer has moved on (`Stream::feed_outgoing`).
     epoch_tracks: Vec<(u64, Tracks)>,
 }
 
@@ -1004,7 +1004,7 @@ impl LiveStream {
     /// mark the next recording incomplete ([`IncompleteReason::EpochUnrecorded`]).
     ///
     /// - The push that starts an epoch also seals the old epoch's last parts
-    ///   (the muxer's interrupt), and [`Stream::parts_after`] gives only the
+    ///   (the muxer's interrupt), and `Stream::parts_after` gives only the
     ///   current epoch's. A recorder that has started is fed the rest of
     ///   its own epoch; it keeps its own init.
     /// - An epoch shorter than one part, once part timing is known, is still
@@ -1092,7 +1092,7 @@ impl LiveStream {
     /// The init segment and every finished part of the current codec epoch
     /// after `after`, for the recorder. Parts are never skipped as long as
     /// this is called after every push and, before a recording rolls to a
-    /// new epoch, [`Stream::feed_outgoing`] has fed the old one.
+    /// new epoch, `Stream::feed_outgoing` has fed the old one.
     pub fn parts_after(&self, after: Option<u64>) -> Option<(Tracks, Vec<Arc<Part>>)> {
         let st = self.lock();
         let m = st.ingest.muxer()?;
@@ -1320,7 +1320,7 @@ impl Registry {
         self
     }
 
-    /// A takeover ([`Registry::claim_configured`] with `take_over`) replaces
+    /// A takeover (`Registry::claim` / `Registry::claim_with` with `take_over`) replaces
     /// a live publisher only once it has sent nothing for `silence`, as an
     /// encoder that changed network has; until then the new connection is
     /// refused ([`ClaimError::Sending`]) and may retry. A publisher still

@@ -128,16 +128,16 @@ extracted frames stay out of commits and publication.
 All items start open. Source implementation, local tests, packaged consumers,
 physical acceptance and published releases remain separate gates.
 
-| ID | Work item | Concrete completion evidence | Order |
+| ID | Work item | Concrete completion evidence | Status (2026-12-22) |
 | --- | --- | --- | --- |
-| LQ1 | Inventory the library surface | Exact versions, licences, maintained APIs, consumers, missing contracts and adoption decisions for each component above | Start with existing SDK and adoption map |
-| LQ2 | Publish an SDK consumer contract | Ownership/thread/cancellation/error documentation, compiling Swift/Kotlin examples and a compatibility policy | Alongside current mobile integration |
-| LQ3 | Make interoperability repeatable | Generated OBS/FFmpeg protocol profiles, encrypted own SRT, RTMP/RTMPS, independent decode and retained safe receipts | Extend existing origin/sender gates |
-| LQ4 | Establish the performance scorecard | Frozen baseline workloads, complete-path attribution and automated regression comparison, plus physical sustained receipts | Required before performance superiority claims |
-| LQ5 | Qualify packages as products | Fresh external package installs, supported platform/toolchain matrix, notices, symbols, tagged versions and migration guidance | Before public library release |
-| LQ6 | Decide the OBS adapter | Written choice of standard interoperability, service integration or custom output; named benefit, API shape, lifecycle and distribution assessment | After LQ1/LQ3 expose a justified seam |
-| LQ7 | Prove reuse beyond the phone UI | A second independently built real consumer using the public library interface, with no copied session/transport engine | After that consumer is selected |
-| LQ8 | Review further production tools | Scoped decisions for scenes, mixing, transitions, remote production and desktop UI, with costs and acceptance criteria | After creator need and shared-library readiness justify them |
+| LQ1 | Inventory the library surface | Exact versions, licences, maintained APIs, consumers, missing contracts and adoption decisions for each component above | Prepared in [library-inventory.md](library-inventory.md) |
+| LQ2 | Publish an SDK consumer contract | Ownership/thread/cancellation/error documentation, compiling Swift/Kotlin examples and a compatibility policy | Contract and toolchain/SemVer matrix updated in [mobile-sdk-contract.md](mobile-sdk-contract.md); external SPM/Maven install gates open |
+| LQ3 | Make interoperability repeatable | Generated OBS/FFmpeg protocol profiles, encrypted own SRT, RTMP/RTMPS, independent decode and retained safe receipts | Repeatable 8-case generated suite in `scripts/check-interop-matrix.py` ([interop.md](interop.md)); manual OBS/device runs separate |
+| LQ4 | Establish the performance scorecard | Frozen baseline workloads, complete-path attribution and automated regression comparison, plus physical sustained receipts | Paired FFmpeg 8.1 scorecard in [ffmpeg-remux-scorecard-2026-12-21.md](ffmpeg-remux-scorecard-2026-12-21.md); physical phone sustained receipts open |
+| LQ5 | Qualify packages as products | Fresh external package installs, supported platform/toolchain matrix, notices, symbols, tagged versions and migration guidance | Standalone kits (`bitstream-kit` v0.1.0, `fmp4-kit` v0.3.0, `mpegts-kit` v0.1.1) tagged + GitHub Actions `dry-run` checked; workspace `check-crate-packages.py` passes for 4 libs (crates.io owner init + `sapflow` WHIP crates open) |
+| LQ6 | Decide the OBS adapter | Written choice of standard interoperability, service integration or custom output; named benefit, API shape, lifecycle and distribution assessment | Open (requires maintainer product decision) |
+| LQ7 | Prove reuse beyond the phone UI | A second independently built real consumer using the public library interface, with no copied session/transport engine | Headless external binary in `examples/standalone-remux-consumer/` verified in CI (`RuleCheck` + `framemd5` when FFmpeg present) |
+| LQ8 | Review further production tools | Scoped decisions for scenes, mixing, transitions, remote production and desktop UI, with costs and acceptance criteria | Open (requires creator workflow and product decision) |
 
 The immediate delivery priority stays reliable iOS/Android broadcasting,
 recording, current-attempt origin observation and a complete V4V show. Track

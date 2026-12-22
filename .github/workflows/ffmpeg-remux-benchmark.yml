@@ -73,9 +73,9 @@ jobs:
           echo "BENCH_FFPROBE=$dir/bin/ffprobe" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
-          cargo build --offline --locked --release -p sapflow
-          cargo build --offline --locked --release -p sapflow-hls --example remux-hotpath-bench
-          cargo build --offline --locked --release -p sapflow-client --example mpegts-mux-bench
+          cargo build --locked --release -p sapflow
+          cargo build --locked --release -p sapflow-hls --example remux-hotpath-bench
+          cargo build --locked --release -p sapflow-client --example mpegts-mux-bench
       - name: Run paired benchmark with Linux allocation counters
         run: |
           ulimit -n 16384 || true

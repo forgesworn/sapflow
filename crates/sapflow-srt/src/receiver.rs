@@ -109,7 +109,7 @@ pub struct Settings {
     pub max_payload: usize,
     /// The negotiated MTU, IP and UDP headers included. A NAK is split so
     /// each datagram fits it, with room for IPv6 (see
-    /// [`nak_list_budget`]); values outside 576 to 1500 are clamped.
+    /// `nak_list_budget`); values outside 576 to 1500 are clamped.
     pub mtu: u32,
     /// The caller set the retransmission flag (`REXMITFLG`) in its
     /// handshake, so its retransmissions can be told from originals. The

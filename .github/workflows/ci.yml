@@ -186,9 +186,14 @@ jobs:
           python3 -B tests/test_qualify_srt_gap.py
           python3 -B tests/test_compare_srt_ingest.py
           python3 -B tests/test_qualify_library_bench.py
+          python3 -B tests/test_qualify_retained_media.py
           python3 -B tests/test_srt_loss_results.py
           python3 -B tests/test_smoke_media.py
           python3 -B scripts/caddy-listeners.test.py
+      - name: Standalone public-API consumer check (LQ7)
+        run: |
+          cargo run --locked --manifest-path examples/standalone-remux-consumer/Cargo.toml --target-dir target -- --self-test
+          cargo test --locked --manifest-path examples/standalone-remux-consumer/Cargo.toml --target-dir target
       - name: Native package output regressions
         run: node --test scripts/native-build-options.test.mjs
       - name: Native authentication source and packaging regressions
