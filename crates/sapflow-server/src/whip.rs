@@ -524,7 +524,7 @@ impl Feed {
         self.push(media(event))
     }
 
-    /// As [`Feed::offer`], with the audio timeline's counters as the event
+    /// As `Feed::offer`, with the audio timeline's counters as the event
     /// was taken, for the break diagnostic.
     pub(crate) fn offer_with(
         &mut self,

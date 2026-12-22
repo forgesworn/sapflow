@@ -1,0 +1,11 @@
+[package]
+name = "standalone-remux-consumer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+license = "MIT"
+
+[dependencies]
+sapflow-core = { path = "../../crates/sapflow-core" }
+sapflow-hls = { path = "../../crates/sapflow-hls" }

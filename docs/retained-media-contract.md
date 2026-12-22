@@ -499,3 +499,25 @@ generated low-bitrate clip for the soak and load cases, one generated
 high-bitrate clip for the deadline and memory checks. This completes the matched nominal and adverse
 measurements left open above, on Linux, but not task 2.1's wired audience
 qualification or the production decision.
+
+## Linux cgroup and multi-codec qualification, 22 December 2026
+
+Source: post-M5 (`feat/origin-library-gates` off `9fb50fc`) inside a
+`sapflow-m1-linux:local` Linux Arm64 container bounded by `--memory 384m`
+(`402,653,184` bytes) and `--cpus 2`, running
+`scripts/qualify-retained-media.py` against generated FFmpeg `n8.1.3-27`
+fixtures (`sapflow` binary SHA-256 `3828872e`, `sapflow-bench` SHA-256
+`a19ee44f`). Temporary build and media directories were deleted after
+recording these scalar results.
+
+| Check | Setup | Observed result |
+| --- | --- | --- |
+| Cgroup budget reduction (`cgroup`) | Unset fragment/retained limits in 384 MiB cgroup, then 1 MiB cap + 6 Mbit/s stream | Startup resolved `fragment_source=cgroup-reduced` (`241,591,911` B) and `retained_source=cgroup-reduced` (`60,397,977` B, combined `301,989,888` B <= 75% `safe_max_bytes`); 1 MiB run refused cleanly with zero OOM kill |
+| Live trickling `body-deadline` (`trickle`) | `SAPFLOW_HTTP_BODY_TIMEOUT=5`, `7,396,392` B segment, client trickle-reading 8 KiB per `0.45` s (`SO_RCVBUF=32768`) | Server logged `"closed a slow viewer's response"` with `reason="body-deadline"`; connection closed after `2,621,283` kernel-accepted bytes in `149.135` s drain with exact byte-for-byte prefix |
+| Presentation limit and recovery (`residency`) | `SAPFLOW_MAX_PRESENTATIONS=4`, `SAPFLOW_RECONNECT_GRACE=18`, 4 held RTMP paths + 5th path | 5th path refused (`rc=255`, `PresentationLimit`) without creating a recording file; after path 1 grace expiry (HTTP 404), fresh 5th path succeeded and decoded `217` frames via `framemd5` |
+| Multi-codec nominal load (`load`) | 4 live publishers (SRT H.264+AAC, RTMP H.264+AAC, Enhanced RTMP HEVC+AAC, SRT H.264+Opus), 32 `sapflow-bench` viewers (8/path, 12 s) | `1,152` requests per path (`4,608` total), `0` errors, playlist p99 `0.8` to `2.3` ms, segment p99 `0.4` to `2.3` ms, part fan-out p95 `0.9` to `2.7` ms, peak RSS `20.43` MiB, `114` max FDs |
+| Multi-codec adverse load (`load`) | Same 4 publishers + 8 slow viewers (2/path at `16,384` B/s) + 24 fast viewers (6/path, 12 s) | `864` fast requests per path (`3,456` total), `0` normal errors, fast playlist p99 `0.5` to `1.0` ms, segment p99 `0.8` to `2.3` ms, part fan-out p95 `0.6` to `2.3` ms, peak RSS `31.33` MiB, `18` FDs after drain; all 4 `.mp4` recordings passed `framemd5` (`2,505` to `2,641` frames) |
+
+Limits: single-host Linux Arm64 loopback container without Caddy or HTTP/2,
+finite `12 s` load windows and 32 concurrent viewers; wired 250/750 Caddy
+capacity (task 2.1) and a real V4V show (task 2.5) remain separate gates.

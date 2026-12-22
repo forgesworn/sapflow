@@ -208,7 +208,7 @@ pub fn feed(publication: &mut Publication, data: &[u8]) -> Result<(), String> {
     feed_payload(publication, data, false)
 }
 
-/// [`feed`], first resetting TS assembly when the transport gave up on data
+/// As `feed`, first resetting TS assembly when the transport gave up on data
 /// just before this payload (`after_loss`): continuity counters miss gaps of
 /// a multiple of 16 packets on a PID.
 pub fn feed_payload(

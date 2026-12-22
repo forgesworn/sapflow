@@ -921,9 +921,30 @@ What it shows:
   follows from the design; why audio also drops by a third is not yet
   checked.
 
-Limits as in the sections above, and: one sender (libsrt 1.5.7); the run
+Retention limit rules as above, and: one sender (libsrt 1.5.7); the run
 predates the SRT drop signal work (PR #45), which withholds video
 after every given-up packet and may lower `own`'s delivery at 200 ms
 further; the delivered figures compare different things wherever the decode
 messages differ; the first ten minutes of the AES-128 run were at a high
 but falling load.
+
+## Multi-codec and encryption matrix (`scripts/check-interop-matrix.py`, 2026-12-22)
+
+Repeatable generated FFmpeg `8.0.1` interoperability run on `sapflow` release
+build `d4577a2f` (`feat/origin-library-gates` off `9fb50fc`, loopback macOS Arm64,
+`srt-live-transmit` for SRT feeds). Both live LL-HLS playlists/parts and
+recorded `.mp4` files passed `ffmpeg -v error -xerror -f framemd5` in every case.
+
+| Case | Protocol | `CODECS` | Extra check | HLS `framemd5` frames | Recording `framemd5` frames |
+| --- | --- | --- | --- | ---: | ---: |
+| `srt-h264-aac` | SRT | `avc1.`, `mp4a.40.2` | n/a | 380 | 462 |
+| `srt-hevc-aac` | SRT | `hvc1.`, `mp4a.40.2` | n/a | 380 | 462 |
+| `srt-h264-opus` | SRT | `avc1.`, `Opus` | n/a | 398 | 479 |
+| `srt-aes128` | SRT AES-128-CTR | `avc1.`, `mp4a.40.2` | wrong secret refused | 380 | 462 |
+| `srt-aes256` | SRT AES-256-CTR | `avc1.`, `mp4a.40.2` | wrong secret refused | 380 | 462 |
+| `rtmp-h264-aac-reconnect` | RTMP | `avc1.`, `mp4a.40.2` | `#EXT-X-DISCONTINUITY` preserved | 463 | 463 |
+| `ertmp-hevc-aac` | Enhanced RTMP | `hvc1.`, `mp4a.40.2` | FourCC `hvc1` | 308 | 463 |
+| `ertmp-av1-opus` | Enhanced RTMP | `av01.`, `Opus` | FourCC `av01` + `Opus` | 319 | 480 |
+
+Manual OBS Studio GUI checks for Enhanced RTMP/SRT and physical Apple/browser
+player checks remain separate operator and hardware gates beyond this script.

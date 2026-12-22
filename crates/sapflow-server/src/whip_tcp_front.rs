@@ -24,7 +24,7 @@
 //! The outcome does not depend on how the stream is cut into pushes, as
 //! long as no push is longer than the decoder's room
 //! ([`Framing::max_buffered`] less one partial frame); the `whip_tcp_front`
-//! fuzz target checks that, and [`check`] is its body. Nothing here holds
+//! fuzz target checks that, and `check` is its body. Nothing here holds
 //! more than one header (at most 536 bytes, plus the push that completed
 //! it) and the decoder's bound.
 

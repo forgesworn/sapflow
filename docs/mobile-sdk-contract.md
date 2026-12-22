@@ -42,12 +42,29 @@ x86_64 libraries in this package still need separate execution testing.
 Physical phones, capture devices, signing and distribution require separate
 qualification.
 
-## Native encoded input
+## Compatibility, versioning and toolchain matrix
+
+- **Toolchain floor:** Rust `1.94` or later (verified on `1.94.1`), edition
+  `2024`, lock-pinned dependencies (`Cargo.lock`).
+- **Apple native targets:** `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
+  `aarch64-apple-darwin`, Xcode + Swift package wrapper under `mobile/ios/`.
+- **Android native targets:** `aarch64-linux-android` (primary qualified ABI),
+  plus `x86_64-linux-android` archive builds, JDK 21, Kotlin `2.2.20`, Android
+  NDK `27.1.12297006`, 16 KiB ELF page alignment.
+- **API stability (`0.x` pre-1.0 policy):** Public `sapflow-*` crates remain in
+  `0.x` while mobile and server adapters stabilise. Patch bumps preserve C ABI
+  and documented Rust entry points; minor bumps document breaking field or
+  variant transitions in [unreleased notes](releases/unreleased.md). `unsafe` is
+  confined to `sapflow-ffi/src/capi.rs` and `sapflow-signet-ffi/src/capi.rs`.
+- **Ownership, threads and cancellation:** `capi.rs` copies borrowed foreign
+  buffers synchronously under bounded input/output caps before returning; callers
+  drive all sockets, clocks and timers on platform threads and cancel sessions
+  explicitly via opaque `Generation` tokens rather than background detached tasks.
 
 `media::H264Config::new(sps, pps)` accepts a single bounded raw SPS/PPS pair,
-including NAL headers and without Annex B start codes. It uses the existing
-pinned `h264-reader = "=0.9.0"` syntax readers to validate the SPS and its matching
-PPS. Do not pass an AVCDecoderConfigurationRecord. Configuration-record import
+including NAL headers and without Annex B start codes. It uses the embedded
+ForgeSworn `bitstream-kit` H.264 parser (`bitstream_kit::h264`, zero runtime
+dependencies) to validate the SPS and its matching PPS. Do not pass an AVCDecoderConfigurationRecord. Configuration-record import
 belongs to a separately validated native adapter. Four-byte big-endian AVCC
 length prefixes are the only encoded video framing supported initially.
 

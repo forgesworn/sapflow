@@ -877,7 +877,7 @@ struct Checked {
     encryption: Encryption,
 }
 
-/// [`accept_pending`]'s first part: the key check and the replay guard, up
+/// First part of `accept_pending`: the key check and the replay guard, up
 /// to remembering the caller's key material; `None` when it was refused or
 /// is gone. With a store, write it ([`crate::srt_replay::persist`]) before
 /// [`claim_checked`].
@@ -986,7 +986,7 @@ fn check_pending(
     })
 }
 
-/// [`accept_pending`]'s second part: claims the path and accepts the caller,
+/// Second part of `accept_pending`: claims the path and accepts the caller,
 /// with no await in between, if it is still waiting.
 fn claim_checked(
     app: &Arc<App>,

@@ -772,3 +772,25 @@ Notes for the release after 0.2.0-rc.1.
   copied from a waiting caller (`Listener::pending_key_material`), so an
   application can check it away from the listener before reserving
   anything; `check_key` now calls it.
+
+## Live remux engine M3 to M5 and packaging readiness
+
+- **Zero third-party parser or container crates in normal runtime builds:**
+  `sapflow-hls` and `sapflow-client` embed `forgesworn/mpegts-kit`,
+  `forgesworn/bitstream-kit` (`v0.1.0`) and `forgesworn/fmp4-kit` (`v0.3.0`,
+  `sapflow-hls`), removing `mpeg2ts`, `h264-reader` and `adts-reader` from all
+  normal dependency trees (`THIRD_PARTY_LICENSES.txt` reduced accordingly).
+- **`sapflow-hls` and `sapflow-rtmp` modern codecs:** `VideoConfig` expands from
+  AVC-only parameters to `VideoConfig::{H264, Hevc, Av1}` (`HevcConfig`,
+  `Av1Config`) alongside `AudioConfig::{Aac, Opus}`. `sapflow-rtmp` advertises
+  Enhanced RTMP `fourCcList` (`avc1`, `hvc1`, `av01`, `mp4a`, `Opus`) when
+  clients signal Enhanced RTMP capability and exposes
+  `Publisher::send_ex_{video,audio}{_config_at,}`.
+- **Crate packaging check (`scripts/check-crate-packages.py`):**
+  `sapflow-core`, `sapflow-srt`, `sapflow-hls` and `sapflow-rtmp` pass
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, `cargo package --list` and
+  `cargo publish --locked --dry-run`. Publishing the `sapflow` server crate from
+  crates.io remains blocked until its WHIP crates (`sapflow-dtls`,
+  `sapflow-rtp`, `sapflow-whip`) complete W4 review and publish cleanly. Note
+  also that `sapflow-srt`'s planned `0.2.0` API transition (`Stats::reordered`,
+  `Stats::nak_held`, `Stats::max_reorder_wait`, `Settings::mtu`) precedes `1.0`.
