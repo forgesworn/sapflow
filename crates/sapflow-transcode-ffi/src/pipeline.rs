@@ -2,7 +2,7 @@
 //! encode. It holds the rules that span several frames and leaves the hardware
 //! to a [`Backend`], so those rules can be tested without any.
 
-use crate::reorder::{DecodedFrame, ReorderQueue};
+use crate::reorder::{DecodedFrame, Released, ReorderQueue};
 use crate::{SessionTelemetry, TranscodeError, TranscodedSample};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,14 @@ const ENCODER_WAIT: Duration = Duration::from_secs(5);
 
 /// The step between two timelines on the encoders' clock.
 const TIMELINE_GAP_TICKS: i64 = 90_000 / 30;
+
+/// The longest step between two pictures on the encoders' clock. At a minute each
+/// it has room for over a trillion pictures.
+const MAX_CLOCK_STEP: i64 = 90_000 * 60;
+
+/// The furthest a presentation time can be from zero: 198 years, enough for clocks
+/// that count from 1900. A time beyond that is corrupt or missing.
+const MAX_PTS: u64 = 1 << 49;
 
 /// A decoded picture on its way to the encoders.
 #[derive(Debug, Clone, Copy)]
@@ -56,8 +64,8 @@ pub(crate) trait Backend {
     fn telemetry(&self) -> SessionTelemetry;
 }
 
-/// Keeps the encoders' times rising when the source starts again from an earlier
-/// time, which VideoToolbox does not allow within a session.
+/// Keeps the encoders' times rising, which VideoToolbox needs for a whole session,
+/// when the source's own times start again or leap ahead.
 #[derive(Debug, Default)]
 struct EncoderClock {
     offset: i64,
@@ -65,20 +73,17 @@ struct EncoderClock {
 }
 
 impl EncoderClock {
-    /// The offset for the next picture. It changes only when a timeline starts.
+    /// The offset for the next picture. It changes only when the times start again
+    /// or leap ahead.
     fn offset_for(&mut self, pts: i64) -> i64 {
-        let rises = |at: &i64| self.newest.is_none_or(|newest| *at > newest);
-        let at = pts.checked_add(self.offset).filter(rises).or_else(|| {
-            let at = self.newest?.checked_add(TIMELINE_GAP_TICKS)?;
-            self.offset = at.checked_sub(pts)?;
-            Some(at)
-        });
-        // `MAX_PTS` allows over 16,000 restarts, each a century or two long, before
-        // this can overflow. Starting again is then better than a panic.
-        self.newest = Some(at.unwrap_or_else(|| {
-            self.offset = 0;
-            pts
-        }));
+        let mut at = pts + self.offset;
+        if let Some(newest) = self.newest
+            && !(1..=MAX_CLOCK_STEP).contains(&(at - newest))
+        {
+            at = newest + TIMELINE_GAP_TICKS;
+            self.offset = at - pts;
+        }
+        self.newest = Some(at);
         self.offset
     }
 }
@@ -128,9 +133,12 @@ impl<B: Backend> Pipeline<B> {
         force_keyframe: bool,
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         let deadline = Some(Instant::now() + ENCODER_WAIT);
+        // A frame with an impossible time is only decoded. Its times must not end the
+        // timeline or release the frames being held.
+        let has_time = pts_90khz.unsigned_abs() <= MAX_PTS;
         // A failure here must not cost the new timeline its first frame, so it is
         // returned only after that frame has been queued.
-        let restarted = if self.reorder.restarts_at(pts_90khz, dts_90khz) {
+        let restarted = if has_time && self.reorder.restarts_at(pts_90khz, dts_90khz) {
             self.finish(deadline).map(|done| self.finished.extend(done))
         } else {
             Ok(())
@@ -150,7 +158,14 @@ impl<B: Backend> Pipeline<B> {
                 force_keyframe,
             });
 
-        let released = self.reorder.accept(decoded, dts_90khz);
+        let released = if has_time {
+            self.reorder.accept(decoded, dts_90khz)
+        } else {
+            Released {
+                late: decoded,
+                ..Released::default()
+            }
+        };
         if let Some(late) = released.late {
             self.backend.discard(late.token);
             self.frames_dropped_late += 1;
@@ -223,7 +238,6 @@ impl<B: Backend> Pipeline<B> {
 mod tests {
     use super::*;
     use crate::CodecKind;
-    use crate::reorder::MAX_PTS;
     use std::collections::BTreeSet;
 
     /// Encodes each picture at once. A payload of `b"bad"` fails to decode and
@@ -373,31 +387,37 @@ mod tests {
         assert_eq!(clock.offset_for(3_000), 903_000 + TIMELINE_GAP_TICKS);
         assert_eq!(clock.offset_for(-9_000_000), 9_000_000 + 909_000 + 3_000);
 
-        // The largest times a picture can have, over and over.
-        let mut clock = EncoderClock::default();
-        let mut newest = i64::MIN;
+        // The furthest times a picture can have, over and over.
         let furthest = MAX_PTS as i64;
-        for pts in [furthest, -furthest, 0].repeat(1_000) {
-            let at = pts + clock.offset_for(pts);
+        let mut clock = EncoderClock::default();
+        let mut newest = None;
+        for pts in [furthest, -furthest, 0].repeat(20_000) {
+            let at = Some(pts + clock.offset_for(pts));
             assert!(at > newest);
             newest = at;
-        }
-        // Past any time a picture can have, it still does not panic.
-        for pts in [i64::MAX, i64::MIN, 0, i64::MAX] {
-            clock.offset_for(pts);
         }
     }
 
     #[test]
     fn an_impossible_time_costs_only_its_own_frame() {
-        // The fake backend fails if the encoders' clock ever goes back.
-        for corrupt in [i64::MAX, i64::MIN, MAX_PTS as i64 + 1] {
+        let furthest = MAX_PTS as i64;
+        for corrupt in [i64::MAX, i64::MIN, furthest + 1, -furthest - 1] {
+            for force in [false, true] {
+                // It arrives while a frame is held, before the two shown ahead of it.
+                let mut p = Pipeline::new(Fake::default());
+                assert_eq!(send(&mut p, 3_000, 0, false), []);
+                assert_eq!(send(&mut p, 12_000, 3_000, false), [(3_000, false)]);
+                assert_eq!(send(&mut p, corrupt, corrupt, force), []);
+                assert_eq!(send(&mut p, 6_000, 6_000, false), [(6_000, force)]);
+                assert_eq!(send(&mut p, 9_000, 9_000, false), [(9_000, false)]);
+                assert_eq!(send(&mut p, 15_000, 12_000, false), [(12_000, false)]);
+                assert_eq!(p.telemetry().frames_dropped_late, 1);
+                assert_eq!(p.backend.kept.len(), 1);
+            }
+        }
+        for possible in [furthest, -furthest] {
             let mut p = Pipeline::new(Fake::default());
-            assert_eq!(send(&mut p, 900_000, 900_000, false), [(900_000, false)]);
-            assert_eq!(send(&mut p, corrupt, corrupt, true), []);
-            assert_eq!(send(&mut p, 903_000, 903_000, false), [(903_000, true)]);
-            assert_eq!(send(&mut p, 906_000, 906_000, false), [(906_000, false)]);
-            assert_eq!(p.telemetry().frames_dropped_late, 1);
+            assert_eq!(send(&mut p, possible, possible, false), [(possible, false)]);
         }
     }
 

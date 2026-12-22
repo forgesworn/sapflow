@@ -61,6 +61,7 @@ typedef struct SapflowTranscodeTelemetry {
     uint64_t frames_encoded;
     uint64_t backend_calls;
     uint64_t gpu_surface_transfers;
+    uint64_t frames_dropped_late;
     bool hardware_accelerated;
     bool zero_copy_surface;
     bool metal_compatible_surfaces;
@@ -85,6 +86,7 @@ typedef struct SapflowTranscodeBatch {
 
 SapflowTranscodeCapabilities sapflow_transcode_probe(void);
 
+// `out_handle` is overwritten, and is null after a failure.
 SapflowTranscodeStatus sapflow_transcode_session_create(
     uint8_t source_codec,
     const uint8_t *source_config_ptr,
@@ -102,9 +104,10 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
 // timeline. This call then finishes every earlier frame, and the first frame of
 // the new timeline to be shown is a keyframe.
 //
-// Any other frame that has missed its place is left out of every rendition, and
-// the call still succeeds. So is one whose presentation time is more than a minute
-// ahead of the frames around it, or over a century from zero.
+// Any other frame that has missed its place is left out of every rendition. So is
+// one whose presentation time is more than a minute ahead of the frames around it,
+// or over 198 years from zero. The call still succeeds, and `frames_dropped_late`
+// counts them.
 //
 // With `force_keyframe` this frame is a keyframe in every rendition. If it cannot
 // be encoded, the next frame that is encoded takes the keyframe over.

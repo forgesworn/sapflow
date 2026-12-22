@@ -62,6 +62,7 @@ pub struct SapflowTranscodeTelemetry {
     pub frames_encoded: u64,
     pub backend_calls: u64,
     pub gpu_surface_transfers: u64,
+    pub frames_dropped_late: u64,
     pub hardware_accelerated: bool,
     pub zero_copy_surface: bool,
     pub metal_compatible_surfaces: bool,
@@ -212,7 +213,14 @@ pub extern "C" fn sapflow_transcode_session_create(
     out_handle: *mut *mut c_void,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if out_handle.is_null() || source_config_ptr.is_null() || renditions_ptr.is_null() {
+        if out_handle.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        // Safety: non-null, and the caller owns a pointer there.
+        unsafe {
+            out_handle.write(ptr::null_mut());
+        }
+        if source_config_ptr.is_null() || renditions_ptr.is_null() {
             return Err(TranscodeError::NullPointer);
         }
         if source_config_len == 0 || source_config_len > MAX_CONFIG_BYTES {
@@ -282,20 +290,25 @@ pub extern "C" fn sapflow_transcode_session_submit(
 ) -> SapflowTranscodeStatus {
     guard(|| {
         empty_batch(out_batch)?;
-        if handle.is_null() || frame_ptr.is_null() {
+        if handle.is_null() {
             return Err(TranscodeError::NullPointer);
         }
         // Safety: handle owned by caller until `sapflow_transcode_session_free`.
         let session = unsafe { &mut *(handle as *mut TranscodeSession) };
-        if frame_len == 0 || frame_len > MAX_FRAME_BYTES {
+        let refused = if frame_ptr.is_null() {
+            Some(TranscodeError::NullPointer)
+        } else if frame_len == 0 {
+            Some(TranscodeError::EmptyFrame)
+        } else if frame_len > MAX_FRAME_BYTES {
+            Some(TranscodeError::FrameTooLarge)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
             if force_keyframe {
                 session.pipeline.owe_keyframe();
             }
-            return Err(if frame_len == 0 {
-                TranscodeError::EmptyFrame
-            } else {
-                TranscodeError::FrameTooLarge
-            });
+            return Err(refused);
         }
         let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
         let out = session.submit_frame(frame, pts_90khz, dts_90khz, force_keyframe)?;
@@ -346,6 +359,7 @@ pub extern "C" fn sapflow_transcode_session_telemetry(
                 frames_encoded: t.frames_encoded,
                 backend_calls: t.backend_calls,
                 gpu_surface_transfers: t.gpu_surface_transfers,
+                frames_dropped_late: t.frames_dropped_late,
                 hardware_accelerated: t.hardware_accelerated,
                 zero_copy_surface: t.zero_copy_surface,
                 metal_compatible_surfaces: t.metal_compatible_surfaces,
@@ -812,12 +826,46 @@ mod tests {
         }
     }
 
+    /// What a caller has left after freeing an earlier batch.
+    fn freed_batch() -> SapflowTranscodeBatch {
+        SapflowTranscodeBatch {
+            packets_ptr: ptr::dangling_mut(),
+            packets_len: 1,
+        }
+    }
+
+    #[test]
+    fn a_missing_session_empties_the_batch() {
+        let frame = [0u8; 4];
+        let submit = |batch: &mut SapflowTranscodeBatch| {
+            let none = ptr::null_mut();
+            sapflow_transcode_session_submit(none, frame.as_ptr(), 4, 0, 0, false, batch)
+        };
+        let flush = |batch: &mut SapflowTranscodeBatch| {
+            sapflow_transcode_session_flush(ptr::null_mut(), batch)
+        };
+        for call in [&submit as &dyn Fn(&mut _) -> _, &flush] {
+            let mut batch = freed_batch();
+            assert_eq!(call(&mut batch), SapflowTranscodeStatus::NullPointer);
+            assert!(batch.packets_ptr.is_null() && batch.packets_len == 0);
+        }
+    }
+
     #[test]
     fn macos_a_refused_frame_empties_the_batch_and_passes_on_its_keyframe() {
         if !has_hardware() {
             return;
         }
-        for len in [0, MAX_FRAME_BYTES + 1] {
+        let frame = [0u8; 4];
+        for (frame_ptr, len, refusal) in [
+            (ptr::null(), 0, SapflowTranscodeStatus::NullPointer),
+            (frame.as_ptr(), 0, SapflowTranscodeStatus::FrameTooLarge),
+            (
+                frame.as_ptr(),
+                MAX_FRAME_BYTES + 1,
+                SapflowTranscodeStatus::FrameTooLarge,
+            ),
+        ] {
             let mut handle = ptr::null_mut();
             let opened = sapflow_transcode_session_create(
                 CodecKind::H264.to_wire(),
@@ -831,22 +879,11 @@ mod tests {
             // Safety: the call above returned a live session, which is freed below.
             let session = || unsafe { &*handle.cast::<TranscodeSession>() };
             for force in [false, true] {
-                // What a caller has left after freeing an earlier batch.
-                let mut batch = SapflowTranscodeBatch {
-                    packets_ptr: ptr::dangling_mut(),
-                    packets_len: 1,
-                };
-                let frame = [0u8; 4];
+                let mut batch = freed_batch();
                 let status = sapflow_transcode_session_submit(
-                    handle,
-                    frame.as_ptr(),
-                    len,
-                    0,
-                    0,
-                    force,
-                    &mut batch,
+                    handle, frame_ptr, len, 0, 0, force, &mut batch,
                 );
-                assert_eq!(status, SapflowTranscodeStatus::FrameTooLarge);
+                assert_eq!(status, refusal);
                 assert!(batch.packets_ptr.is_null() && batch.packets_len == 0);
                 assert_eq!(session().pipeline.owes_keyframe(), force);
             }

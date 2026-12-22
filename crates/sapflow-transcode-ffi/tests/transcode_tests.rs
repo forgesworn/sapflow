@@ -169,7 +169,7 @@ fn replays_committed_transcode_config_fuzz_seeds() {
 
 #[test]
 fn capi_checks_null_pointers_and_bounds() {
-    let mut handle = ptr::null_mut();
+    let mut handle = ptr::dangling_mut();
     assert_eq!(
         sapflow_transcode_session_create(
             CodecKind::H264.to_wire(),
@@ -181,6 +181,7 @@ fn capi_checks_null_pointers_and_bounds() {
         ),
         SapflowTranscodeStatus::NullPointer
     );
+    assert!(handle.is_null(), "a failure leaves no session to free");
 
     let r = SapflowTranscodeRendition {
         id: 0,

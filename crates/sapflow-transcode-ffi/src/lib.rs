@@ -184,7 +184,7 @@ pub struct SessionTelemetry {
     /// True when those `IOSurface` allocations carry `Metal` compatibility flags.
     pub metal_compatible_surfaces: bool,
     /// Decoded frames left out of every rendition because their presentation
-    /// time had passed, repeated a held frame's, or was too far ahead to be right.
+    /// time had passed, repeated a held frame's, or could not be right.
     pub frames_dropped_late: u64,
 }
 
@@ -283,7 +283,7 @@ impl TranscodeSession {
     /// timeline. This call then finishes every frame before it, and the first frame
     /// of the new timeline to be shown is a keyframe. Any other frame that has
     /// missed its place, or whose presentation time is more than a minute ahead of
-    /// the frames around it or over a century from zero, is left out of every
+    /// the frames around it or over 198 years from zero, is left out of every
     /// rendition and counted in [`SessionTelemetry::frames_dropped_late`].
     ///
     /// With `force_keyframe` this frame is a keyframe in every rendition. If it
