@@ -1016,6 +1016,9 @@ fn write_fmp4_read_fuzz_seeds() {
 
 #[test]
 fn ffmpeg_hevc_and_av1_fmp4_parity_and_framemd5_decode() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
     for (codec_name, extra_args) in [
         (
             "hvc1",
@@ -1041,7 +1044,7 @@ fn ffmpeg_hevc_and_av1_fmp4_parity_and_framemd5_decode() {
         ),
         ("av01", vec!["-c:v", "libsvtav1", "-preset", "12"]),
     ] {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(&ffmpeg);
         cmd.args([
             "-hide_banner",
             "-v",
@@ -1183,7 +1186,7 @@ fn ffmpeg_hevc_and_av1_fmp4_parity_and_framemd5_decode() {
             std::process::id()
         ));
         fs::write(&dir, &combined).expect("write temp mp4");
-        let check = Command::new("ffmpeg")
+        let check = Command::new(&ffmpeg)
             .args([
                 "-nostdin",
                 "-v",

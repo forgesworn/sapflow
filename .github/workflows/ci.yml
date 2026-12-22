@@ -205,9 +205,13 @@ jobs:
           python3 -B tests/test_ios_simulator_report.py
 
   fuzz:
-    name: Fuzz regressions and 60 s per target
+    name: Fuzz regressions and 60 s per target (shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,18 +222,26 @@ jobs:
         with:
           workspaces: fuzz
           cache-bin: "true"
+          shared-key: fuzz-shard-${{ matrix.shard }}
       - name: Install cargo-fuzz
         run: command -v cargo-fuzz >/dev/null || cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Replay regressions, then fuzz each target
+      - name: Replay regressions, then fuzz each target in shard
         working-directory: fuzz
         env:
           # The pinned toolchain is stable; fuzzing needs nightly features.
           RUSTC_BOOTSTRAP: "1"
+          FUZZ_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
-          for target in $(cargo fuzz list); do
+          i=0
+          for target in $(cargo fuzz list | sort); do
+            shard=$(( (i % 3) + 1 ))
+            i=$((i + 1))
+            if [ "$shard" != "$FUZZ_SHARD" ]; then
+              continue
+            fi
             echo "::group::$target"
             reg="regressions/$target"
             mkdir -p "$scratch/$target"
@@ -246,18 +258,20 @@ jobs:
             cargo fuzz run -O -a "$target" "$scratch/$target" -- -max_total_time=60 -max_len=65536
             echo "::endgroup::"
           done
-          # dtls_server again with the experimental hello-verify feature,
-          # where mode bit 0 turns the cookie exchange on.
-          echo "::group::dtls_server (hello-verify)"
-          mkdir -p "$scratch/dtls_server-hello-verify"
-          cp seeds/dtls_server/* "$scratch/dtls_server-hello-verify/"
-          cargo fuzz run --features hello-verify -O -a dtls_server "$scratch/dtls_server-hello-verify" -- -max_total_time=60 -max_len=65536
-          echo "::endgroup::"
+          if [ "$FUZZ_SHARD" = "1" ]; then
+            # dtls_server again with the experimental hello-verify feature,
+            # where mode bit 0 turns the cookie exchange on.
+            echo "::group::dtls_server (hello-verify)"
+            mkdir -p "$scratch/dtls_server-hello-verify"
+            cp seeds/dtls_server/* "$scratch/dtls_server-hello-verify/"
+            cargo fuzz run --features hello-verify -O -a dtls_server "$scratch/dtls_server-hello-verify" -- -max_total_time=60 -max_len=65536
+            echo "::endgroup::"
+          fi
       - name: Upload crashes
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes
+          name: fuzz-crashes-shard-${{ matrix.shard }}
           path: fuzz/artifacts
           if-no-files-found: ignore
 
