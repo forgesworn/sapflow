@@ -93,6 +93,9 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
     size_t renditions_len,
     void **out_handle);
 
+// Returns the output samples that are ready, which may belong to earlier frames.
+// Scaling and encoding continue after this returns, so their failures are
+// reported by a later submit or by flush.
 SapflowTranscodeStatus sapflow_transcode_session_submit(
     void *handle,
     const uint8_t *frame_ptr,
