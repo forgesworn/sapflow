@@ -94,13 +94,17 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
     void **out_handle);
 
 // Takes frames in decode order. `dts_90khz` must rise from frame to frame and be
-// no later than `pts_90khz`. Every rendition comes out in presentation order; a
-// decoded frame that cannot be is left out of all of them. A frame is held until
-// `dts_90khz` reaches its presentation time, and no more than 16 are held.
+// no later than `pts_90khz`. Every rendition comes out in presentation order. A
+// frame is held until `dts_90khz` reaches its presentation time, and no more than
+// 16 are held.
 //
 // When the times jump back by more than half a second, the frame starts a new
 // timeline. This call then finishes every earlier frame, and the first frame of
 // the new timeline to be shown is a keyframe.
+//
+// Any other frame that has missed its place is left out of every rendition, and
+// the call still succeeds. So is one whose presentation time is more than a minute
+// ahead of the frames around it, or over a century from zero.
 //
 // With `force_keyframe` this frame is a keyframe in every rendition. If it cannot
 // be encoded, the next frame that is encoded takes the keyframe over.
