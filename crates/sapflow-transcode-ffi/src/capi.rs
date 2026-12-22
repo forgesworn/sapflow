@@ -5,10 +5,10 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::time::Instant;
 
 use crate::ladder::ValidatedSourceConfig;
-use crate::pipeline::Backend;
-use crate::reorder::DecodedFrame;
+use crate::pipeline::{Backend, Picture};
 use crate::{
     BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
     MAX_RENDITIONS, RenditionSpec, SessionTelemetry, TranscodeError, TranscodeSession,
@@ -444,7 +444,9 @@ mod macos_vt {
             ctx_ptr: *mut c_void,
             token: u64,
             pts_90khz: i64,
+            clock_offset: i64,
             force_keyframe: bool,
+            wait_ns: i64,
         ) -> bool;
         fn sapflow_vt_discard(ctx_ptr: *mut c_void, token: u64);
         fn sapflow_vt_collect(
@@ -454,7 +456,7 @@ mod macos_vt {
         ) -> i32;
         fn sapflow_vt_flush(
             ctx_ptr: *mut c_void,
-            bounded: bool,
+            wait_ns: i64,
             out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
             out_packets_len: *mut usize,
         ) -> i32;
@@ -600,6 +602,14 @@ mod macos_vt {
         }
     }
 
+    /// The time left until `deadline`, or a negative number to wait for ever.
+    fn wait_ns(deadline: Option<Instant>) -> i64 {
+        deadline.map_or(-1, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            i64::try_from(left.as_nanos()).unwrap_or(i64::MAX)
+        })
+    }
+
     impl Backend for VtBridgeHandle {
         fn decode(
             &mut self,
@@ -626,8 +636,17 @@ mod macos_vt {
             Ok(has_picture)
         }
 
-        fn encode(&mut self, frame: &DecodedFrame) -> bool {
-            unsafe { sapflow_vt_encode(self.raw, frame.token, frame.pts, frame.force_keyframe) }
+        fn encode(&mut self, picture: Picture, deadline: Option<Instant>) -> bool {
+            unsafe {
+                sapflow_vt_encode(
+                    self.raw,
+                    picture.token,
+                    picture.pts_90khz,
+                    picture.clock_offset,
+                    picture.force_keyframe,
+                    wait_ns(deadline),
+                )
+            }
         }
 
         fn discard(&mut self, token: u64) {
@@ -645,10 +664,14 @@ mod macos_vt {
             Ok(packets)
         }
 
-        fn flush(&mut self, bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        fn flush(
+            &mut self,
+            deadline: Option<Instant>,
+        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
             let mut pkt_ptr = ptr::null_mut();
             let mut pkt_len = 0usize;
-            let rc = unsafe { sapflow_vt_flush(self.raw, bounded, &mut pkt_ptr, &mut pkt_len) };
+            let wait_ns = wait_ns(deadline);
+            let rc = unsafe { sapflow_vt_flush(self.raw, wait_ns, &mut pkt_ptr, &mut pkt_len) };
             let packets = convert_packets(pkt_ptr, pkt_len)?;
             if rc != 0 {
                 return Err(status_err(rc, false));
@@ -709,7 +732,7 @@ impl Backend for VtBridgeHandle {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    fn encode(&mut self, _frame: &DecodedFrame) -> bool {
+    fn encode(&mut self, _picture: Picture, _deadline: Option<Instant>) -> bool {
         false
     }
 
@@ -719,7 +742,10 @@ impl Backend for VtBridgeHandle {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    fn flush(&mut self, _bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
+    fn flush(
+        &mut self,
+        _deadline: Option<Instant>,
+    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
 

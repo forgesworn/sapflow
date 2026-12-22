@@ -30,16 +30,19 @@ Platform boundary targets:
 
 There is intentionally no silent software transcoding fallback: when a host lacks verified hardware acceleration, `TranscodeSession::new` returns `TranscodeError::UnsupportedBackend`.
 
-Decoding finishes before a submit returns; scaling and encoding do not. A submit can therefore return samples from earlier frames, and a scaling or encoding failure is reported by a later submit or by the flush. Freeing a session waits for the work already queued.
+Decoding finishes before a submit returns; scaling and encoding do not. A submit can therefore return samples from earlier frames, and a scaling or encoding failure is reported by a later submit or by the flush. That failure discards the samples that were ready, so samples already on their way may not decode until the next keyframe, which is the next frame encoded. A source frame that does not decode loses none of those samples, but the decoder may refuse the frames after it until the source's next keyframe.
+
+A submit waits about five seconds in all for encoders that have stopped, however many there are. A flush, and freeing a session, wait for the work already queued however long it takes.
 
 ### Frame order
 
 Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source whose two times are equal gains no delay. No more than 16 frames are held.
 
 - **Caller's part:** decode times must rise from frame to frame and be no later than presentation times. fMP4 with negative composition offsets needs its decode times moved earlier first.
-- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, or is too far ahead to be right.
-- **New timelines:** when the times jump back by more than half a second, the session finishes every earlier frame and starts the new timeline with a keyframe. That submit takes as long as a flush, but waits at most five seconds for an encoder that has stopped. A smaller step back counts as a late frame.
-- **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and is encoded as a keyframe.
+- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, or is more than a minute ahead of the frames around it.
+- **New timelines:** when the times jump back by more than half a second, the session finishes every earlier frame, and the first frame shown in the new timeline is a keyframe. A smaller step back counts as a late frame. VideoToolbox requires times that rise for the whole session, so the encoders run on a clock of their own and the output carries the source's times.
+- **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and the first one shown is a keyframe.
+- **Forced keyframes:** a keyframe asked for on a frame that cannot be encoded moves to the next frame that is.
 
 HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own. A session is refused if an HEVC encoder with B-frames will not close its groups.
 

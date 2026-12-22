@@ -250,7 +250,7 @@ mod macos_hw_tests {
     use sapflow_hls::playlist::{self, RuleCheck};
     use sapflow_hls::{EsIngest, MuxerConfig, PartLookup};
     use sapflow_transcode_ffi::{
-        BackendKind, CodecKind, RenditionSpec, TranscodeSession, TranscodedSample,
+        BackendKind, CodecKind, RenditionSpec, TranscodeError, TranscodeSession, TranscodedSample,
         probe_capabilities,
     };
 
@@ -886,6 +886,111 @@ mod macos_hw_tests {
                     let mut pts: Vec<i64> = timeline.iter().map(|s| s.pts_90khz).collect();
                     pts.sort_unstable();
                     assert_eq!(pts, shown_order, "rendition {rendition} order");
+                }
+            }
+            assert_eq!(session.telemetry().frames_dropped_late, 0);
+        });
+    }
+
+    #[test]
+    fn macos_a_corrupt_frame_costs_no_other_samples() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        // The source has keyframes at 0 and 30.
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 40));
+        finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                .expect("create VideoToolbox session");
+            let mut corrupt = vec![0, 0, 0, 64, 0x65];
+            corrupt.resize(4 + 64, 0xff);
+            let mut samples = Vec::new();
+            let mut decoded = Vec::new();
+            for (i, frame) in frames.iter().enumerate() {
+                let data = if i == 12 { &corrupt } else { &frame.data };
+                match session.submit_frame(data, frame.pts_90k, frame.dts_90k, false) {
+                    Ok(ready) => {
+                        samples.extend(ready);
+                        decoded.push(frame.pts_90k);
+                    }
+                    Err(e) => assert_eq!(e, TranscodeError::BackendExecutionFailed),
+                }
+            }
+            samples.extend(session.flush().expect("flush after a corrupt frame"));
+
+            // The decoder may refuse frames until the next keyframe, but not past it.
+            assert!(!decoded.contains(&frames[12].pts_90k));
+            assert!(frames[..12].iter().all(|f| decoded.contains(&f.pts_90k)));
+            assert!(frames[30..].iter().all(|f| decoded.contains(&f.pts_90k)));
+            for rendition in 0..2 {
+                let out: Vec<i64> = samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                assert_eq!(out, decoded, "rendition {rendition}");
+            }
+        });
+    }
+
+    #[test]
+    fn macos_hevc_sessions_continue_when_timestamps_start_again() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 24));
+        finishes(move || {
+            let mut ladder = [
+                rung(0, CodecKind::Hevc, 1280, 720, 2_500_000),
+                rung(1, CodecKind::Hevc, 854, 480, 1_200_000),
+            ];
+            ladder[1].allow_b_frames = true;
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &ladder)
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for timeline in 0..3 {
+                for (i, frame) in frames.iter().enumerate() {
+                    // From the second timeline on, the first frame decoded is shown
+                    // after the next two. The source has no B-frames, so its
+                    // presentation times can be given in any order.
+                    let shown = match (timeline, i % 3) {
+                        (0, _) => i,
+                        (_, 0) => i + 2,
+                        _ => i - 1,
+                    };
+                    samples.extend(
+                        session
+                            .submit_frame(&frame.data, frames[shown].pts_90k, frame.dts_90k, false)
+                            .expect("submit hardware frame"),
+                    );
+                }
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+
+            let shown_order: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
+            for rendition in 0..2 {
+                let out: Vec<_> = samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition)
+                    .collect();
+                assert_eq!(out.len(), frames.len() * 3, "rendition {rendition}");
+                for timeline in out.chunks(frames.len()) {
+                    assert!(timeline[0].keyframe, "rendition {rendition}");
+                    assert_eq!(timeline[0].pts_90khz, shown_order[0]);
+                    let mut pts: Vec<i64> = timeline.iter().map(|s| s.pts_90khz).collect();
+                    pts.sort_unstable();
+                    assert_eq!(pts, shown_order, "rendition {rendition} order");
+                    assert!(
+                        timeline.windows(2).all(|w| w[0].dts_90khz < w[1].dts_90khz),
+                        "rendition {rendition} decode times"
+                    );
+                    assert!(timeline[0].dts_90khz <= timeline[0].pts_90khz);
                 }
             }
             assert_eq!(session.telemetry().frames_dropped_late, 0);

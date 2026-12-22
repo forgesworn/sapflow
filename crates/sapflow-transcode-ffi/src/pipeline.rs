@@ -4,6 +4,25 @@
 
 use crate::reorder::{DecodedFrame, ReorderQueue};
 use crate::{SessionTelemetry, TranscodeError, TranscodedSample};
+use std::time::{Duration, Instant};
+
+/// The most one submit waits for encoders that have stopped taking frames.
+const ENCODER_WAIT: Duration = Duration::from_secs(5);
+
+/// The step between two timelines on the encoders' clock.
+const TIMELINE_GAP_TICKS: i64 = 90_000 / 30;
+
+/// A decoded picture on its way to the encoders.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Nothing else encodes yet.
+pub(crate) struct Picture {
+    pub(crate) token: u64,
+    pub(crate) pts_90khz: i64,
+    /// Added to every time given to the encoders and taken off again from their
+    /// output. See [`EncoderClock`].
+    pub(crate) clock_offset: i64,
+    pub(crate) force_keyframe: bool,
+}
 
 /// The platform's decoder and encoders.
 pub(crate) trait Backend {
@@ -18,8 +37,9 @@ pub(crate) trait Backend {
     ) -> Result<bool, TranscodeError>;
 
     /// Queues a kept picture on every rendition and returns whether all of them
-    /// took it. If not, the next `collect` or `flush` reports a failure.
-    fn encode(&mut self, frame: &DecodedFrame) -> bool;
+    /// took it. If not, the next `collect` or `flush` reports a failure. Without a
+    /// `deadline` it waits for as long as the encoders take.
+    fn encode(&mut self, picture: Picture, deadline: Option<Instant>) -> bool;
 
     /// Releases a kept picture without encoding it.
     fn discard(&mut self, token: u64);
@@ -27,12 +47,40 @@ pub(crate) trait Backend {
     /// Takes the samples that are ready.
     fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError>;
 
-    /// Finishes every queued picture and takes the samples. With `bounded`, an
-    /// encoder that has stopped is reported as a failure instead of waited for.
-    fn flush(&mut self, bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError>;
+    /// Finishes every queued picture and takes the samples. An encoder that is not
+    /// done by the `deadline` is reported as a failure.
+    fn flush(&mut self, deadline: Option<Instant>)
+    -> Result<Vec<TranscodedSample>, TranscodeError>;
 
     /// Reads the hardware counters.
     fn telemetry(&self) -> SessionTelemetry;
+}
+
+/// Keeps the encoders' times rising when the source starts again from an earlier
+/// time, which VideoToolbox does not allow within a session.
+#[derive(Debug, Default)]
+struct EncoderClock {
+    offset: i64,
+    newest: Option<i64>,
+}
+
+impl EncoderClock {
+    /// The offset for the next picture. It changes only when a timeline starts.
+    fn offset_for(&mut self, pts: i64) -> i64 {
+        let rises = |at: &i64| self.newest.is_none_or(|newest| *at > newest);
+        let at = pts.checked_add(self.offset).filter(rises).or_else(|| {
+            let at = self.newest?.checked_add(TIMELINE_GAP_TICKS)?;
+            self.offset = at.checked_sub(pts)?;
+            Some(at)
+        });
+        // Only corrupt times can use the clock up. Starting it again is then better
+        // than losing the session.
+        self.newest = Some(at.unwrap_or_else(|| {
+            self.offset = 0;
+            pts
+        }));
+        self.offset
+    }
 }
 
 /// Runs frames through a [`Backend`] in presentation order.
@@ -41,8 +89,9 @@ pub(crate) struct Pipeline<B> {
     backend: B,
     reorder: ReorderQueue,
     next_token: u64,
-    /// A keyframe that the next frame to reach the encoders has to be.
+    /// The next frame to reach the encoders has to be a keyframe.
     keyframe_owed: bool,
+    clock: EncoderClock,
     frames_dropped_late: u64,
     /// Samples finished by a restart and not yet returned.
     finished: Vec<TranscodedSample>,
@@ -55,9 +104,15 @@ impl<B: Backend> Pipeline<B> {
             reorder: ReorderQueue::default(),
             next_token: 0,
             keyframe_owed: false,
+            clock: EncoderClock::default(),
             frames_dropped_late: 0,
             finished: Vec::new(),
         }
+    }
+
+    /// Makes the next frame that reaches the encoders a keyframe.
+    pub(crate) fn owe_keyframe(&mut self) {
+        self.keyframe_owed = true;
     }
 
     pub(crate) fn submit(
@@ -67,26 +122,28 @@ impl<B: Backend> Pipeline<B> {
         dts_90khz: i64,
         force_keyframe: bool,
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        let deadline = Some(Instant::now() + ENCODER_WAIT);
         // A failure here must not cost the new timeline its first frame, so it is
         // returned only after that frame has been queued.
         let restarted = if self.reorder.restarts_at(pts_90khz, dts_90khz) {
-            self.finish(true).map(|done| self.finished.extend(done))
+            self.finish(deadline).map(|done| self.finished.extend(done))
         } else {
             Ok(())
         };
 
-        self.keyframe_owed |= force_keyframe;
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
-        let has_picture = self
-            .backend
-            .decode(payload, pts_90khz, dts_90khz, token)
-            .map_err(|e| restarted.err().unwrap_or(e))?;
-        let decoded = has_picture.then(|| DecodedFrame {
-            token,
-            pts: pts_90khz,
-            force_keyframe: std::mem::take(&mut self.keyframe_owed),
-        });
+        let has_picture = self.backend.decode(payload, pts_90khz, dts_90khz, token);
+        if has_picture != Ok(true) {
+            self.keyframe_owed |= force_keyframe;
+        }
+        let decoded = has_picture
+            .map_err(|e| restarted.err().unwrap_or(e))?
+            .then_some(DecodedFrame {
+                token,
+                pts: pts_90khz,
+                force_keyframe,
+            });
 
         let released = self.reorder.accept(decoded, dts_90khz);
         if let Some(late) = released.late {
@@ -94,14 +151,18 @@ impl<B: Backend> Pipeline<B> {
             self.frames_dropped_late += 1;
             self.keyframe_owed |= late.force_keyframe;
         }
-        self.encode_in_order(released.ready);
+        self.encode_in_order(released.ready, deadline);
         restarted?;
-        let ready = self.backend.collect()?;
+        // A failure loses samples that later ones are predicted from.
+        let ready = self
+            .backend
+            .collect()
+            .inspect_err(|_| self.keyframe_owed = true)?;
         Ok(self.after_finished(ready))
     }
 
     pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
-        let ready = self.finish(false)?;
+        let ready = self.finish(None)?;
         Ok(self.after_finished(ready))
     }
 
@@ -113,29 +174,36 @@ impl<B: Backend> Pipeline<B> {
     }
 
     /// Encodes everything held and ends the timeline. The next frame may have any
-    /// timestamp, and players cannot carry a prediction across that, so it has to
-    /// be a keyframe.
-    fn finish(&mut self, bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
+    /// timestamp, and players cannot carry a prediction across that, so the first
+    /// one encoded has to be a keyframe.
+    fn finish(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         let held = self.reorder.finish();
-        self.encode_in_order(held);
+        self.encode_in_order(held, deadline);
         self.keyframe_owed = true;
-        self.backend.flush(bounded)
+        self.backend.flush(deadline)
     }
 
     /// Queues frames on every rendition. If the encoders stop taking them, the
     /// rest are dropped rather than waited for one by one, and the next collect
     /// or flush reports the failure.
-    fn encode_in_order(&mut self, frames: Vec<DecodedFrame>) {
+    fn encode_in_order(&mut self, frames: Vec<DecodedFrame>, deadline: Option<Instant>) {
         let mut stalled = false;
         for frame in frames {
             if stalled {
                 self.backend.discard(frame.token);
-            } else {
-                stalled = !self.backend.encode(&frame);
+                continue;
             }
-            if stalled {
-                self.keyframe_owed |= frame.force_keyframe;
-            }
+            let picture = Picture {
+                token: frame.token,
+                pts_90khz: frame.pts,
+                clock_offset: self.clock.offset_for(frame.pts),
+                force_keyframe: frame.force_keyframe || self.keyframe_owed,
+            };
+            stalled = !self.backend.encode(picture, deadline);
+            self.keyframe_owed = stalled;
         }
     }
 
@@ -161,7 +229,11 @@ mod tests {
         /// `encode` refuses the picture with this presentation time.
         stalls_at: Option<i64>,
         fails_to_flush: bool,
-        flushes: Vec<bool>,
+        fails_to_collect: bool,
+        /// The newest time on the encoders' clock.
+        newest: Option<i64>,
+        /// How long each call was allowed to wait.
+        deadlines: Vec<Option<Instant>>,
     }
 
     impl Backend for Fake {
@@ -182,9 +254,13 @@ mod tests {
             }
         }
 
-        fn encode(&mut self, frame: &DecodedFrame) -> bool {
-            assert!(self.kept.remove(&frame.token));
-            if self.stalls_at == Some(frame.pts) {
+        fn encode(&mut self, picture: Picture, deadline: Option<Instant>) -> bool {
+            assert!(self.kept.remove(&picture.token));
+            let at = Some(picture.pts_90khz + picture.clock_offset);
+            assert!(at > self.newest, "the encoders' clock has to rise");
+            self.newest = at;
+            self.deadlines.push(deadline);
+            if self.stalls_at == Some(picture.pts_90khz) {
                 return false;
             }
             self.pending.push(TranscodedSample {
@@ -192,9 +268,9 @@ mod tests {
                 codec: CodecKind::H264,
                 config_record: None,
                 sample_data: Vec::new(),
-                pts_90khz: frame.pts,
-                dts_90khz: frame.pts,
-                keyframe: frame.force_keyframe,
+                pts_90khz: picture.pts_90khz,
+                dts_90khz: picture.pts_90khz,
+                keyframe: picture.force_keyframe,
             });
             true
         }
@@ -204,11 +280,18 @@ mod tests {
         }
 
         fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
-            Ok(std::mem::take(&mut self.pending))
+            let ready = std::mem::take(&mut self.pending);
+            if std::mem::take(&mut self.fails_to_collect) {
+                return Err(TranscodeError::BackendExecutionFailed);
+            }
+            Ok(ready)
         }
 
-        fn flush(&mut self, bounded: bool) -> Result<Vec<TranscodedSample>, TranscodeError> {
-            self.flushes.push(bounded);
+        fn flush(
+            &mut self,
+            deadline: Option<Instant>,
+        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+            self.deadlines.push(deadline);
             if self.fails_to_flush {
                 return Err(TranscodeError::BackendExecutionFailed);
             }
@@ -240,9 +323,84 @@ mod tests {
             "the held frame comes first"
         );
         assert_eq!(send(&mut p, 3_000, 3_000, false), [(3_000, false)]);
-        // A restart happens inside a submit, so it may not wait for ever.
-        assert_eq!(p.backend.flushes, [true]);
         assert!(p.backend.kept.is_empty());
+    }
+
+    #[test]
+    fn a_new_timeline_starts_with_a_keyframe_when_it_is_shown_out_of_order() {
+        // The first frame decoded is shown after the next two.
+        for restart in [true, false] {
+            let mut p = Pipeline::new(Fake::default());
+            assert_eq!(send(&mut p, 900_000, 900_000, false), [(900_000, false)]);
+            if !restart {
+                p.flush().expect("flush");
+            }
+            assert_eq!(send(&mut p, 9_000, 0, false), []);
+            assert_eq!(send(&mut p, 3_000, 3_000, false), [(3_000, true)]);
+            assert_eq!(send(&mut p, 6_000, 6_000, false), [(6_000, false)]);
+            assert_eq!(send(&mut p, 18_000, 9_000, false), [(9_000, false)]);
+        }
+    }
+
+    #[test]
+    fn one_submit_shares_one_deadline_and_a_flush_has_none() {
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 909_000, 900_000, false), []);
+        assert_eq!(send(&mut p, 0, 0, false), [(909_000, false), (0, true)]);
+        // The held frame, the end of its timeline, then the new frame.
+        let deadlines = std::mem::take(&mut p.backend.deadlines);
+        assert_eq!(deadlines.len(), 3);
+        assert!(deadlines[0].is_some());
+        assert!(deadlines.iter().all(|d| *d == deadlines[0]));
+
+        assert_eq!(send(&mut p, 9_000, 3_000, false), []);
+        p.flush().expect("flush");
+        assert_eq!(p.backend.deadlines, [None, None]);
+    }
+
+    #[test]
+    fn the_clock_rises_across_timelines_and_survives_corrupt_times() {
+        let mut clock = EncoderClock::default();
+        assert_eq!(clock.offset_for(900_000), 0);
+        assert_eq!(clock.offset_for(903_000), 0);
+        assert_eq!(clock.offset_for(0), 903_000 + TIMELINE_GAP_TICKS);
+        assert_eq!(clock.offset_for(3_000), 903_000 + TIMELINE_GAP_TICKS);
+        assert_eq!(clock.offset_for(-9_000_000), 9_000_000 + 909_000 + 3_000);
+
+        for corrupt in [i64::MAX, i64::MIN] {
+            let mut clock = EncoderClock::default();
+            for pts in [0, corrupt, 0, corrupt] {
+                clock.offset_for(pts);
+            }
+            let (a, b) = (clock.offset_for(3_000), clock.offset_for(6_000));
+            assert!(6_000 + b > 3_000 + a, "output goes on after {corrupt}");
+        }
+    }
+
+    #[test]
+    fn lost_samples_are_followed_by_a_keyframe() {
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+        p.backend.fails_to_collect = true;
+        assert_eq!(
+            p.submit(b"ok", 3_000, 3_000, true),
+            Err(TranscodeError::BackendExecutionFailed)
+        );
+        assert_eq!(send(&mut p, 6_000, 6_000, false), [(6_000, true)]);
+        assert_eq!(send(&mut p, 9_000, 9_000, false), [(9_000, false)]);
+
+        // An encoder that did not take a frame lost it for one size only.
+        p.backend.stalls_at = Some(12_000);
+        assert_eq!(send(&mut p, 12_000, 12_000, false), []);
+        assert_eq!(send(&mut p, 15_000, 15_000, false), [(15_000, true)]);
+    }
+
+    #[test]
+    fn a_frame_that_does_not_decode_costs_no_samples_and_no_keyframe() {
+        let mut p = Pipeline::new(Fake::default());
+        assert_eq!(send(&mut p, 0, 0, false), [(0, false)]);
+        assert!(p.submit(b"bad", 3_000, 3_000, false).is_err());
+        assert_eq!(send(&mut p, 6_000, 6_000, false), [(6_000, false)]);
     }
 
     #[test]
@@ -250,7 +408,6 @@ mod tests {
         let mut p = Pipeline::new(Fake::default());
         assert_eq!(send(&mut p, 9_000, 0, false), []);
         assert_eq!(shown(p.flush().expect("flush")), [(9_000, false)]);
-        assert_eq!(p.backend.flushes, [false]);
         assert_eq!(send(&mut p, 0, 0, false), [(0, true)]);
     }
 

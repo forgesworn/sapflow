@@ -8,6 +8,7 @@
 
 #![warn(missing_docs)]
 
+use std::borrow::Cow;
 use std::fmt;
 
 use sapflow_hls::codec::{access_unit_avcc, hevc_access_unit_hvcc};
@@ -279,16 +280,24 @@ impl TranscodeSession {
     /// times are equal gains no delay. No more than 16 frames are held.
     ///
     /// When the times jump back by more than half a second the frame starts a new
-    /// timeline. This call then finishes every frame before it, waiting a few
-    /// seconds at most for an encoder that has stopped, and encodes the new frame
-    /// as a keyframe. Any other frame that has missed its place, or whose
-    /// presentation time cannot be right, is left out of every rendition and
-    /// counted in [`SessionTelemetry::frames_dropped_late`].
+    /// timeline. This call then finishes every frame before it, and the first frame
+    /// of the new timeline to be shown is a keyframe. Any other frame that has
+    /// missed its place, or whose presentation time is more than a minute ahead of
+    /// the frames around it, is left out of every rendition and counted in
+    /// [`SessionTelemetry::frames_dropped_late`].
+    ///
+    /// With `force_keyframe` this frame is a keyframe in every rendition. If it
+    /// cannot be encoded, the next frame that is encoded takes the keyframe over.
     ///
     /// Returns the output samples that are ready, which may belong to earlier
     /// frames. Scaling and encoding continue after this returns, so their
-    /// failures are reported by a later call or by [`flush`](Self::flush).
-    /// An error discards the samples that were ready at that point.
+    /// failures are reported by a later call or by [`flush`](Self::flush). An
+    /// encoder that has stopped is waited for about five seconds.
+    ///
+    /// A failed scale or encode discards the samples that were ready. Samples
+    /// already on their way may then not decode, up to the next keyframe, which
+    /// is the next frame encoded. A frame that does not decode loses no samples,
+    /// but the decoder may refuse later ones until the source's next keyframe.
     pub fn submit_frame(
         &mut self,
         frame_bytes: &[u8],
@@ -296,40 +305,43 @@ impl TranscodeSession {
         dts_90khz: i64,
         force_keyframe: bool,
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        let payload = self.wire_payload(frame_bytes).inspect_err(|_| {
+            if force_keyframe {
+                self.pipeline.owe_keyframe();
+            }
+        })?;
+        self.pipeline
+            .submit(&payload, pts_90khz, dts_90khz, force_keyframe)
+    }
+
+    /// Checks an access unit and gives its NAL units 4-byte lengths, which is what
+    /// the decoder was told to expect.
+    fn wire_payload<'a>(&self, frame_bytes: &'a [u8]) -> Result<Cow<'a, [u8]>, TranscodeError> {
         if frame_bytes.is_empty() {
             return Err(TranscodeError::EmptyFrame);
         }
         if frame_bytes.len() > MAX_FRAME_BYTES {
             return Err(TranscodeError::FrameTooLarge);
         }
-
-        // Normalise wire length-prefixed inputs to 4-byte VCL/SEI access units
-        // when the source uses 1- or 2-byte prefixes or includes parameter-set NALs.
-        let normalised;
-        let payload = if self.source_nal_length_size == 4 {
-            frame_bytes
-        } else {
-            normalised = match self.source_codec {
-                CodecKind::H264 => access_unit_avcc(frame_bytes, self.source_nal_length_size).data,
-                CodecKind::Hevc => {
-                    hevc_access_unit_hvcc(frame_bytes, self.source_nal_length_size).data
-                }
-                CodecKind::Av1 => return Err(TranscodeError::UnsupportedCodec),
-            };
-            if normalised.is_empty() {
-                return Err(TranscodeError::InvalidConfig);
-            }
-            &normalised
+        if self.source_nal_length_size == 4 {
+            return Ok(Cow::Borrowed(frame_bytes));
+        }
+        let normalised = match self.source_codec {
+            CodecKind::H264 => access_unit_avcc(frame_bytes, self.source_nal_length_size).data,
+            CodecKind::Hevc => hevc_access_unit_hvcc(frame_bytes, self.source_nal_length_size).data,
+            CodecKind::Av1 => return Err(TranscodeError::UnsupportedCodec),
         };
-
-        self.pipeline
-            .submit(payload, pts_90khz, dts_90khz, force_keyframe)
+        if normalised.is_empty() {
+            return Err(TranscodeError::InvalidConfig);
+        }
+        Ok(Cow::Owned(normalised))
     }
 
     /// Flushes any remaining frames held in the hardware decode/encode pipeline.
     ///
-    /// The next frame may start again from any timestamp, and is encoded as a
-    /// keyframe. This waits for the encoders however long they take.
+    /// The next frame may start again from any timestamp, and the first one shown
+    /// after this is a keyframe. This waits for the encoders however long they
+    /// take.
     pub fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
         self.pipeline.flush()
     }

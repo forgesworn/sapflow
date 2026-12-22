@@ -13,8 +13,8 @@ pub(crate) const MAX_HELD_FRAMES: usize = 16;
 /// rather than jitter.
 const RESTART_TICKS: i64 = 90_000 / 2;
 
-/// The most time a full queue can span. At one frame a second 17 frames span 16
-/// seconds, so a wider span means a corrupt presentation time.
+/// How far ahead a presentation time can be. At one frame a second a full queue
+/// spans 16 seconds, so a time much further ahead is corrupt.
 const MAX_HELD_TICKS: i64 = 90_000 * 60;
 
 /// Whether `time` is far enough behind `newest` to mean a new timeline.
@@ -60,10 +60,15 @@ impl ReorderQueue {
     /// Its presentation time has to jump back, and its decode time has to agree:
     /// either by jumping back too, or by being no later than the presentation
     /// time. The second case is a normal frame after a corrupt one far in the
-    /// future. Without it, every later frame would count as late.
+    /// future. Without it, every later frame would count as late. It does not
+    /// apply until something has been released, because at a low frame rate the
+    /// frames shown before the first one can be more than half a second earlier.
     pub(crate) fn restarts_at(&self, pts: i64, dts: i64) -> bool {
-        let shown = self.last_released.or(self.held.first().map(|h| h.pts));
-        jumps_back(shown, pts) && (dts <= pts || jumps_back(self.newest_dts, dts))
+        let decode_jumps = jumps_back(self.newest_dts, dts);
+        match self.last_released {
+            Some(last) => jumps_back(Some(last), pts) && (dts <= pts || decode_jumps),
+            None => jumps_back(self.held.first().map(|h| h.pts), pts) && decode_jumps,
+        }
     }
 
     /// Records a frame submitted with decode time `dts`.
@@ -89,17 +94,20 @@ impl ReorderQueue {
             }
         }
 
+        // Some sources present everything long after they decode it, so a time is
+        // corrupt only if it is also far ahead of the frames around it.
+        let shown = self.last_released.or(self.held.first().map(|h| h.pts));
+        let latest = shown.map_or(newest, |shown| shown.max(newest));
+        if released.late.is_none()
+            && let Some(last) = self.held.last()
+            && last.pts.saturating_sub(latest) > MAX_HELD_TICKS
+        {
+            released.late = self.held.pop();
+        }
+
         let mut count = self.held.partition_point(|h| h.pts <= newest);
         if self.held.len() - count > MAX_HELD_FRAMES {
-            // Only an insertion can overfill the queue, so `late` is free.
-            let span = self.held[MAX_HELD_FRAMES + count]
-                .pts
-                .saturating_sub(self.held[count].pts);
-            if span > MAX_HELD_TICKS {
-                released.late = self.held.pop();
-            } else {
-                count += 1;
-            }
+            count += 1;
         }
         if let Some(last) = self.held[..count].last() {
             self.last_released = Some(last.pts);
@@ -249,6 +257,20 @@ mod tests {
     }
 
     #[test]
+    fn a_low_frame_rate_does_not_look_like_a_new_timeline() {
+        // Three frames a second, with two frames shown before the first.
+        let mut queue = ReorderQueue::default();
+        let mut out = Vec::new();
+        for (token, (pts, dts)) in [(3, 0), (1, 1), (2, 2), (6, 3)].into_iter().enumerate() {
+            let (pts, dts) = (pts * 30_000, dts * 30_000);
+            assert!(!queue.restarts_at(pts, dts));
+            let released = queue.accept(Some(frame(token as u64, pts)), dts);
+            out.extend(released.ready.iter().map(|f| f.pts / 30_000));
+        }
+        assert_eq!(out, [1, 2, 3]);
+    }
+
+    #[test]
     fn a_small_slip_drops_the_late_frame_and_keeps_the_order() {
         assert_eq!(
             run_with_restarts(&[(2, 0), (6, 1), (4, 4), (3, 3), (5, 5)]),
@@ -292,9 +314,36 @@ mod tests {
             }
         }
         good.sort_unstable();
-        let out = run_with_restarts(&frames);
-        let kept: Vec<i64> = out.into_iter().filter(|&pts| pts < 1_000_000).collect();
-        assert_eq!(kept, good);
+        assert_eq!(run_with_restarts(&frames), good);
+    }
+
+    #[test]
+    fn a_corrupt_presentation_time_is_dropped_at_once() {
+        // Nothing here is held for order, so the queue never fills up.
+        let far = 90_000 * 60 * 60;
+        let mut queue = ReorderQueue::default();
+        assert_eq!(queue.accept(Some(frame(0, 0)), 0).ready, [frame(0, 0)]);
+        let out = queue.accept(Some(frame(1, far)), 3_000);
+        assert_eq!(out.late, Some(frame(1, far)));
+        assert_eq!(
+            queue.accept(Some(frame(2, 6_000)), 6_000).ready,
+            [frame(2, 6_000)]
+        );
+
+        // The first frame has nothing to be compared with until the next arrives.
+        let mut queue = ReorderQueue::default();
+        assert_eq!(queue.accept(Some(frame(0, far)), 0).late, None);
+        assert!(!queue.restarts_at(3_000, 3_000));
+        let out = queue.accept(Some(frame(1, 3_000)), 3_000);
+        assert_eq!(out.late, Some(frame(0, far)));
+        assert_eq!(out.ready, [frame(1, 3_000)]);
+
+        // A frame rate this low is unusual but possible.
+        let mut queue = ReorderQueue::default();
+        for (pts, dts) in [(2, 0), (6, 1), (4, 2), (3, 3), (5, 4)] {
+            let out = queue.accept(Some(frame(0, pts * 180_000)), dts * 180_000);
+            assert_eq!(out.late, None);
+        }
     }
 
     #[test]
