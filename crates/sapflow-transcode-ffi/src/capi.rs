@@ -920,4 +920,41 @@ mod tests {
             sapflow_transcode_session_free(handle);
         }
     }
+
+    /// Whether the encoders of a session opened by `open` run in real time.
+    fn real_time_after(
+        open: impl FnOnce(*const SapflowTranscodeRendition, *mut *mut c_void) -> SapflowTranscodeStatus,
+    ) -> bool {
+        let mut handle = ptr::null_mut();
+        assert_eq!(open(&rendition(), &mut handle), SapflowTranscodeStatus::Ok);
+        // Safety: the call above returned a live session, which is freed below.
+        let telemetry = unsafe { &*handle.cast::<TranscodeSession>() }.telemetry();
+        sapflow_transcode_session_free(handle);
+        telemetry.real_time_encoding
+    }
+
+    #[test]
+    fn macos_c_callers_choose_the_mode() {
+        if !has_hardware() {
+            return;
+        }
+        let codec = CodecKind::H264.to_wire();
+        assert!(real_time_after(|rendition, out| {
+            sapflow_transcode_session_create(codec, AVCC.as_ptr(), AVCC.len(), rendition, 1, out)
+        }));
+        for (mode, real_time) in [(0, true), (1, false)] {
+            let opened = real_time_after(|rendition, out| {
+                sapflow_transcode_session_create_with_mode(
+                    mode,
+                    codec,
+                    AVCC.as_ptr(),
+                    AVCC.len(),
+                    rendition,
+                    1,
+                    out,
+                )
+            });
+            assert_eq!(opened, real_time, "mode {mode}");
+        }
+    }
 }

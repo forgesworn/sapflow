@@ -59,7 +59,7 @@ HEVC renditions use closed groups, so every keyframe is an IDR picture and each 
 
 ### Keyframes
 
-The session schedules keyframes itself, one every `keyframe_interval_frames` for each rendition, and counts again from any forced keyframe. The encoder's own limit is twice that and is only a fallback. A busy encoder in file mode can add keyframes of its own, and it counts its interval from those, so without the schedule each size would have its keyframes on different frames.
+The session schedules keyframes itself, one every `keyframe_interval_frames` for each rendition, and counts again from any forced keyframe. The encoder's own limit is twice that many frames and is only a fallback. A busy encoder in file mode can add keyframes of its own, and it counts its interval from those, so without the schedule each size would have its keyframes on different frames.
 
 - In live mode, keyframes fall exactly on the schedule.
 - In file mode, every scheduled keyframe is present in every rendition with the same interval, and a rendition may have a few more.

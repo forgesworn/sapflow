@@ -480,10 +480,6 @@ static bool vt_queue_surface(
         if (dispatch_semaphore_wait(slot.queueSpace, deadline) != 0) {
             vt_mark_failed(ctx);
             queued = false;
-            if (key) {
-                // This size lost its keyframe, so its next frame has to be one.
-                slot.framesSinceKeyframe = slot.keyframeInterval;
-            }
             continue;
         }
         dispatch_async(slot.queue, ^{
@@ -752,13 +748,12 @@ int32_t sapflow_vt_create(
             int32_t fps = (int32_t)r->fps;
             slot.keyframeInterval = r->keyframe_interval_frames;
             // The encoder's own limit is only a fallback. At the scheduled interval it
-            // adds a second keyframe beside the scheduled one when B-frames are on.
+            // adds a second keyframe beside the scheduled one when B-frames are on. It is
+            // not set in seconds, because a source slower than `fps` would reach it early.
             int32_t kf = 2 * (int32_t)r->keyframe_interval_frames;
-            double kfSecs = (fps > 0) ? ((double)kf / (double)fps) : 2.0;
             CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
             CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
             CFNumberRef kfNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &kf);
-            CFNumberRef kfSecNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &kfSecs);
             if (brNum) {
                 VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, brNum);
                 CFRelease(brNum);
@@ -770,10 +765,6 @@ int32_t sapflow_vt_create(
             if (kfNum) {
                 VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, kfNum);
                 CFRelease(kfNum);
-            }
-            if (kfSecNum) {
-                VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kfSecNum);
-                CFRelease(kfSecNum);
             }
             CFStringRef profile = (r->codec == 1)
                 ? kVTProfileLevel_H264_High_AutoLevel

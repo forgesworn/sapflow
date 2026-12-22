@@ -49,19 +49,26 @@ class ProcessTable:
         timebase = (ctypes.c_uint32 * 2)()
         ctypes.CDLL(None).mach_timebase_info(timebase)
         self.ms_per_tick = timebase[0] / timebase[1] / 1e6
-        self.names: dict[int, str] = {}
+        self.older = self.live()
+        self.older_helpers = {pid for pid in self.older if self.name(pid) in HELPERS}
 
-    def helpers(self) -> set[int]:
+    def live(self) -> set[int]:
         pids = (ctypes.c_int * 8192)()
         count = self.lib.proc_listallpids(pids, ctypes.sizeof(pids))
-        live = set(pids[:count])
-        for pid in live - self.names.keys():
-            name = ctypes.create_string_buffer(256)
-            self.lib.proc_name(pid, name, 256)
-            self.names[pid] = name.value.decode(errors="replace")
-        for pid in self.names.keys() - live:
-            del self.names[pid]
-        return {pid for pid in live if self.names[pid] in HELPERS}
+        return set(pids[:count])
+
+    def name(self, pid: int) -> str:
+        name = ctypes.create_string_buffer(256)
+        self.lib.proc_name(pid, name, 256)
+        return name.value.decode(errors="replace")
+
+    def new_helpers(self) -> dict[int, str]:
+        """Helpers started since this table was made.
+
+        Names are read afresh each time: a helper is called `xpcproxy` at first.
+        """
+        named = {pid: self.name(pid) for pid in self.live() - self.older}
+        return {pid: name for pid, name in named.items() if name in HELPERS}
 
     def usage(self, pid: int) -> tuple[float, int] | None:
         """Returns CPU milliseconds and footprint bytes (`rusage_info_v4`)."""
@@ -74,36 +81,44 @@ class ProcessTable:
 def measure(commands: list[list[str]]) -> dict:
     """Runs the commands at the same time and measures them with their helpers."""
     table = ProcessTable()
-    older = {pid: table.usage(pid) for pid in table.helpers()}
+    older = {pid: table.usage(pid) for pid in table.older_helpers}
     helper_cpu: dict[int, float] = {}
+    helper_names: dict[int, str] = {}
     peak = {"total": 0, "own": 0}
+    lock = threading.Lock()
     done = threading.Event()
-
-    start = time.perf_counter()
-    procs = [
-        subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for c in commands
-    ]
+    procs: list[subprocess.Popen] = []
 
     def sample() -> None:
-        while not done.is_set():
-            own = sum(u[1] for p in procs if (u := table.usage(p.pid)))
+        with lock:
+            own = sum(u[1] for p in procs if p.returncode is None and (u := table.usage(p.pid)))
             helpers = 0
-            for pid in table.helpers() - older.keys():
+            for pid, name in table.new_helpers().items():
                 if u := table.usage(pid):
                     helper_cpu[pid] = u[0]
+                    helper_names[pid] = name
                     helpers += u[1]
             peak["own"] = max(peak["own"], own)
             peak["total"] = max(peak["total"], own + helpers)
-            done.wait(0.01)
 
-    sampler = threading.Thread(target=sample)
-    sampler.start()
+    def keep_sampling() -> None:
+        while not done.wait(0.01):
+            sample()
+
+    sampler = threading.Thread(target=keep_sampling)
     own_cpu = 0.0
     outputs = []
+    start = time.perf_counter()
     try:
+        for command in commands:
+            procs.append(
+                subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            )
+        sampler.start()
         for proc in procs:
             stdout, stderr = proc.stdout.read(), proc.stderr.read()
+            # The helpers stop soon after this process does, so read them once more.
+            sample()
             _, status, ru = os.wait4(proc.pid, 0)
             proc.returncode = os.waitstatus_to_exitcode(status)
             own_cpu += (ru.ru_utime + ru.ru_stime) * 1000.0
@@ -113,7 +128,12 @@ def measure(commands: list[list[str]]) -> dict:
         wall = (time.perf_counter() - start) * 1000.0
     finally:
         done.set()
-        sampler.join()
+        if sampler.ident:
+            sampler.join()
+        for proc in procs:
+            if proc.returncode is None:
+                proc.kill()
+                proc.wait()
     # Work done meanwhile by helpers of other programs. It is not counted, but a
     # large value means something else was using the video hardware.
     others = 0.0
@@ -127,7 +147,7 @@ def measure(commands: list[list[str]]) -> dict:
         "own_cpu_ms": round(own_cpu, 1),
         "peak_mib": round(peak["total"] / 2**20, 1),
         "own_peak_mib": round(peak["own"] / 2**20, 1),
-        "helpers": len(helper_cpu),
+        "helpers": {h: list(helper_names.values()).count(h) for h in HELPERS},
         "other_helpers_cpu_ms": round(others, 1),
         "outputs": outputs,
     }
@@ -178,6 +198,7 @@ def engine_command(args: argparse.Namespace, engine: str, src: str, outs: list[s
     cmd += ["-i", src, "-filter_complex", graph]
     for i, ((_, bitrate), out) in enumerate(zip(rungs, outs)):
         cmd += ["-map", f"[s{i}]", "-c:v", "h264_videotoolbox", "-allow_sw", "0"]
+        cmd += ["-profile:v", "high"]
         cmd += ["-realtime", "1" if args.mode == "live" else "0"]
         cmd += ["-b:v", str(bitrate), "-g", str(fps), "-bf", "0", *FRAGMENTED, out]
     return cmd
@@ -191,6 +212,8 @@ def run_engine(args: argparse.Namespace, engine: str, src: str, tmp: str, worklo
     ]
     row = measure([engine_command(args, engine, src, o, workload) for o in outs])
     outputs = row.pop("outputs")
+    if min(row["helpers"].values()) != args.streams or max(row["helpers"].values()) != args.streams:
+        raise RuntimeError(f"{engine} should start one of each helper per stream: {row['helpers']}")
     if engine == "sapflow":
         for text in outputs:
             meta = json.loads(text.strip().splitlines()[-1])
@@ -237,7 +260,8 @@ def run_workload(args: argparse.Namespace, workload: str) -> dict:
         "outputs": [f"{s} H.264 {b} bps" for s, b in rungs],
         "load_avg": [round(load_start[0], 2), round(os.getloadavg()[0], 2)],
         "summary": summary,
-        "runs": rows,
+        "warm_up": {engine: runs[0] for engine, runs in rows.items()},
+        "runs": {engine: runs[1:] for engine, runs in rows.items()},
     }
 
 

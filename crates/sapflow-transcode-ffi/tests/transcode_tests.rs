@@ -807,6 +807,42 @@ mod macos_hw_tests {
     }
 
     #[test]
+    fn macos_a_slow_source_keeps_its_keyframe_schedule() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (config, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 150));
+        // The ladder says 30 fps, but the frames arrive at 10 fps.
+        let ladder = two_rungs().map(|r| RenditionSpec {
+            keyframe_interval_frames: 60,
+            ..r
+        });
+        let mut session =
+            TranscodeSession::new(CodecKind::H264, &config, &ladder).expect("open session");
+        let mut samples = Vec::new();
+        for f in &frames {
+            samples.extend(
+                session
+                    .submit_frame(&f.data, 3 * f.pts_90k, 3 * f.dts_90k, false)
+                    .expect("submit frame"),
+            );
+        }
+        samples.extend(session.flush().expect("flush session"));
+        let scheduled = [0, 60, 120].map(|i: usize| 3 * frames[i].pts_90k);
+        for rendition in 0..2 {
+            let keyframes: Vec<i64> = samples
+                .iter()
+                .filter(|s| s.rendition_index == rendition && s.keyframe)
+                .map(|s| s.pts_90khz)
+                .collect();
+            assert_eq!(keyframes, scheduled, "rendition {rendition}");
+        }
+    }
+
+    #[test]
     fn macos_b_frame_sources_come_out_in_presentation_order() {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;
