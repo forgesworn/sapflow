@@ -11,9 +11,10 @@ compressed H.264/HEVC in (avcC / hvcC + 4-byte length-prefixed AU)
   -> [safe Rust: validate_source_config + validate_ladder (1..=8 rungs, <=16 MiB AU)]
   -> [Apple macOS native bridge: vt_metal_bridge.m]
        VTDecompressionSession (HW required, NV12 IOSurface + Metal-compatible)
-         |-- same size rung --> direct CVImageBuffer (zero copy, zero scale)
-         +-- downscale rung --> VTPixelTransferSession -> IOSurface CVPixelBufferPool
-         -> N x VTCompressionSession (HW required, RealTime, no B-frames)
+         -> one serial queue per rung (at most 4 decoded surfaces waiting)
+              |-- same size rung --> direct CVImageBuffer (zero copy, zero scale)
+              +-- downscale rung --> VTPixelTransferSession -> IOSurface CVPixelBufferPool
+              -> VTCompressionSession (HW required, RealTime, no B-frames)
   -> compressed H.264/HEVC out (canonical avcC/hvcC + AVCC/HVCC sample)
   -> [sapflow-hls EsIngest + RuleCheck + LL-HLS fMP4]
 ```
@@ -28,6 +29,8 @@ Platform boundary targets:
 
 There is intentionally no silent software transcoding fallback: when a host lacks verified hardware acceleration, `TranscodeSession::new` returns `TranscodeError::UnsupportedBackend`.
 
+Decoding finishes before a submit returns; scaling and encoding do not. A submit can therefore return samples from earlier frames, and a scaling or encoding failure is reported by a later submit or by the flush. Samples within one rendition stay in the order the frames were submitted. Freeing a session waits for the work already queued.
+
 ## 2. Boundary safety, privacy and fuzzing
 
 - **`unsafe` confinement:** Workspace `unsafe_code = "deny"` holds across `src/lib.rs`, `src/ladder.rs` and `src/probe.rs`. `unsafe` is confined to `crates/sapflow-transcode-ffi/src/capi.rs` (C ABI entry points with `catch_unwind` + null/bounds guards and `vt_metal_bridge.m` ARC-managed FFI wrappers) and `crates/sapflow-transcode-ffi/native/vt_metal_bridge.m` (compiled only on macOS with `-Wall -Wextra -Werror`).
@@ -41,15 +44,15 @@ Workload: generated synthetic `1920x1080` H.264 High fMP4 (`testsrc2`, `300` fra
 
 Peer command: `ffmpeg -hwaccel videotoolbox ... -filter_complex "[0:v]split=2[v0][v1];[v0]scale=1280:720[s0];[v1]scale=854:480[s1]" -c:v h264_videotoolbox -allow_sw 0 ...`
 
-Environment: `Mac16,5` (16-core Apple Silicon arm64), load avg `1.36` to `1.76`, FFmpeg `8.1.2`, source revision `f7adf69` + Stage 2a `hw-transcode-bench` (`sha256:0eb4d57...`), balanced 1 cold + 4 warm `AB`/`BA` pairs, run cleanly via `scripts/bench-hw-transcode.py`.
+Environment: `Mac16,5` (16-core Apple Silicon arm64), FFmpeg `8.1.2`, `hw-transcode-bench` `sha256:577a1d8...`, one-minute load average `2.9` to `9.1` (a shared machine). Four runs of `scripts/bench-hw-transcode.py`, each 1 cold + 4 warm balanced `AB`/`BA` pairs. The table gives the range of the four warm medians.
 
-| Metric | Sapflow VT+IOSurface (warm median) | FFmpeg 8.1.2 VT (warm median) | Comparison |
+| Metric | Sapflow VT+IOSurface | FFmpeg 8.1.2 VT | Comparison (per run) |
 |---|---:|---:|---|
-| Wall time | `2,251.5` ms | `842.8` ms | FFmpeg `2.67x` faster wall |
-| Process CPU time (`user + sys`) | `749.4` ms | `1,625.2` ms | Sapflow `2.17x` less CPU |
-| Peak RSS | `65.5` MiB (`67,024` KiB) | `222.0` MiB (`227,296` KiB) | Sapflow `3.39x` lower RSS |
+| Wall time | `1,116.6` to `1,309.9` ms | `836.5` to `847.5` ms | FFmpeg `1.32x` to `1.55x` faster wall |
+| Process CPU time (`user + sys`) | `297.6` to `447.0` ms | `1,362.0` to `1,559.0` ms | Sapflow `3.0x` to `4.6x` less CPU |
+| Peak RSS | `67.0` to `68.6` MiB | `220.1` to `221.7` MiB | Sapflow `3.2x` to `3.3x` lower RSS |
 
-Measured cold run: Sapflow `2,471.3` ms wall / `760.4` ms CPU / `65.8` MiB (`67,408` KiB) RSS; FFmpeg `846.1` ms wall / `1,386.6` ms CPU / `221.7` MiB (`226,992` KiB) RSS.
+Before each rung had its own queue, the same workload took Sapflow `2,251.5` ms wall, `749.4` ms CPU and `65.5` MiB (FFmpeg `2.67x` faster wall). Decoded output is unchanged: `framemd5` of both renditions matches the earlier build in three runs out of three.
 
 Verified hardware telemetry per Sapflow run (`frames_decoded = 300`, `frames_encoded = 600`):
 - `hardware_accelerated = true`, `zero_copy_surface = true`, `metal_compatible_surfaces = true`
@@ -58,6 +61,8 @@ Verified hardware telemetry per Sapflow run (`frames_decoded = 300`, `frames_enc
 
 ### Interpretation and caveats
 
-- Keeping decoded NV12 surfaces in `IOSurface` memory directly cuts process CPU time by `2.17x` (`749` ms vs `1,625` ms, avoiding FFmpeg's CPU `split`/`scale` pixel transfers) and peak resident memory by `3.39x` (`65.5` MiB vs `222.0` MiB).
-- Sapflow's current Stage 2a bridge decodes frames synchronously inside `sapflow_vt_submit`, serialising decode and multi-rung encode turnaround per frame (`2.25` s wall, `133` fps input / `266` fps total encoded across 2 rungs). Moving `VTDecompressionSessionDecodeFrame` to pipelined asynchronous submission is the next wall-time optimisation for Stage 2b when multi-stream transcoding concurrency is needed.
+- Decoded NV12 surfaces stay in `IOSurface` memory, which avoids the CPU `split`/`scale` pixel transfers in the FFmpeg command.
+- Scaling was the bottleneck, not decoding. `VTPixelTransferSessionTransferImage` blocks until it finishes, and one shared session scaled the rungs one after another: about `1,400` of `2,200` ms. An asynchronous decode was also tried on top of the per-rung queues and made no measurable difference, so decoding stays synchronous.
+- The encoders set `kVTCompressionPropertyKey_RealTime`, which Apple recommends for live work. FFmpeg leaves it off by default. In a separate shuffled comparison (medians of 7 to 9 runs), FFmpeg with `-realtime 1` took `1,047` to `1,065` ms against `1,226` ms for Sapflow, and a prototype of this bridge with the hint off took `818` ms against `887` ms for FFmpeg's default.
+- **Known limitation:** sources with B-frames are not reordered. Frames reach the encoders in decode order, so samples come out with presentation times that go backwards, and LL-HLS packaging then repeats timestamps. A `bf=2` version of this workload left `279` decodable 720p frames instead of `294`. The benchmark and tests use `bf=0`.
 - On M4 Max, end-to-end 3-rung mixed-codec transcoding (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) is also verified into `sapflow-hls` playlists (`RuleCheck` + `framemd5`) via `SAPFLOW_REQUIRE_FFMPEG=1 cargo test -p sapflow-transcode-ffi`.

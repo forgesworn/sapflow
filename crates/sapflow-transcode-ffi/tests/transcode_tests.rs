@@ -337,6 +337,152 @@ mod macos_hw_tests {
             .count()
     }
 
+    struct SourceFrame {
+        data: Vec<u8>,
+        pts_90k: i64,
+        dts_90k: i64,
+    }
+
+    /// Reads the `avcC` record and every video sample from a generated fMP4.
+    fn read_source(mp4: &[u8]) -> (Vec<u8>, Vec<SourceFrame>) {
+        let (init, mut rest) = parse_init_prefix(mp4).expect("parse generated init");
+        let track = init.tracks().next().expect("video track");
+        let TrackCodec::Avc(avc) = track.codec else {
+            panic!("expected avc1 init");
+        };
+        let defaults = init.track_defaults(track.track_id);
+        let fallback_duration = defaults.map_or(3_000, |d| d.default_sample_duration);
+        let fallback_size = defaults.map(|d| d.default_sample_size);
+        let timescale = i128::from(track.timescale.max(1));
+        let to_90k = |ticks: i128| (ticks.max(0) * 90_000 / timescale) as i64;
+
+        let mut frames = Vec::new();
+        while !rest.is_empty() && rest.get(4..8) != Some(b"mfra") {
+            let (frag, next) = parse_fragment_prefix(rest).expect("parse fragment");
+            rest = next;
+            let Some(traf) = frag.track(track.track_id) else {
+                continue;
+            };
+            let mut cursor = traf.base_media_decode_time.unwrap_or(0);
+            for trun in traf.truns() {
+                let slices = frag
+                    .sample_slices(traf, trun, fallback_size)
+                    .expect("sample slices");
+                for (sample, payload) in slices {
+                    let duration = sample
+                        .duration
+                        .or(traf.tfhd.default_sample_duration)
+                        .unwrap_or(fallback_duration);
+                    let dts = i128::from(cursor);
+                    frames.push(SourceFrame {
+                        data: payload.to_vec(),
+                        pts_90k: to_90k(dts + i128::from(sample.cts.unwrap_or(0))),
+                        dts_90k: to_90k(dts),
+                    });
+                    cursor = cursor.saturating_add(u64::from(duration));
+                }
+            }
+        }
+        (avc.raw.to_vec(), frames)
+    }
+
+    fn rung(id: u8, codec: CodecKind, width: u16, height: u16, bitrate_bps: u32) -> RenditionSpec {
+        RenditionSpec {
+            id,
+            codec,
+            width,
+            height,
+            bitrate_bps,
+            fps: 30,
+            keyframe_interval_frames: 30,
+            allow_b_frames: false,
+        }
+    }
+
+    fn two_rungs() -> [RenditionSpec; 2] {
+        [
+            rung(0, CodecKind::H264, 1280, 720, 2_500_000),
+            rung(1, CodecKind::H264, 854, 480, 1_200_000),
+        ]
+    }
+
+    /// Runs `work` on another thread and fails if it has not finished in a minute.
+    fn finishes<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(value) => value,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("transcoder hung"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(worker.join().expect_err("worker panicked"))
+            }
+        }
+    }
+
+    #[test]
+    fn macos_session_survives_being_dropped_mid_stream() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 12));
+        finishes(move || {
+            for count in 1..=frames.len() {
+                let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                    .expect("create VideoToolbox session");
+                for frame in &frames[..count] {
+                    session
+                        .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                        .expect("submit hardware frame");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn macos_session_reports_corrupt_frames_and_recovers() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 12));
+        finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                .expect("create VideoToolbox session");
+            // An IDR slice NAL unit whose contents are not a slice.
+            let mut corrupt = vec![0, 0, 0, 64, 0x65];
+            corrupt.resize(4 + 64, 0xff);
+            let mut errors = 0;
+            for frame in &frames {
+                let sent = session.submit_frame(&corrupt, frame.pts_90k, frame.dts_90k, false);
+                errors += usize::from(sent.is_err());
+            }
+            errors += usize::from(session.flush().is_err());
+            assert!(errors > 0, "corrupt frames were not reported");
+
+            // The same session still accepts a clean stream, twice, and each
+            // flush returns every frame sent before it.
+            for _ in 0..2 {
+                let mut out = Vec::new();
+                for frame in &frames {
+                    out.extend(
+                        session
+                            .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                            .expect("submit after corrupt frames"),
+                    );
+                }
+                out.extend(session.flush().expect("flush after corrupt frames"));
+                assert_eq!(out.len(), frames.len() * 2);
+            }
+        });
+    }
+
     #[test]
     fn macos_probe_reports_videotoolbox_and_metal() {
         let caps = probe_capabilities();
@@ -359,93 +505,36 @@ mod macos_hw_tests {
         }
 
         let mp4 = generate_1080p_fmp4(ffmpeg, 90);
-        let (init, mut rest) = parse_init_prefix(&mp4).expect("parse generated init");
-        let track = init.tracks().next().expect("video track");
-        let TrackCodec::Avc(avc) = track.codec else {
-            panic!("expected avc1 init");
-        };
-        let fallback_duration = init
-            .track_defaults(track.track_id)
-            .map(|d| d.default_sample_duration)
-            .unwrap_or(3_000);
-        let fallback_size = init
-            .track_defaults(track.track_id)
-            .map(|d| d.default_sample_size);
-
+        let (avcc, frames) = read_source(&mp4);
+        assert_eq!(frames.len(), 90);
         let renditions = [
-            RenditionSpec {
-                id: 0,
-                codec: CodecKind::H264,
-                width: 1280,
-                height: 720,
-                bitrate_bps: 2_500_000,
-                fps: 30,
-                keyframe_interval_frames: 30,
-                allow_b_frames: false,
-            },
-            RenditionSpec {
-                id: 1,
-                codec: CodecKind::H264,
-                width: 854,
-                height: 480,
-                bitrate_bps: 1_200_000,
-                fps: 30,
-                keyframe_interval_frames: 30,
-                allow_b_frames: false,
-            },
-            RenditionSpec {
-                id: 2,
-                codec: CodecKind::Hevc,
-                width: 1280,
-                height: 720,
-                bitrate_bps: 1_800_000,
-                fps: 30,
-                keyframe_interval_frames: 30,
-                allow_b_frames: false,
-            },
+            rung(0, CodecKind::H264, 1280, 720, 2_500_000),
+            rung(1, CodecKind::H264, 854, 480, 1_200_000),
+            rung(2, CodecKind::Hevc, 1280, 720, 1_800_000),
         ];
 
-        let mut session = TranscodeSession::new(CodecKind::H264, avc.raw, &renditions)
+        let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &renditions)
             .expect("create VideoToolbox session");
 
         let mut all_samples = Vec::new();
-        let timescale = u64::from(track.timescale.max(1));
-        let mut frame_index = 0usize;
-        while !rest.is_empty() {
-            if rest.len() >= 8 && &rest[4..8] == b"mfra" {
-                break;
-            }
-            let (frag, next) = parse_fragment_prefix(rest).expect("parse fragment");
-            rest = next;
-            let Some(traf) = frag.track(track.track_id) else {
-                continue;
-            };
-            let mut cursor = traf.base_media_decode_time.unwrap_or(0);
-            for trun in traf.truns() {
-                let slices = frag
-                    .sample_slices(traf, trun, fallback_size)
-                    .expect("sample slices");
-                for (sample, payload) in slices {
-                    let dur = u64::from(
-                        sample
-                            .duration
-                            .or(traf.tfhd.default_sample_duration)
-                            .unwrap_or(fallback_duration),
-                    );
-                    let dts_90k = ((u128::from(cursor) * 90_000) / u128::from(timescale)) as i64;
-                    let pts_ticks =
-                        (i128::from(cursor) + i128::from(sample.cts.unwrap_or(0))).max(0) as u128;
-                    let pts_90k = ((pts_ticks * 90_000) / u128::from(timescale)) as i64;
-                    let batch = session
-                        .submit_frame(payload, pts_90k, dts_90k, frame_index == 0)
-                        .expect("submit hardware frame");
-                    all_samples.extend(batch);
-                    cursor = cursor.saturating_add(dur);
-                    frame_index += 1;
-                }
-            }
+        for (index, frame) in frames.iter().enumerate() {
+            let batch = session
+                .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, index == 0)
+                .expect("submit hardware frame");
+            all_samples.extend(batch);
         }
         all_samples.extend(session.flush().expect("flush hardware session"));
+
+        // Renditions encode in parallel, but each keeps the source order.
+        let source_pts: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
+        for rendition in 0..3 {
+            let pts: Vec<i64> = all_samples
+                .iter()
+                .filter(|s| s.rendition_index == rendition)
+                .map(|s| s.pts_90khz)
+                .collect();
+            assert_eq!(pts, source_pts, "rendition {rendition} order");
+        }
 
         let telemetry = session.telemetry();
         assert_eq!(telemetry.frames_decoded, 90);

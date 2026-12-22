@@ -20,6 +20,12 @@ static const int32_t VT_STATUS_UNSUPPORTED_CODEC = 5;
 static const int32_t VT_STATUS_UNSUPPORTED_BACKEND = 6;
 static const int32_t VT_STATUS_BACKEND_FAILED = 7;
 
+// Each output size scales and encodes on its own serial queue. The depth bounds
+// how many decoded surfaces a slow output can hold. If a queue stays full for
+// the whole wait, submit reports a failure; flush and destroy still wait.
+static const intptr_t VT_SLOT_QUEUE_DEPTH = 4;
+static const int64_t VT_SLOT_WAIT_NS = 5 * (int64_t)NSEC_PER_SEC;
+
 static CMVideoCodecType vt_codec_type(uint8_t codec) {
     if (codec == 1) {
         return kCMVideoCodecType_H264;
@@ -143,6 +149,9 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
 @property (nonatomic, assign) uint16_t height;
 @property (nonatomic, assign) VTCompressionSessionRef encoder;
 @property (nonatomic, assign) CVPixelBufferPoolRef fallbackPool;
+@property (nonatomic, assign) VTPixelTransferSessionRef transfer;
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, strong) dispatch_semaphore_t queueSpace;
 @property (nonatomic, assign) bool hwAccelerated;
 @property (nonatomic, strong) NSData *lastConfig;
 @property (nonatomic, weak) SapflowVtCtx *owner;
@@ -153,6 +162,11 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
     if (_fallbackPool != NULL) {
         CVPixelBufferPoolRelease(_fallbackPool);
         _fallbackPool = NULL;
+    }
+    if (_transfer != NULL) {
+        VTPixelTransferSessionInvalidate(_transfer);
+        CFRelease(_transfer);
+        _transfer = NULL;
     }
     if (_encoder != NULL) {
         VTCompressionSessionInvalidate(_encoder);
@@ -168,7 +182,6 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
 @property (nonatomic, assign) uint16_t sourceHeight;
 @property (nonatomic, assign) CMVideoFormatDescriptionRef sourceFormat;
 @property (nonatomic, assign) VTDecompressionSessionRef decoder;
-@property (nonatomic, assign) VTPixelTransferSessionRef transfer;
 @property (nonatomic, strong) NSMutableArray<SapflowVtEncoderSlot *> *slots;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *pendingPackets;
 @property (nonatomic, assign) uint64_t framesDecoded;
@@ -197,11 +210,6 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
         VTDecompressionSessionInvalidate(_decoder);
         CFRelease(_decoder);
         _decoder = NULL;
-    }
-    if (_transfer != NULL) {
-        VTPixelTransferSessionInvalidate(_transfer);
-        CFRelease(_transfer);
-        _transfer = NULL;
     }
     if (_sourceFormat != NULL) {
         CFRelease(_sourceFormat);
@@ -332,6 +340,68 @@ static void vt_compression_output_cb(
     }
 }
 
+static void vt_mark_failed(SapflowVtCtx *ctx) {
+    @synchronized(ctx) {
+        ctx.lastCallbackFailed = true;
+    }
+}
+
+// Scales one decoded surface to the slot's size, if needed, and submits it for
+// encoding. Runs only on `slot.queue`.
+static void vt_encode_slot(
+    SapflowVtCtx *ctx,
+    SapflowVtEncoderSlot *slot,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    bool forceKey)
+{
+    CVPixelBufferRef scaled = NULL;
+    if ((size_t)slot.width != CVPixelBufferGetWidth(imageBuffer)
+        || (size_t)slot.height != CVPixelBufferGetHeight(imageBuffer)) {
+        CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(slot.encoder);
+        if (pool == NULL) {
+            pool = slot.fallbackPool;
+        }
+        if (pool == NULL
+            || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &scaled) != kCVReturnSuccess
+            || scaled == NULL) {
+            vt_mark_failed(ctx);
+            return;
+        }
+        if (VTPixelTransferSessionTransferImage(slot.transfer, imageBuffer, scaled) != noErr
+            || CVPixelBufferGetIOSurface(scaled) == NULL) {
+            CVPixelBufferRelease(scaled);
+            vt_mark_failed(ctx);
+            return;
+        }
+        @synchronized(ctx) {
+            ctx.gpuSurfaceTransfers += 1;
+        }
+    }
+
+    NSDictionary *encFrameProps = forceKey
+        ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
+        : nil;
+    VTEncodeInfoFlags encInfo = 0;
+    OSStatus encErr = VTCompressionSessionEncodeFrame(
+        slot.encoder,
+        scaled != NULL ? scaled : imageBuffer,
+        presentationTimeStamp,
+        kCMTimeInvalid,
+        (__bridge CFDictionaryRef)encFrameProps,
+        NULL,
+        &encInfo);
+    @synchronized(ctx) {
+        ctx.backendCalls += 1;
+        if (encErr != noErr) {
+            ctx.lastCallbackFailed = true;
+        }
+    }
+    CVPixelBufferRelease(scaled);
+}
+
+// Decoding is synchronous, so this returns before `sapflow_vt_submit` does and
+// frames reach every slot queue in submission order.
 static void vt_decompression_output_cb(
     void *decompressionOutputRefCon,
     void *sourceFrameRefCon,
@@ -344,17 +414,13 @@ static void vt_decompression_output_cb(
     SapflowVtCtx *ctx = (__bridge SapflowVtCtx *)decompressionOutputRefCon;
     if (ctx == nil || status != noErr || imageBuffer == NULL) {
         if (ctx != nil && status != noErr) {
-            @synchronized(ctx) {
-                ctx.lastCallbackFailed = true;
-            }
+            vt_mark_failed(ctx);
         }
         return;
     }
 
     bool hasIoSurface = (CVPixelBufferGetIOSurface(imageBuffer) != NULL);
     bool forceKey = (sourceFrameRefCon != NULL);
-    size_t srcW = CVPixelBufferGetWidth(imageBuffer);
-    size_t srcH = CVPixelBufferGetHeight(imageBuffer);
 
     @synchronized(ctx) {
         ctx.framesDecoded += 1;
@@ -363,75 +429,27 @@ static void vt_decompression_output_cb(
         }
     }
 
-    NSDictionary *encFrameProps = forceKey
-        ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
-        : nil;
-
     for (SapflowVtEncoderSlot *slot in ctx.slots) {
-        CVPixelBufferRef encodeBuffer = imageBuffer;
-        bool releaseEncodeBuffer = false;
-
-        if ((size_t)slot.width != srcW || (size_t)slot.height != srcH) {
-            CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(slot.encoder);
-            if (pool == NULL) {
-                pool = slot.fallbackPool;
-            }
-            if (pool == NULL || ctx.transfer == NULL) {
-                @synchronized(ctx) {
-                    ctx.lastCallbackFailed = true;
-                }
-                continue;
-            }
-            CVPixelBufferRef scaled = NULL;
-            CVReturn poolErr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &scaled);
-            if (poolErr != kCVReturnSuccess || scaled == NULL) {
-                @synchronized(ctx) {
-                    ctx.lastCallbackFailed = true;
-                }
-                continue;
-            }
-            OSStatus xferErr = VTPixelTransferSessionTransferImage(ctx.transfer, imageBuffer, scaled);
-            if (xferErr != noErr) {
-                CVPixelBufferRelease(scaled);
-                @synchronized(ctx) {
-                    ctx.lastCallbackFailed = true;
-                }
-                continue;
-            }
-            if (CVPixelBufferGetIOSurface(scaled) == NULL) {
-                CVPixelBufferRelease(scaled);
-                @synchronized(ctx) {
-                    ctx.lastCallbackFailed = true;
-                }
-                continue;
-            }
-            encodeBuffer = scaled;
-            releaseEncodeBuffer = true;
-            @synchronized(ctx) {
-                ctx.gpuSurfaceTransfers += 1;
-            }
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, VT_SLOT_WAIT_NS);
+        if (dispatch_semaphore_wait(slot.queueSpace, deadline) != 0) {
+            vt_mark_failed(ctx);
+            continue;
         }
-
-        VTEncodeInfoFlags encInfo = 0;
-        OSStatus encErr = VTCompressionSessionEncodeFrame(
-            slot.encoder,
-            encodeBuffer,
-            presentationTimeStamp,
-            kCMTimeInvalid,
-            (__bridge CFDictionaryRef)encFrameProps,
-            NULL,
-            &encInfo);
-        @synchronized(ctx) {
-            ctx.backendCalls += 1;
-            if (encErr != noErr) {
-                ctx.lastCallbackFailed = true;
+        CVPixelBufferRetain(imageBuffer);
+        dispatch_async(slot.queue, ^{
+            @autoreleasepool {
+                vt_encode_slot(ctx, slot, imageBuffer, presentationTimeStamp, forceKey);
             }
-        }
-
-        if (releaseEncodeBuffer) {
-            CVPixelBufferRelease(encodeBuffer);
-        }
+            CVPixelBufferRelease(imageBuffer);
+            dispatch_semaphore_signal(slot.queueSpace);
+        });
     }
+}
+
+// Waits until every surface already queued for the slot has been submitted to
+// its encoder.
+static void vt_drain_slot_queue(SapflowVtEncoderSlot *slot) {
+    dispatch_sync(slot.queue, ^{});
 }
 
 void sapflow_vt_probe(SapflowVtProbe *out_probe) {
@@ -558,16 +576,6 @@ int32_t sapflow_vt_create(
             return VT_STATUS_UNSUPPORTED_BACKEND;
         }
 
-        VTPixelTransferSessionRef transfer = NULL;
-        if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer) != noErr || transfer == NULL) {
-            return VT_STATUS_BACKEND_FAILED;
-        }
-        VTSessionSetProperty(
-            transfer,
-            kVTPixelTransferPropertyKey_ScalingMode,
-            kVTScalingMode_Trim);
-        ctx.transfer = transfer;
-
         bool allEncHw = true;
         for (size_t i = 0; i < renditions_len; i++) {
             const SapflowVtRenditionSpec *r = &renditions_ptr[i];
@@ -581,6 +589,18 @@ int32_t sapflow_vt_create(
             slot.width = r->width;
             slot.height = r->height;
             slot.owner = ctx;
+            slot.queue = dispatch_queue_create("sapflow.transcode.rendition", DISPATCH_QUEUE_SERIAL);
+            slot.queueSpace = dispatch_semaphore_create(VT_SLOT_QUEUE_DEPTH);
+
+            VTPixelTransferSessionRef transfer = NULL;
+            if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer) != noErr || transfer == NULL) {
+                return VT_STATUS_BACKEND_FAILED;
+            }
+            slot.transfer = transfer;
+            VTSessionSetProperty(
+                transfer,
+                kVTPixelTransferPropertyKey_ScalingMode,
+                kVTScalingMode_Trim);
 
             CFMutableDictionaryRef encSpec = CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
@@ -826,6 +846,7 @@ int32_t sapflow_vt_flush(
         OSStatus decWait = VTDecompressionSessionWaitForAsynchronousFrames(ctx.decoder);
         bool ok = (decFinish == noErr && decWait == noErr);
         for (SapflowVtEncoderSlot *slot in ctx.slots) {
+            vt_drain_slot_queue(slot);
             OSStatus compErr = VTCompressionSessionCompleteFrames(slot.encoder, kCMTimeInvalid);
             if (compErr != noErr) {
                 ok = false;
@@ -873,6 +894,14 @@ void sapflow_vt_destroy(void *ctx_ptr) {
     }
     @autoreleasepool {
         SapflowVtCtx *ctx = (__bridge_transfer SapflowVtCtx *)ctx_ptr;
-        (void)ctx;
+        // Callbacks and queued blocks use `ctx` and the slots, so stop the
+        // decoder, then the queues, then the encoders while both are alive.
+        VTDecompressionSessionWaitForAsynchronousFrames(ctx.decoder);
+        VTDecompressionSessionInvalidate(ctx.decoder);
+        for (SapflowVtEncoderSlot *slot in ctx.slots) {
+            vt_drain_slot_queue(slot);
+            VTCompressionSessionCompleteFrames(slot.encoder, kCMTimeInvalid);
+            VTCompressionSessionInvalidate(slot.encoder);
+        }
     }
 }

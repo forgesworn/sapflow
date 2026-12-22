@@ -264,6 +264,11 @@ impl TranscodeSession {
     }
 
     /// Submits one compressed access unit (wire length-prefixed AVCC/HVCC).
+    ///
+    /// Returns the output samples that are ready, which may belong to earlier
+    /// frames. Scaling and encoding continue after this returns, so their
+    /// failures are reported by a later call or by [`flush`](Self::flush).
+    /// An error discards the samples that were ready at that point.
     pub fn submit_frame(
         &mut self,
         frame_bytes: &[u8],

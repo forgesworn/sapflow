@@ -530,6 +530,7 @@ mod macos_vt {
     }
 
     // Safety: `SapflowVtCtx` synchronises internal state via `@synchronized(ctx)`,
+    // `sapflow_vt_destroy` stops its queues and callbacks before releasing it,
     // and Rust requires `&mut TranscodeSession` for all mutating operations.
     unsafe impl Send for VtBridgeHandle {}
 
