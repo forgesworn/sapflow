@@ -1,0 +1,121 @@
+#ifndef SAPFLOW_TRANSCODE_H
+#define SAPFLOW_TRANSCODE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum SapflowTranscodeStatus {
+    SAPFLOW_TRANSCODE_OK = 0,
+    SAPFLOW_TRANSCODE_NULL_POINTER = 1,
+    SAPFLOW_TRANSCODE_INVALID_CONFIG = 2,
+    SAPFLOW_TRANSCODE_INVALID_LADDER = 3,
+    SAPFLOW_TRANSCODE_FRAME_TOO_LARGE = 4,
+    SAPFLOW_TRANSCODE_UNSUPPORTED_CODEC = 5,
+    SAPFLOW_TRANSCODE_UNSUPPORTED_BACKEND = 6,
+    SAPFLOW_TRANSCODE_BACKEND_FAILED = 7,
+    SAPFLOW_TRANSCODE_PANIC = 8
+} SapflowTranscodeStatus;
+
+typedef enum SapflowTranscodeCodec {
+    SAPFLOW_TRANSCODE_CODEC_H264 = 1,
+    SAPFLOW_TRANSCODE_CODEC_HEVC = 2,
+    SAPFLOW_TRANSCODE_CODEC_AV1 = 3
+} SapflowTranscodeCodec;
+
+typedef enum SapflowTranscodeBackend {
+    SAPFLOW_TRANSCODE_BACKEND_UNAVAILABLE = 0,
+    SAPFLOW_TRANSCODE_BACKEND_VIDEOTOOLBOX_METAL = 1,
+    SAPFLOW_TRANSCODE_BACKEND_VAAPI_VULKAN = 2,
+    SAPFLOW_TRANSCODE_BACKEND_MEDIACODEC_SURFACE = 3
+} SapflowTranscodeBackend;
+
+typedef struct SapflowTranscodeCapabilities {
+    uint8_t backend;
+    bool metal_compatible_surfaces;
+    bool iosurface_zero_copy;
+    bool h264_hw_decode;
+    bool hevc_hw_decode;
+    bool av1_hw_decode;
+    bool h264_hw_encode;
+    bool hevc_hw_encode;
+} SapflowTranscodeCapabilities;
+
+typedef struct SapflowTranscodeRendition {
+    uint8_t id;
+    uint8_t codec;
+    uint16_t width;
+    uint16_t height;
+    uint32_t bitrate_bps;
+    uint16_t fps;
+    uint16_t keyframe_interval_frames;
+    bool allow_b_frames;
+} SapflowTranscodeRendition;
+
+typedef struct SapflowTranscodeTelemetry {
+    uint64_t frames_decoded;
+    uint64_t frames_encoded;
+    uint64_t backend_calls;
+    uint64_t gpu_surface_transfers;
+    bool hardware_accelerated;
+    bool zero_copy_surface;
+    bool metal_compatible_surfaces;
+} SapflowTranscodeTelemetry;
+
+typedef struct SapflowTranscodePacket {
+    uint16_t rendition_index;
+    uint8_t codec;
+    bool keyframe;
+    int64_t pts_90khz;
+    int64_t dts_90khz;
+    uint8_t *config_ptr;
+    size_t config_len;
+    uint8_t *data_ptr;
+    size_t data_len;
+} SapflowTranscodePacket;
+
+typedef struct SapflowTranscodeBatch {
+    SapflowTranscodePacket *packets_ptr;
+    size_t packets_len;
+} SapflowTranscodeBatch;
+
+SapflowTranscodeCapabilities sapflow_transcode_probe(void);
+
+SapflowTranscodeStatus sapflow_transcode_session_create(
+    uint8_t source_codec,
+    const uint8_t *source_config_ptr,
+    size_t source_config_len,
+    const SapflowTranscodeRendition *renditions_ptr,
+    size_t renditions_len,
+    void **out_handle);
+
+SapflowTranscodeStatus sapflow_transcode_session_submit(
+    void *handle,
+    const uint8_t *frame_ptr,
+    size_t frame_len,
+    int64_t pts_90khz,
+    int64_t dts_90khz,
+    bool force_keyframe,
+    SapflowTranscodeBatch *out_batch);
+
+SapflowTranscodeStatus sapflow_transcode_session_flush(
+    void *handle,
+    SapflowTranscodeBatch *out_batch);
+
+SapflowTranscodeStatus sapflow_transcode_session_telemetry(
+    const void *handle,
+    SapflowTranscodeTelemetry *out_telemetry);
+
+void sapflow_transcode_batch_free(SapflowTranscodeBatch batch);
+
+void sapflow_transcode_session_free(void *handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

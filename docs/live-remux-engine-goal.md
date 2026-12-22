@@ -260,11 +260,15 @@ packaging, recording and verification:
   outbound pull readers remain deferred. Twenty-minute (`1,201 s`) ASan fuzz
   campaigns on `flv_ingest` (`1,530,872` runs), `ts_ingest` (`129,510` runs)
   and `rtmp_session` (`3,358,174` runs) passed with zero findings. Across
-  paired alternating benchmarks on Apple M4 Max (`10` and `50` streams) and
-  Linux Arm64 (`10` streams), `sapflow` achieved `5.24x` faster `ts-full` on
-  M4 Max (`14.542` vs `76.169 us/part` M1) and `20.9x` fewer Linux allocations
-  (`15.040` vs `314.347` allocs/part), beating FFmpeg 8.1 cold readiness and
-  peak RSS across all six single-stream live codecs. See
+  paired alternating benchmarks on Apple M4 Max (`10` and `50` streams),
+  Linux Arm64 (`10` streams) and native Linux x86-64 (`10` and `50` streams via
+  CI run `50965976992`), `sapflow` achieved `5.24x` faster `ts-full` on M4 Max
+  (`14.542` vs `76.169 us/part` M1), `20.9x` fewer Linux allocations
+  (`15.040` vs `314.347` allocs/part) and `4.80x` lower 50-stream CPU / `5.32x`
+  lower 50-stream RSS on Linux x86-64 (`14.04%` vs `67.44%`, `360.31` vs
+  `1,917.34` MiB), beating FFmpeg 8.1 cold readiness and peak RSS across all six
+  single-stream live codecs. Hosted WHIP muxer CI (`50947464221`) also exercised
+  FFmpeg `8.1` `scripts/smoke.sh` end to end. See
   [modern-live-remux-m5.md](modern-live-remux-m5.md) and
   [ffmpeg-remux-scorecard-2026-12-21.md](ffmpeg-remux-scorecard-2026-12-21.md).
 
@@ -282,9 +286,12 @@ packaging, recording and verification:
   only required binaries and scripts to remote test hosts such as the M4, and
   delete remote task-owned binaries and scratch after recording scalar receipts.
 
-## Deferred Stage 2 (outside this goal)
+## Stage 2 hardware-first zero-copy transcoding
 
-An isolated hardware-first zero-copy transcoding layer (VideoToolbox/Metal,
-MediaCodec/Vulkan, NVENC/NVDEC, VAAPI, Vulkan Video) for ABR ladders or live
-studio transcoding remains explicitly out of scope here. Consider it only after
-M1 to M5 complete and a concrete product need authorises an isolated FFI crate.
+With M1 to M5 complete, Stage 2a delivers the isolated hardware-first FFI
+boundary in `crates/sapflow-transcode-ffi` (`publish = false`, zero external
+third-party dependencies) implementing Apple `VideoToolbox` + `IOSurface` +
+`Metal`-compatible zero-copy ABR ladders (`720p` H.264 / `480p` H.264 / `720p`
+HEVC) verified on Apple M4 Max against FFmpeg `8.1.2`. Linux VA-API/Vulkan and
+Android MediaCodec/AHardwareBuffer backends remain planned next stages. See
+[stage2-hardware-transcoding.md](stage2-hardware-transcoding.md).

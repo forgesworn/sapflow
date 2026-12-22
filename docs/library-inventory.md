@@ -27,6 +27,7 @@ dependency counts below exclude `dev-dependencies`.
 | `sapflow-client` | `false` | `deny` | Runtime-free compressed media validation (`bitstream-kit`), bounded queues, MPEG-TS muxer (`mpegts-kit`), recovery | `sapflow-ffi`, mobile SDK | `mobile_media`, `realtime_queue`, `recording_checkpoint` |
 | `sapflow-ffi` | `false` | `deny` except reviewed `src/capi.rs` | C ABI + Swift/Kotlin packages for mobile broadcasting & recording | iOS & Android broadcaster apps (`mobile/`) | `capi` via host/AAR/XCTest gates |
 | `sapflow-signet-ffi` | `false` | `deny` except reviewed `src/capi.rs` | C ABI + Swift/Kotlin native Signet/NIP-46 creator auth boundary | Mobile creator auth adapters | `signet_auth` |
+| `sapflow-transcode-ffi` | `false` | `deny` except reviewed `src/capi.rs` (+ Objective-C `vt_metal_bridge.m` on macOS) | Hardware-first zero-copy ABR transcode boundary (`VideoToolbox` + `IOSurface` + `Metal`-compatible buffers) | Standalone example `hw-transcode-bench`, C ABI callers | `transcode_config` |
 | `sapflow-realtime-wasm` | `false` | `deny` | WebAssembly browser real-time scheduler boundary (`tv-relayswarm`) | TV web player | `tv_playlist_fuzz`, `tv_swarm_fuzz` |
 | `sapflow-bench` | `false` | `deny` | HTTP/1.1 & HTTP/2 simulated LL-HLS viewer load tool (`--slow`, `--http2`) | Benchmark & qualification scripts | n/a |
 

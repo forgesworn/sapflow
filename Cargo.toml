@@ -14,6 +14,7 @@ members = [
     "crates/sapflow-client",
     "crates/sapflow-signet-ffi",
     "crates/sapflow-realtime-wasm",
+    "crates/sapflow-transcode-ffi",
 ]
 exclude = [
     "fuzz",
@@ -33,8 +34,8 @@ repository = "https://github.com/forgesworn/sapflow"
 homepage = "https://github.com/forgesworn/sapflow"
 
 [workspace.lints.rust]
-# Only the reviewed C ABI modules in sapflow-ffi and sapflow-signet-ffi may
-# override this with unsafe_code = "allow".
+# Only the reviewed C ABI modules in sapflow-ffi, sapflow-signet-ffi and
+# sapflow-transcode-ffi may override this with unsafe_code = "allow".
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

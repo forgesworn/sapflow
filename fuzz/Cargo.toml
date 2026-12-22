@@ -29,6 +29,7 @@ sapflow-dtls = { path = "../crates/sapflow-dtls", features = ["testing"] }
 sapflow-whip = { path = "../crates/sapflow-whip", features = ["testing"] }
 sapflow-client = { path = "../crates/sapflow-client" }
 sapflow-signet-ffi = { path = "../crates/sapflow-signet-ffi" }
+sapflow-transcode-ffi = { path = "../crates/sapflow-transcode-ffi" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.1"
@@ -382,6 +383,13 @@ bench = false
 [[bin]]
 name = "bitstream_kit_audio"
 path = "fuzz_targets/bitstream_kit_audio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transcode_config"
+path = "fuzz_targets/transcode_config.rs"
 test = false
 doc = false
 bench = false
