@@ -60,13 +60,27 @@ int32_t sapflow_vt_create(
     size_t renditions_len,
     void **out_ctx);
 
-int32_t sapflow_vt_submit(
+/* Decodes one frame before returning. If `out_has_picture` is set, the surface
+   is kept under `token` until sapflow_vt_encode or sapflow_vt_discard takes it. */
+int32_t sapflow_vt_decode(
     void *ctx_ptr,
     const uint8_t *frame_ptr,
     size_t frame_len,
     int64_t pts_90khz,
     int64_t dts_90khz,
-    bool force_keyframe,
+    uint64_t token,
+    bool *out_has_picture);
+
+/* Queues a kept surface on every rendition. Presentation times must rise from
+   call to call. Returns false if any rendition could not take it, and the next
+   collect or flush then reports the failure. */
+bool sapflow_vt_encode(void *ctx_ptr, uint64_t token, int64_t pts_90khz, bool force_keyframe);
+
+/* Releases a kept surface without encoding it. */
+void sapflow_vt_discard(void *ctx_ptr, uint64_t token);
+
+int32_t sapflow_vt_collect(
+    void *ctx_ptr,
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len);
 

@@ -184,6 +184,8 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
 @property (nonatomic, assign) VTDecompressionSessionRef decoder;
 @property (nonatomic, strong) NSMutableArray<SapflowVtEncoderSlot *> *slots;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *pendingPackets;
+// Decoded surfaces waiting for their turn, keyed by the caller's token.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id> *decodedSurfaces;
 @property (nonatomic, assign) uint64_t framesDecoded;
 @property (nonatomic, assign) uint64_t framesEncoded;
 @property (nonatomic, assign) uint64_t backendCalls;
@@ -201,6 +203,7 @@ static NSData *vt_extract_sample_config(CMSampleBufferRef sampleBuffer, uint8_t 
     if (self) {
         _slots = [NSMutableArray array];
         _pendingPackets = [NSMutableArray array];
+        _decodedSurfaces = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -400,8 +403,8 @@ static void vt_encode_slot(
     CVPixelBufferRelease(scaled);
 }
 
-// Decoding is synchronous, so this returns before `sapflow_vt_submit` does and
-// frames reach every slot queue in submission order.
+// Decoding is synchronous, so the surface is stored before `sapflow_vt_decode`
+// returns. `sourceFrameRefCon` carries the caller's token, not a pointer.
 static void vt_decompression_output_cb(
     void *decompressionOutputRefCon,
     void *sourceFrameRefCon,
@@ -420,30 +423,49 @@ static void vt_decompression_output_cb(
     }
 
     bool hasIoSurface = (CVPixelBufferGetIOSurface(imageBuffer) != NULL);
-    bool forceKey = (sourceFrameRefCon != NULL);
+    NSNumber *token = @((uint64_t)(uintptr_t)sourceFrameRefCon);
 
     @synchronized(ctx) {
         ctx.framesDecoded += 1;
         if (hasIoSurface) {
             ctx.zeroCopySeen = true;
         }
+        ctx.decodedSurfaces[token] = (__bridge id)imageBuffer;
     }
+}
 
+static id vt_take_surface(SapflowVtCtx *ctx, uint64_t token) {
+    @synchronized(ctx) {
+        id surface = ctx.decodedSurfaces[@(token)];
+        [ctx.decodedSurfaces removeObjectForKey:@(token)];
+        return surface;
+    }
+}
+
+// Hands one decoded surface to every slot queue. Calls come from one thread, so
+// each queue receives frames in the order of the calls.
+static bool vt_queue_surface(SapflowVtCtx *ctx, id surface, CMTime presentationTimeStamp, bool forceKey) {
+    bool queued = true;
     for (SapflowVtEncoderSlot *slot in ctx.slots) {
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, VT_SLOT_WAIT_NS);
         if (dispatch_semaphore_wait(slot.queueSpace, deadline) != 0) {
             vt_mark_failed(ctx);
+            queued = false;
             continue;
         }
-        CVPixelBufferRetain(imageBuffer);
         dispatch_async(slot.queue, ^{
             @autoreleasepool {
-                vt_encode_slot(ctx, slot, imageBuffer, presentationTimeStamp, forceKey);
+                vt_encode_slot(
+                    ctx,
+                    slot,
+                    (__bridge CVImageBufferRef)surface,
+                    presentationTimeStamp,
+                    forceKey);
             }
-            CVPixelBufferRelease(imageBuffer);
             dispatch_semaphore_signal(slot.queueSpace);
         });
     }
+    return queued;
 }
 
 // Waits until every surface already queued for the slot has been submitted to
@@ -651,6 +673,9 @@ int32_t sapflow_vt_create(
                 encoder,
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 r->allow_b_frames ? kCFBooleanTrue : kCFBooleanFalse);
+            // Every keyframe must start a segment that decodes on its own. VideoToolbox
+            // allows open groups for HEVC unless told otherwise.
+            VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
             int32_t bitrate = (int32_t)r->bitrate_bps;
             int32_t fps = (int32_t)r->fps;
             int32_t kf = (int32_t)r->keyframe_interval_frames;
@@ -757,19 +782,19 @@ static int32_t vt_drain_packets(
     return failed ? VT_STATUS_BACKEND_FAILED : VT_STATUS_OK;
 }
 
-int32_t sapflow_vt_submit(
+int32_t sapflow_vt_decode(
     void *ctx_ptr,
     const uint8_t *frame_ptr,
     size_t frame_len,
     int64_t pts_90khz,
     int64_t dts_90khz,
-    bool force_keyframe,
-    SapflowVtEncodedPacket **out_packets_ptr,
-    size_t *out_packets_len)
+    uint64_t token,
+    bool *out_has_picture)
 {
-    if (ctx_ptr == NULL || frame_ptr == NULL || out_packets_ptr == NULL || out_packets_len == NULL) {
+    if (ctx_ptr == NULL || frame_ptr == NULL || out_has_picture == NULL) {
         return VT_STATUS_NULL;
     }
+    *out_has_picture = false;
     if (frame_len == 0) {
         return VT_STATUS_INVALID_FRAME;
     }
@@ -818,16 +843,58 @@ int32_t sapflow_vt_submit(
         }
 
         VTDecodeInfoFlags info = 0;
-        void *marker = force_keyframe ? (void *)(uintptr_t)1 : NULL;
-        OSStatus decErr = VTDecompressionSessionDecodeFrame(ctx.decoder, sample, 0, marker, &info);
+        OSStatus decErr = VTDecompressionSessionDecodeFrame(
+            ctx.decoder,
+            sample,
+            0,
+            (void *)(uintptr_t)token,
+            &info);
         CFRelease(sample);
         @synchronized(ctx) {
             ctx.backendCalls += 1;
+            if (decErr != noErr) {
+                [ctx.decodedSurfaces removeObjectForKey:@(token)];
+            }
+            *out_has_picture = (ctx.decodedSurfaces[@(token)] != nil);
         }
-        if (decErr != noErr) {
-            return VT_STATUS_BACKEND_FAILED;
+        return decErr == noErr ? VT_STATUS_OK : VT_STATUS_BACKEND_FAILED;
+    }
+}
+
+bool sapflow_vt_encode(void *ctx_ptr, uint64_t token, int64_t pts_90khz, bool force_keyframe) {
+    if (ctx_ptr == NULL) {
+        return false;
+    }
+    SapflowVtCtx *ctx = (__bridge SapflowVtCtx *)ctx_ptr;
+    @autoreleasepool {
+        id surface = vt_take_surface(ctx, token);
+        if (surface == nil) {
+            vt_mark_failed(ctx);
+            return false;
         }
-        return vt_drain_packets(ctx, out_packets_ptr, out_packets_len);
+        return vt_queue_surface(ctx, surface, CMTimeMake(pts_90khz, 90000), force_keyframe);
+    }
+}
+
+void sapflow_vt_discard(void *ctx_ptr, uint64_t token) {
+    if (ctx_ptr == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        (void)vt_take_surface((__bridge SapflowVtCtx *)ctx_ptr, token);
+    }
+}
+
+int32_t sapflow_vt_collect(
+    void *ctx_ptr,
+    SapflowVtEncodedPacket **out_packets_ptr,
+    size_t *out_packets_len)
+{
+    if (ctx_ptr == NULL) {
+        return VT_STATUS_NULL;
+    }
+    @autoreleasepool {
+        return vt_drain_packets((__bridge SapflowVtCtx *)ctx_ptr, out_packets_ptr, out_packets_len);
     }
 }
 
@@ -896,6 +963,7 @@ void sapflow_vt_destroy(void *ctx_ptr) {
         SapflowVtCtx *ctx = (__bridge_transfer SapflowVtCtx *)ctx_ptr;
         // Callbacks and queued blocks use `ctx` and the slots, so stop the
         // decoder, then the queues, then the encoders while both are alive.
+        // Surfaces still held for reordering are released with `ctx`.
         VTDecompressionSessionWaitForAsynchronousFrames(ctx.decoder);
         VTDecompressionSessionInvalidate(ctx.decoder);
         for (SapflowVtEncoderSlot *slot in ctx.slots) {

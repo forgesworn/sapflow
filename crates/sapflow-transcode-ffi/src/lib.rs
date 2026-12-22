@@ -12,9 +12,12 @@ use std::fmt;
 
 use sapflow_hls::codec::{access_unit_avcc, hevc_access_unit_hvcc};
 
+use reorder::{DecodedFrame, ReorderQueue};
+
 mod capi;
 mod ladder;
 mod probe;
+mod reorder;
 
 pub use capi::{
     SapflowTranscodeBatch, SapflowTranscodeCapabilities, SapflowTranscodePacket,
@@ -178,6 +181,9 @@ pub struct SessionTelemetry {
     pub zero_copy_surface: bool,
     /// True when those `IOSurface` allocations carry `Metal` compatibility flags.
     pub metal_compatible_surfaces: bool,
+    /// Decoded frames left out of every rendition because their presentation
+    /// time was not after a frame already encoded.
+    pub frames_dropped_late: u64,
 }
 
 /// Typed boundary and backend errors returned without panicking.
@@ -236,6 +242,11 @@ pub struct TranscodeSession {
     source_codec: CodecKind,
     source_nal_length_size: usize,
     rendition_count: usize,
+    reorder: ReorderQueue,
+    next_token: u64,
+    /// A keyframe request whose frame never reached the encoders.
+    keyframe_owed: bool,
+    frames_dropped_late: u64,
     inner: capi::VtBridgeHandle,
 }
 
@@ -254,6 +265,10 @@ impl TranscodeSession {
             source_codec,
             source_nal_length_size: validated.nal_length_size,
             rendition_count: renditions.len(),
+            reorder: ReorderQueue::default(),
+            next_token: 0,
+            keyframe_owed: false,
+            frames_dropped_late: 0,
             inner,
         })
     }
@@ -264,6 +279,18 @@ impl TranscodeSession {
     }
 
     /// Submits one compressed access unit (wire length-prefixed AVCC/HVCC).
+    ///
+    /// Frames go in decode order and every rendition comes out in presentation
+    /// order. `dts_90khz` must rise from frame to frame and be no later than
+    /// `pts_90khz`, or B-frames cannot be put back in order. A frame is held
+    /// only until `dts_90khz` reaches its presentation time, so a source
+    /// without B-frames gains no delay.
+    ///
+    /// When both times go backwards the frame starts a new timeline, and this
+    /// call first finishes every frame before it, as [`flush`](Self::flush)
+    /// does. Any other frame whose presentation time is not after the last one
+    /// encoded is left out of every rendition and counted in
+    /// [`SessionTelemetry::frames_dropped_late`].
     ///
     /// Returns the output samples that are ready, which may belong to earlier
     /// frames. Scaling and encoding continue after this returns, so their
@@ -302,17 +329,63 @@ impl TranscodeSession {
             &normalised
         };
 
-        self.inner
-            .submit(payload, pts_90khz, dts_90khz, force_keyframe)
+        let earlier = if self.reorder.restarts_at(pts_90khz, dts_90khz) {
+            self.flush()
+        } else {
+            Ok(Vec::new())
+        };
+
+        self.keyframe_owed |= force_keyframe;
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+        let has_picture = self.inner.decode(payload, pts_90khz, dts_90khz, token)?;
+        let decoded = has_picture.then(|| DecodedFrame {
+            token,
+            pts: pts_90khz,
+            force_keyframe: std::mem::take(&mut self.keyframe_owed),
+        });
+
+        let released = self.reorder.accept(decoded, dts_90khz);
+        if let Some(late) = released.late {
+            self.inner.discard(late.token);
+            self.frames_dropped_late += 1;
+            self.keyframe_owed |= late.force_keyframe;
+        }
+        self.encode_in_order(released.ready);
+        let mut samples = earlier?;
+        samples.extend(self.inner.collect()?);
+        Ok(samples)
+    }
+
+    /// Queues frames on every rendition. If the encoders stop taking them, the
+    /// rest are dropped rather than waited for one by one, and the next collect
+    /// or flush reports the failure.
+    fn encode_in_order(&mut self, frames: Vec<DecodedFrame>) {
+        let mut stalled = false;
+        for frame in frames {
+            if stalled {
+                self.inner.discard(frame.token);
+                self.keyframe_owed |= frame.force_keyframe;
+            } else {
+                stalled = !self.inner.encode(&frame);
+            }
+        }
     }
 
     /// Flushes any remaining frames held in the hardware decode/encode pipeline.
+    ///
+    /// The next frame may start again from any timestamp.
     pub fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        let held = self.reorder.finish();
+        self.encode_in_order(held);
         self.inner.flush()
     }
 
     /// Returns measured hardware execution and surface-residency counters.
     pub fn telemetry(&self) -> SessionTelemetry {
-        self.inner.telemetry()
+        SessionTelemetry {
+            frames_dropped_late: self.frames_dropped_late,
+            ..self.inner.telemetry()
+        }
     }
 }

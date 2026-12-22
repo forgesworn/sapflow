@@ -7,6 +7,7 @@ use std::ptr;
 use std::slice;
 
 use crate::ladder::ValidatedSourceConfig;
+use crate::reorder::DecodedFrame;
 use crate::{
     BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
     MAX_RENDITIONS, RenditionSpec, SessionTelemetry, TranscodeError, TranscodeSession,
@@ -429,13 +430,24 @@ mod macos_vt {
             renditions_len: usize,
             out_ctx: *mut *mut c_void,
         ) -> i32;
-        fn sapflow_vt_submit(
+        fn sapflow_vt_decode(
             ctx_ptr: *mut c_void,
             frame_ptr: *const u8,
             frame_len: usize,
             pts_90khz: i64,
             dts_90khz: i64,
+            token: u64,
+            out_has_picture: *mut bool,
+        ) -> i32;
+        fn sapflow_vt_encode(
+            ctx_ptr: *mut c_void,
+            token: u64,
+            pts_90khz: i64,
             force_keyframe: bool,
+        ) -> bool;
+        fn sapflow_vt_discard(ctx_ptr: *mut c_void, token: u64);
+        fn sapflow_vt_collect(
+            ctx_ptr: *mut c_void,
             out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
             out_packets_len: *mut usize,
         ) -> i32;
@@ -585,27 +597,51 @@ mod macos_vt {
             Ok(Self { raw })
         }
 
-        pub(crate) fn submit(
+        /// Decodes one frame and keeps its surface under `token` until
+        /// [`encode`](Self::encode) or [`discard`](Self::discard) takes it.
+        /// Returns whether the decoder produced a picture.
+        pub(crate) fn decode(
             &mut self,
             frame: &[u8],
             pts_90khz: i64,
             dts_90khz: i64,
-            force_keyframe: bool,
-        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
-            let mut pkt_ptr = ptr::null_mut();
-            let mut pkt_len = 0usize;
+            token: u64,
+        ) -> Result<bool, TranscodeError> {
+            let mut has_picture = false;
             let rc = unsafe {
-                sapflow_vt_submit(
+                sapflow_vt_decode(
                     self.raw,
                     frame.as_ptr(),
                     frame.len(),
                     pts_90khz,
                     dts_90khz,
-                    force_keyframe,
-                    &mut pkt_ptr,
-                    &mut pkt_len,
+                    token,
+                    &mut has_picture,
                 )
             };
+            if rc != 0 {
+                return Err(status_err(rc, false));
+            }
+            Ok(has_picture)
+        }
+
+        /// Queues a decoded surface on every rendition and returns whether all of
+        /// them took it. If not, the next [`collect`](Self::collect) or
+        /// [`flush`](Self::flush) reports a failure.
+        pub(crate) fn encode(&mut self, frame: &DecodedFrame) -> bool {
+            unsafe { sapflow_vt_encode(self.raw, frame.token, frame.pts, frame.force_keyframe) }
+        }
+
+        /// Releases a decoded surface without encoding it.
+        pub(crate) fn discard(&mut self, token: u64) {
+            unsafe { sapflow_vt_discard(self.raw, token) };
+        }
+
+        /// Takes the samples that are ready.
+        pub(crate) fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+            let mut pkt_ptr = ptr::null_mut();
+            let mut pkt_len = 0usize;
+            let rc = unsafe { sapflow_vt_collect(self.raw, &mut pkt_ptr, &mut pkt_len) };
             let packets = convert_packets(pkt_ptr, pkt_len)?;
             if rc != 0 {
                 return Err(status_err(rc, false));
@@ -638,6 +674,7 @@ mod macos_vt {
                 hardware_accelerated: st.hardware_accelerated,
                 zero_copy_surface: st.zero_copy_surface,
                 metal_compatible_surfaces: st.metal_compatible_surfaces,
+                ..SessionTelemetry::default()
             }
         }
     }
@@ -663,13 +700,23 @@ impl VtBridgeHandle {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    pub(crate) fn submit(
+    pub(crate) fn decode(
         &mut self,
         _frame: &[u8],
         _pts_90khz: i64,
         _dts_90khz: i64,
-        _force_keyframe: bool,
-    ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        _token: u64,
+    ) -> Result<bool, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    pub(crate) fn encode(&mut self, _frame: &DecodedFrame) -> bool {
+        false
+    }
+
+    pub(crate) fn discard(&mut self, _token: u64) {}
+
+    pub(crate) fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
 

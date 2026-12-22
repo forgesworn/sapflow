@@ -250,8 +250,20 @@ mod macos_hw_tests {
     use sapflow_hls::playlist::{self, RuleCheck};
     use sapflow_hls::{EsIngest, MuxerConfig, PartLookup};
     use sapflow_transcode_ffi::{
-        BackendKind, CodecKind, RenditionSpec, TranscodeSession, probe_capabilities,
+        BackendKind, CodecKind, RenditionSpec, TranscodeSession, TranscodedSample,
+        probe_capabilities,
     };
+
+    /// Whether to run a hardware test. `SAPFLOW_REQUIRE_HARDWARE` turns a skip
+    /// into a failure, so a gate cannot pass without testing anything.
+    fn has_hardware() -> bool {
+        let found = probe_capabilities().backend == BackendKind::VideoToolboxMetal;
+        assert!(
+            found || std::env::var_os("SAPFLOW_REQUIRE_HARDWARE").is_none(),
+            "SAPFLOW_REQUIRE_HARDWARE set but hardware transcoding is unavailable"
+        );
+        found
+    }
 
     fn find_ffmpeg() -> Option<&'static str> {
         let ok = Command::new("ffmpeg")
@@ -268,6 +280,40 @@ mod macos_hw_tests {
     }
 
     fn generate_1080p_fmp4(ffmpeg: &str, frames: u32) -> Vec<u8> {
+        let encoder = ["-c:v", "libx264", "-profile:v", "high", "-bf", "0"];
+        generate_fmp4(ffmpeg, frames, &encoder)
+    }
+
+    /// A source whose B-frames are also used as references, so frames are
+    /// decoded two places away from where they are shown.
+    fn generate_b_pyramid_fmp4(ffmpeg: &str, frames: u32, codec: CodecKind) -> Vec<u8> {
+        let encoder: &[&str] = match codec {
+            CodecKind::H264 => &[
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-bf",
+                "3",
+                "-b_strategy",
+                "0",
+                "-x264-params",
+                "b-pyramid=normal",
+            ],
+            CodecKind::Hevc => &[
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                "log-level=error:bframes=3:b-adapt=0:b-pyramid=1:open-gop=0",
+            ],
+            CodecKind::Av1 => unreachable!(),
+        };
+        generate_fmp4(ffmpeg, frames, encoder)
+    }
+
+    fn generate_fmp4(ffmpeg: &str, frames: u32, encoder: &[&str]) -> Vec<u8> {
         let out = Command::new(ffmpeg)
             .args([
                 "-nostdin",
@@ -281,18 +327,15 @@ mod macos_hw_tests {
                 &frames.to_string(),
                 "-pix_fmt",
                 "yuv420p",
-                "-c:v",
-                "libx264",
-                "-profile:v",
-                "high",
                 "-preset",
                 "ultrafast",
                 "-g",
                 "30",
                 "-keyint_min",
                 "30",
-                "-bf",
-                "0",
+            ])
+            .args(encoder)
+            .args([
                 "-movflags",
                 "+frag_keyframe+empty_moov+default_base_moof",
                 "-f",
@@ -343,12 +386,14 @@ mod macos_hw_tests {
         dts_90k: i64,
     }
 
-    /// Reads the `avcC` record and every video sample from a generated fMP4.
+    /// Reads the `avcC` or `hvcC` record and every video sample from a generated fMP4.
     fn read_source(mp4: &[u8]) -> (Vec<u8>, Vec<SourceFrame>) {
         let (init, mut rest) = parse_init_prefix(mp4).expect("parse generated init");
         let track = init.tracks().next().expect("video track");
-        let TrackCodec::Avc(avc) = track.codec else {
-            panic!("expected avc1 init");
+        let config = match track.codec {
+            TrackCodec::Avc(avc) => avc.raw.to_vec(),
+            TrackCodec::Hevc(hevc) => hevc.raw.to_vec(),
+            other => panic!("unexpected source codec {other:?}"),
         };
         let defaults = init.track_defaults(track.track_id);
         let fallback_duration = defaults.map_or(3_000, |d| d.default_sample_duration);
@@ -383,7 +428,7 @@ mod macos_hw_tests {
                 }
             }
         }
-        (avc.raw.to_vec(), frames)
+        (config, frames)
     }
 
     fn rung(id: u8, codec: CodecKind, width: u16, height: u16, bitrate_bps: u32) -> RenditionSpec {
@@ -426,7 +471,7 @@ mod macos_hw_tests {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;
         };
-        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+        if !has_hardware() {
             return;
         }
         let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 12));
@@ -448,7 +493,7 @@ mod macos_hw_tests {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;
         };
-        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+        if !has_hardware() {
             return;
         }
         let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 12));
@@ -500,7 +545,7 @@ mod macos_hw_tests {
         let Some(ffmpeg) = find_ffmpeg() else {
             return;
         };
-        if probe_capabilities().backend != BackendKind::VideoToolboxMetal {
+        if !has_hardware() {
             return;
         }
 
@@ -544,22 +589,33 @@ mod macos_hw_tests {
         assert!(telemetry.metal_compatible_surfaces);
         assert_eq!(telemetry.gpu_surface_transfers, 90 * 3);
 
-        // Feed each rendition through sapflow-hls EsIngest + RuleCheck + FFmpeg framemd5.
+        assert_eq!(package_and_decode(ffmpeg, &all_samples, 3), [84, 84, 84]);
+    }
+
+    /// Packages every rendition as LL-HLS, checks the playlists and returns how
+    /// many packaged frames FFmpeg decodes from each. The newest part is still
+    /// open, so its frames are not counted.
+    fn package_and_decode(
+        ffmpeg: &str,
+        all_samples: &[TranscodedSample],
+        renditions: usize,
+    ) -> Vec<usize> {
         let cfg = MuxerConfig {
             part_min: Duration::from_millis(200),
             segment_min: Duration::from_secs(1),
             ..MuxerConfig::default()
         };
-        let mut ingests = [EsIngest::new(cfg), EsIngest::new(cfg), EsIngest::new(cfg)];
-        for ing in &mut ingests {
-            ing.set_expect_audio(false);
-        }
+        let mut ingests: Vec<EsIngest> = (0..renditions)
+            .map(|_| {
+                let mut ingest = EsIngest::new(cfg);
+                ingest.set_expect_audio(false);
+                ingest
+            })
+            .collect();
 
         let now = SystemTime::UNIX_EPOCH;
-        let mut per_rendition_counts = [0usize; 3];
-        for pkt in &all_samples {
+        for pkt in all_samples {
             let idx = usize::from(pkt.rendition_index);
-            per_rendition_counts[idx] += 1;
             match pkt.codec {
                 CodecKind::H264 => {
                     let mut au = access_unit_avcc(&pkt.sample_data, 4);
@@ -595,7 +651,7 @@ mod macos_hw_tests {
             }
         }
 
-        assert_eq!(per_rendition_counts, [90, 90, 90]);
+        let mut decoded = Vec::new();
         for (idx, ing) in ingests.iter().enumerate() {
             let muxer = ing.muxer().expect("muxer created");
             assert!(muxer.has_content(), "rendition {idx} has content");
@@ -612,11 +668,202 @@ mod macos_hw_tests {
                     fmp4.extend_from_slice(&p.data);
                 }
             }
-            let decoded = decode_framemd5_count(ffmpeg, &fmp4);
-            assert!(
-                decoded >= 60,
-                "rendition {idx} decoded too few frames: {decoded}"
-            );
+            decoded.push(decode_framemd5_count(ffmpeg, &fmp4));
         }
+        decoded
+    }
+
+    #[test]
+    fn macos_b_frame_sources_come_out_in_presentation_order() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        for codec in [CodecKind::H264, CodecKind::Hevc] {
+            let (config, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 90, codec));
+            assert_eq!(frames.len(), 90);
+            let decode_order: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
+            let mut shown_order = decode_order.clone();
+            shown_order.sort_unstable();
+            assert_ne!(
+                decode_order, shown_order,
+                "{codec:?} source has no B-frames"
+            );
+
+            let samples = finishes(move || {
+                let mut session = TranscodeSession::new(codec, &config, &two_rungs())
+                    .expect("create VideoToolbox session");
+                let mut samples = Vec::new();
+                for frame in &frames {
+                    samples.extend(
+                        session
+                            .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                            .expect("submit hardware frame"),
+                    );
+                }
+                samples.extend(session.flush().expect("flush hardware session"));
+                samples
+            });
+            for rendition in 0..2 {
+                let pts: Vec<i64> = samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                assert_eq!(pts, shown_order, "{codec:?} rendition {rendition} order");
+            }
+            assert_eq!(package_and_decode(ffmpeg, &samples, 2), [84, 84]);
+        }
+    }
+
+    #[test]
+    fn macos_session_survives_being_dropped_with_b_frames_held() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 12, CodecKind::H264));
+        finishes(move || {
+            for count in 1..=frames.len() {
+                let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                    .expect("create VideoToolbox session");
+                for frame in &frames[..count] {
+                    session
+                        .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                        .expect("submit hardware frame");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn macos_session_continues_when_timestamps_start_again() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 30, CodecKind::H264));
+        finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for _ in 0..2 {
+                for frame in &frames {
+                    samples.extend(
+                        session
+                            .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                            .expect("submit hardware frame"),
+                    );
+                }
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+
+            let mut shown_order: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
+            shown_order.sort_unstable();
+            let twice = shown_order.repeat(2);
+            for rendition in 0..2 {
+                let pts: Vec<i64> = samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                assert_eq!(pts, twice, "rendition {rendition} order");
+            }
+            assert_eq!(session.telemetry().frames_dropped_late, 0);
+        });
+    }
+
+    #[test]
+    fn macos_forced_keyframe_stays_on_its_own_frame() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_b_pyramid_fmp4(ffmpeg, 24, CodecKind::H264));
+        // A P-frame: it is decoded before the B-frames that are shown first.
+        let forced = (8..frames.len())
+            .find(|&i| frames[i + 1].pts_90k < frames[i].pts_90k)
+            .expect("a frame shown after the next one decoded");
+        let forced_pts = frames[forced].pts_90k;
+        let samples = finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &two_rungs())
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for (index, frame) in frames.iter().enumerate() {
+                samples.extend(
+                    session
+                        .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, index == forced)
+                        .expect("submit hardware frame"),
+                );
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+            samples
+        });
+        for rendition in 0..2 {
+            let keyframes: Vec<i64> = samples
+                .iter()
+                .filter(|s| s.rendition_index == rendition && s.keyframe)
+                .map(|s| s.pts_90khz)
+                .collect();
+            assert_eq!(keyframes.len(), 2, "rendition {rendition}: {keyframes:?}");
+            assert_eq!(keyframes[1], forced_pts, "rendition {rendition}");
+        }
+    }
+
+    #[test]
+    fn macos_hevc_keyframes_never_open_a_group() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (avcc, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 90));
+        let mut hevc = rung(0, CodecKind::Hevc, 1280, 720, 1_800_000);
+        hevc.allow_b_frames = true;
+        let samples = finishes(move || {
+            let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &[hevc])
+                .expect("create VideoToolbox session");
+            let mut samples = Vec::new();
+            for frame in &frames {
+                samples.extend(
+                    session
+                        .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, false)
+                        .expect("submit hardware frame"),
+                );
+            }
+            samples.extend(session.flush().expect("flush hardware session"));
+            samples
+        });
+        assert!(
+            samples.windows(2).any(|w| w[1].pts_90khz < w[0].pts_90khz),
+            "the encoder made no B-frames"
+        );
+        let mut intra = Vec::new();
+        for sample in &samples {
+            let mut rest = sample.sample_data.as_slice();
+            while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+                let (nal, next) = tail.split_at(u32::from_be_bytes(*len) as usize);
+                let kind = (nal[0] >> 1) & 0x3f;
+                if (16..=21).contains(&kind) {
+                    intra.push((sample.pts_90khz, kind));
+                }
+                rest = next;
+            }
+        }
+        // 19 and 20 are IDR pictures; 21 (CRA) lets later frames use earlier ones.
+        assert!(intra.len() >= 3, "{intra:?}");
+        assert!(
+            intra.iter().all(|&(_, kind)| kind == 19 || kind == 20),
+            "{intra:?}"
+        );
     }
 }
