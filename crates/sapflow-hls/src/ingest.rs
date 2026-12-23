@@ -14,7 +14,10 @@ use crate::codec::{
     self, AAC_FRAME_SAMPLES, AacConfig, AudioConfig, Av1Config, H264Config, HevcConfig, OpusConfig,
     VideoConfig,
 };
-use crate::mpegts_kit::{DemuxConfig, DemuxError, DemuxEvent, Demuxer, PesHeader, StreamType};
+use crate::mpegts_kit::{
+    DemuxConfig, DemuxError, DemuxEvent, Demuxer, PesHeader, PesPacket, Pid, ProgramStream,
+    StreamType,
+};
 use crate::muxer::{ConcertFallback, MuxError, Muxer, MuxerConfig, Update};
 
 use crate::TrackSet;
@@ -140,6 +143,8 @@ pub enum IngestError {
     FragmentLimit,
     /// The program carries a video codec other than H.264.
     UnsupportedVideo,
+    /// The publisher sends more than one video track; one is carried.
+    SeveralVideoTracks,
     /// The held presentation expired before new media recovered it.
     PresentationExpired,
     /// A segment or unsealed media retention exceeded a resource limit.
@@ -167,6 +172,7 @@ impl std::fmt::Display for IngestError {
             Self::FragmentLimit => f.write_str("shared encoded fragment budget exhausted"),
             Self::PresentationExpired => f.write_str("presentation reconnect deadline expired"),
             Self::UnsupportedVideo => f.write_str("video is not H.264"),
+            Self::SeveralVideoTracks => f.write_str("more than one video track"),
             Self::SegmentTooLarge => f.write_str("segment or unsealed media exceeds media limit"),
             Self::InvalidTracks => f.write_str("invalid track set"),
             Self::TrackConflict => f.write_str("track set changed within a connection"),
@@ -199,6 +205,7 @@ struct Program {
     hevc: bool,
     av1: bool,
     other_video: bool,
+    several_video: bool,
     aac: bool,
     opus: bool,
     opus_channels: Option<u8>,
@@ -1090,6 +1097,9 @@ pub struct TsIngest {
     preserve_lead: bool,
     concert_audio: bool,
     h264_aac_only: bool,
+    /// The one audio track played, chosen from the PMT.
+    audio_pid: Option<Pid>,
+    spare_audio_reported: bool,
     // A declared mixed programme can temporarily publish only the AAC
     // it has received. The TS declaration stays fixed. This is the PTS
     // origin for that first epoch, distinct from the first video DTS.
@@ -1233,6 +1243,8 @@ impl TsIngest {
             preserve_lead: false,
             concert_audio: false,
             h264_aac_only: false,
+            audio_pid: None,
+            spare_audio_reported: false,
             prelude: None,
             last_concert_fallback: None,
             concert_resume_after: None,
@@ -1901,17 +1913,28 @@ impl TsIngest {
                     seen: true,
                     ..Program::default()
                 };
+                self.choose_audio(&table.streams);
+                let mut video_pid = None;
                 for stream in &table.streams {
+                    if matches!(
+                        stream.stream_type,
+                        StreamType::H264 | StreamType::Hevc | StreamType::Av1
+                    ) {
+                        program.several_video |= video_pid
+                            .replace(stream.pid)
+                            .is_some_and(|p| p != stream.pid);
+                    }
                     match stream.stream_type {
                         StreamType::H264 => program.h264 = true,
                         StreamType::Hevc | StreamType::Av1 if self.h264_aac_only => {
                             program.other_video = true;
                         }
-                        StreamType::Opus if self.h264_aac_only => {}
                         StreamType::Hevc => program.hevc = true,
                         StreamType::Av1 => program.av1 = true,
-                        StreamType::AdtsAac => program.aac = true,
-                        StreamType::Opus => {
+                        StreamType::AdtsAac if self.audio_pid == Some(stream.pid) => {
+                            program.aac = true;
+                        }
+                        StreamType::Opus if self.audio_pid == Some(stream.pid) => {
                             program.opus = true;
                         }
                         StreamType::Mpeg1Video
@@ -1992,6 +2015,10 @@ impl TsIngest {
                 Ok(())
             }
             DemuxEvent::Pes(pes) => {
+                if self.is_spare_audio(&pes) {
+                    self.report_spare_audio(pes.pid);
+                    return Ok(());
+                }
                 if pes.stream_type == StreamType::Opus {
                     if self.h264_aac_only {
                         return Ok(());
@@ -2023,6 +2050,43 @@ impl TsIngest {
 
     fn program(&self) -> Program {
         self.program
+    }
+
+    /// Picks the one audio track this connection plays: the track already
+    /// chosen while the PMT still lists it, or else the first that can be
+    /// played.
+    fn choose_audio(&mut self, streams: &[ProgramStream]) {
+        let playable = |stream: &&ProgramStream| match stream.stream_type {
+            StreamType::AdtsAac => true,
+            StreamType::Opus => !self.h264_aac_only,
+            _ => false,
+        };
+        self.audio_pid = streams
+            .iter()
+            .filter(playable)
+            .find(|stream| self.audio_pid == Some(stream.pid))
+            .or_else(|| streams.iter().find(playable))
+            .map(|stream| stream.pid);
+    }
+
+    /// Sound on a track other than the chosen one. With none chosen, nothing
+    /// is spare: input with no playable track keeps its own error.
+    fn is_spare_audio(&self, pes: &PesPacket<'_>) -> bool {
+        self.audio_pid.is_some_and(|pid| pid != pes.pid)
+            && (matches!(pes.stream_type, StreamType::AdtsAac | StreamType::Opus)
+                || pes.header.stream_id.is_audio())
+    }
+
+    /// Says once per connection that a track is being ignored.
+    fn report_spare_audio(&mut self, spare: Pid) {
+        if std::mem::replace(&mut self.spare_audio_reported, true) {
+            return;
+        }
+        tracing::warn!(
+            playing = self.audio_pid.map(Pid::as_u16),
+            ignored = spare.as_u16(),
+            "more than one audio track; playing the first"
+        );
     }
 
     fn on_pes_typed(
@@ -2673,6 +2737,9 @@ impl TsIngest {
         }
         if program.other_video {
             return Err(IngestError::UnsupportedVideo);
+        }
+        if program.several_video {
+            return Err(IngestError::SeveralVideoTracks);
         }
         let tracks = match (program.has_video(), program.has_audio()) {
             (true, true) => TrackSet::AudioVideo,
@@ -3420,14 +3487,15 @@ mod declared_topology_tests {
 
     #[test]
     fn h264_aac_only_refuses_modern_video_and_ignores_opus() {
-        use crate::mpegts_kit::{DemuxEvent, ProgramStream, ProgramTable};
+        use crate::mpegts_kit::ProgramTable;
         let program = |types: &[StreamType], only: bool| {
             let mut ingest = TsIngest::new(MuxerConfig::default()).with_h264_aac_only(only);
             let table = ProgramTable {
                 streams: types
                     .iter()
-                    .map(|&stream_type| ProgramStream {
-                        pid: crate::mpegts_kit::Pid::new(0x100).expect("PID"),
+                    .zip(0x100..)
+                    .map(|(&stream_type, pid)| ProgramStream {
+                        pid: Pid::new(pid).expect("PID"),
                         stream_type,
                         raw_stream_type: 0,
                     })
@@ -3445,6 +3513,9 @@ mod declared_topology_tests {
         };
         for modern in [StreamType::Hevc, StreamType::Av1] {
             let types = [StreamType::H264, modern, StreamType::AdtsAac];
+            assert_eq!(program(&types, true), Err(IngestError::UnsupportedVideo));
+            assert_eq!(program(&types, false), Err(IngestError::SeveralVideoTracks));
+            let types = [modern, StreamType::AdtsAac];
             assert_eq!(program(&types, true), Err(IngestError::UnsupportedVideo));
             assert_eq!(program(&types, false), Ok(Some(TrackSet::AudioVideo)));
         }

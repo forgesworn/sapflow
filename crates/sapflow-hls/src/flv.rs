@@ -17,6 +17,9 @@ use crate::muxer::{Muxer, MuxerConfig, Update};
 const CODEC_AVC: u8 = 7;
 const SOUND_AAC: u8 = 10;
 const SOUND_EX_HEADER: u8 = 9;
+/// Enhanced RTMP packet types for tracks beyond the first.
+const EX_AUDIO_MULTITRACK: u8 = 5;
+const EX_VIDEO_MULTITRACK: u8 = 6;
 /// A short contiguous AAC lead while waiting for this connection's IDR.
 /// The total payload budget stays at 8 KiB, even for a very late picture.
 const MAX_LEAD_PACKETS: usize = 8;
@@ -52,6 +55,7 @@ pub struct FlvIngest {
     offered: Option<u64>,
     acknowledged: u64,
     h264_aac_only: bool,
+    spare_audio_reported: bool,
 }
 
 impl FlvIngest {
@@ -120,6 +124,7 @@ impl FlvIngest {
             offered: Some(0),
             acknowledged: 0,
             h264_aac_only: false,
+            spare_audio_reported: false,
         }
     }
 
@@ -287,6 +292,11 @@ impl FlvIngest {
         // end carry no coded media.
         if frame_type == 5 || packet_type == 2 || packet_type == 4 {
             return Ok(Update::default());
+        }
+        // The first track arrives as ordinary tags; multitrack tags carry
+        // the others.
+        if packet_type == EX_VIDEO_MULTITRACK {
+            return Err(IngestError::SeveralVideoTracks);
         }
         let fourcc = &hdr[1..5];
         match fourcc {
@@ -532,6 +542,12 @@ impl FlvIngest {
             return Ok(Update::default());
         };
         let packet_type = hdr[0] & 0x0f;
+        if packet_type == EX_AUDIO_MULTITRACK {
+            if !std::mem::replace(&mut self.spare_audio_reported, true) {
+                tracing::warn!("more than one audio track; playing the first");
+            }
+            return Ok(Update::default());
+        }
         match &hdr[1..5] {
             b"mp4a" => self.handle_aac_audio(ms, packet_type, body, now),
             b"Opus" if self.h264_aac_only => Ok(Update::default()),

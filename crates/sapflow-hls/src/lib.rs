@@ -43,6 +43,9 @@ mod modern_ingest_tests;
 mod mpegts_diff_tests;
 
 #[cfg(test)]
+mod track_choice_tests;
+
+#[cfg(test)]
 mod fmp4_read_tests;
 
 #[cfg(test)]

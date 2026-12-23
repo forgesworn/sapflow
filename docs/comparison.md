@@ -48,7 +48,7 @@ the file at tag v1.21.2.
 | WebRTC in | ✗ | ✓ (README, `webrtc: true` in mediamtx.yml). |
 | Other publish routes: MPEG-TS, RTP, HLS, Media-over-QUIC | ✗ | ✓ (README feature list). |
 | Pull from a remote source (`source:` on a path) | ✗ | ✓ RTSP, RTMP, HLS, UDP MPEG-TS and RTP, SRT, WHEP, MoQT, Raspberry Pi camera (mediamtx.yml). |
-| Codecs through the whole pipeline | partial. H.264 and AAC only. A TS stream whose video is not H.264 is refused (`UnsupportedVideo`, `crates/sapflow-hls/src/ingest.rs`); audio other than AAC is ignored. | ✓ Many (see rows above). Does not transcode: its README describes a media router and lists no transcoding. |
+| Codecs through the whole pipeline | partial. H.264 and AAC only. A TS stream whose video is not H.264 is refused (`UnsupportedVideo`, `crates/sapflow-hls/src/ingest.rs`); audio other than AAC is ignored. A second video track is refused (`SeveralVideoTracks`); of several audio tracks the first plays and the rest are ignored, with one warning in the log. | ✓ Many (see rows above). Does not transcode: its README describes a media router and lists no transcoding. |
 | Several publishers | ✓ `SAPFLOW_MAX_PUBLISHERS`, default 16 per protocol. A second publisher on a live path is refused while the first is sending; one with the same credentials takes over only after `SAPFLOW_TAKEOVER_SILENCE` (default 3 s) of silence, as after a network change (`docs/threat-model.md` T5). | ✓ Many paths. `overridePublisher: true` by default lets a new client disconnect the current publisher and take its place at once (mediamtx.yml). |
 
 ### Output and HLS
@@ -243,7 +243,7 @@ an RTMP publisher from sapflow's own client against a third-party server
 | Scope | Packager only: MPEG-TS and FLV demux in, fMP4, playlists and recording out. No HTTP serving (the server crate does that), no HLS client, no playlist parser. | Muxer, HTTP handler for it, HLS client, and a playlist parser and writer |
 | Output formats | Low-latency fMP4, or whole-segment fMP4 | MPEG-TS, fMP4, Low-Latency |
 | Codecs | H.264 and AAC | AV1, VP9, H265, H264, Opus, FLAC, AAC; KLV on write |
-| Tracks | One video, one audio | One video, several audio |
+| Tracks | One video, one audio. A second video track is refused; spare audio tracks are ignored | One video, several audio |
 | LL-HLS features | Blocking reload, preload hints, `PART-HOLD-BACK` at 3 times the part target (Apple authoring spec 14.3), no delta updates | Blocking reload, preload hints, delta updates, `PART-HOLD-BACK` at 2.5 times the part target, rendition report tags in the playlist package |
 | Apple rule handling | `TARGETDURATION` and `PART-TARGET` fixed once; breaks and discontinuities instead of raising them; every render checked by `RuleCheck`, `scripts/check-playlist.py` and the `muxer_timing` fuzz target | Recomputes both values as the stream runs and logs changes |
 | Memory safety | `unsafe` forbidden | Go; no `unsafe` import in the library's own code (examples excepted) |
