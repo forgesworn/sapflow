@@ -11,18 +11,24 @@ small picture of the same show and let each player choose.
 Do two smaller things first, and build this only when one of the reasons below
 applies.
 
-1. **Refuse a stream that carries two tracks of the same kind.** Sapflow accepts
-   it today and mixes them ([tests below](#what-happens-today)).
+1. **Stop mixing two tracks of the same kind.** Sapflow does this today without
+   reporting an error ([tests below](#what-happens-today)). Refuse a second video
+   track. For a second audio track, use the first and log the other, so that a
+   spare track does not cost the host the show. Refusing it is the stricter
+   alternative.
 2. **If an FFmpeg worker already makes smaller sizes from Sapflow's output, try
-   one-second segments in it.** A player set to stay three segments behind sits
-   6 s behind on two-second segments and 3 s behind on one-second segments. That
-   may recover most of the delay without a Sapflow change. It needs a test: twice
-   as many keyframes cost picture quality at the same bitrate.
+   one-second segments in it.** A player set to stay three segments behind aims
+   for 6 s behind the end of the playlist on two-second segments, and 3 s on
+   one-second segments. The worker's own fetching and encoding time comes on top
+   of both. Test it against the direct Sapflow feed with a visible clock, keep the
+   playlist the same length in seconds, and compare picture quality: twice as many
+   keyframes cost quality at the same bitrate.
 
 Reasons to build two sizes in Sapflow:
 
 - the server has no processor time left for encoding smaller sizes;
-- hosts need 50 or 60 frames a second, or B-frames, and the worker cannot take them;
+- hosts need 50 or 60 frames a second, or B-frames, and the worker's profile or
+  processor budget excludes them;
 - viewers need less delay than one-second whole segments give, and their player
   is set to use the low-latency parts;
 - FFmpeg has to come off the server.
@@ -96,14 +102,18 @@ smaller sizes must leave a two-size stream alone.
 
 | Event | Behaviour |
 |---|---|
-| Small size stops | Its playlist keeps advancing with `EXT-X-GAP`. The main size is unaffected. |
-| Small size returns | It rejoins at the main size's next segment cut. |
+| Small size stops | Its playlist keeps advancing with `EXT-X-GAP`. The main size is unaffected. Viewers who cannot carry the main size will stall. |
+| Small size returns | It rejoins at the main size's next segment cut. Players return to it as described below. |
 | Main size stops, small continues | Treated as today's source interruption. |
 | Connection drops | One interruption and one reconnect wait for both. |
 | Sender returns with one size | The main size resumes and the small one stays as gaps. |
 
 In the hls.js 1.7.4 source, a gap makes the player try another size that has no
-gap at that point, without marking the size as failed. Safari is untested.
+gap at that point. It also counts as a load error against the size with the gap,
+and automatic selection then avoids that size. With the default
+`errorPenaltyExpireMs: 0` the penalty does not expire with time, so a viewer may
+not get back to the small size after it returns. The player must set an expiry.
+Safari is untested.
 
 ### Audio, recording and swarm
 
@@ -148,8 +158,8 @@ can send two sizes to a custom server has not been established.
 
 ## Build order
 
-1. Refuse duplicate video or audio tracks, with a test for each and fuzz seeds.
-   This is worth doing whatever happens to the rest.
+1. Handle duplicate video and audio tracks as recommended above, with a test for
+   each and fuzz seeds. This is worth doing whatever happens to the rest.
 2. The shared timeline and both playlists in `sapflow-hls`, with a fuzz target
    for two-track input.
 3. Server routes, admission and the media budget.
@@ -162,6 +172,7 @@ It passes when:
 - timestamps, discontinuities and target duration match in both sizes through a
   stall, a reconnect and a lost small size;
 - losing the small size causes no stall for viewers on the main size;
+- a throttled viewer can use the small size again after it returns;
 - a throttled player starts to step down within 15 s, returns to the main size
   within 60 s of the connection recovering, and shows no gap over 2.5 s once
   settled;
