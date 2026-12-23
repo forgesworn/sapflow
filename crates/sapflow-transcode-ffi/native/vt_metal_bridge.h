@@ -44,11 +44,15 @@ typedef struct SapflowVtStats {
     bool hardware_accelerated;
     bool zero_copy_surface;
     bool metal_compatible_surfaces;
+    bool real_time_encoding;
 } SapflowVtStats;
 
 void sapflow_vt_probe(SapflowVtProbe *out_probe);
 
+/* `real_time` asks every encoder to pace itself for live frames. Clear it when
+   the whole source is already available. */
 int32_t sapflow_vt_create(
+    bool real_time,
     uint8_t source_codec,
     const uint8_t *sps_ptr,
     size_t sps_len,

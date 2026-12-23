@@ -25,8 +25,9 @@ pub use capi::{
     SapflowTranscodeBatch, SapflowTranscodeCapabilities, SapflowTranscodePacket,
     SapflowTranscodeRendition, SapflowTranscodeStatus, SapflowTranscodeTelemetry,
     sapflow_transcode_batch_free, sapflow_transcode_probe, sapflow_transcode_session_create,
-    sapflow_transcode_session_flush, sapflow_transcode_session_free,
-    sapflow_transcode_session_submit, sapflow_transcode_session_telemetry,
+    sapflow_transcode_session_create_with_mode, sapflow_transcode_session_flush,
+    sapflow_transcode_session_free, sapflow_transcode_session_submit,
+    sapflow_transcode_session_telemetry,
 };
 pub use ladder::{
     ValidatedSourceConfig, decode_wire_ladder, validate_ladder, validate_source_config,
@@ -76,6 +77,36 @@ impl CodecKind {
             Self::H264 => 1,
             Self::Hevc => 2,
             Self::Av1 => 3,
+        }
+    }
+}
+
+/// What a session is for, which decides how its encoders are scheduled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Frames arrive as they are captured. The encoders run in real-time mode.
+    #[default]
+    Live,
+    /// The whole source is already available. The encoders are told not to pace
+    /// themselves for real time, so the job finishes as soon as it can.
+    File,
+}
+
+impl SessionMode {
+    /// Converts a wire mode tag into [`SessionMode`].
+    pub fn from_wire(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Live),
+            1 => Some(Self::File),
+            _ => None,
+        }
+    }
+
+    /// Converts [`SessionMode`] into its wire tag.
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Live => 0,
+            Self::File => 1,
         }
     }
 }
@@ -189,6 +220,9 @@ pub struct SessionTelemetry {
     /// Decoded frames left out of every rendition because their presentation
     /// time had passed, repeated a held frame's, or could not be right.
     pub frames_dropped_late: u64,
+    /// True when every encoder reports that it is in real-time mode, which is
+    /// what [`SessionMode::Live`] asks for.
+    pub real_time_encoding: bool,
 }
 
 /// Typed boundary and backend errors returned without panicking.
@@ -251,16 +285,27 @@ pub struct TranscodeSession {
 }
 
 impl TranscodeSession {
-    /// Opens a hardware transcode session for the given source codec record
+    /// Opens a live hardware transcode session for the given source codec record
     /// (`avcC` or `hvcC`) and target ABR ladder (`1..=8` renditions).
     pub fn new(
         source_codec: CodecKind,
         source_config: &[u8],
         renditions: &[RenditionSpec],
     ) -> Result<Self, TranscodeError> {
+        Self::with_mode(SessionMode::Live, source_codec, source_config, renditions)
+    }
+
+    /// Opens a hardware transcode session as [`new`](Self::new) does, for live
+    /// frames or for a source that is already complete.
+    pub fn with_mode(
+        mode: SessionMode,
+        source_codec: CodecKind,
+        source_config: &[u8],
+        renditions: &[RenditionSpec],
+    ) -> Result<Self, TranscodeError> {
         let validated = validate_source_config(source_codec, source_config)?;
         validate_ladder(validated.width, validated.height, renditions)?;
-        let backend = capi::VtBridgeHandle::create(&validated, renditions)?;
+        let backend = capi::VtBridgeHandle::create(mode, &validated, renditions)?;
         Ok(Self {
             source_codec,
             source_nal_length_size: validated.nal_length_size,

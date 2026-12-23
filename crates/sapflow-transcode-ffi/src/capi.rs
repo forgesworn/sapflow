@@ -11,7 +11,7 @@ use crate::ladder::ValidatedSourceConfig;
 use crate::pipeline::{Backend, Picture};
 use crate::{
     BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
-    MAX_RENDITIONS, RenditionSpec, SessionTelemetry, TranscodeError, TranscodeSession,
+    MAX_RENDITIONS, RenditionSpec, SessionMode, SessionTelemetry, TranscodeError, TranscodeSession,
     TranscodedSample,
 };
 
@@ -202,9 +202,32 @@ pub extern "C" fn sapflow_transcode_probe() -> SapflowTranscodeCapabilities {
     }
 }
 
+/// Opens a live session. See [`sapflow_transcode_session_create_with_mode`].
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn sapflow_transcode_session_create(
+    source_codec: u8,
+    source_config_ptr: *const u8,
+    source_config_len: usize,
+    renditions_ptr: *const SapflowTranscodeRendition,
+    renditions_len: usize,
+    out_handle: *mut *mut c_void,
+) -> SapflowTranscodeStatus {
+    sapflow_transcode_session_create_with_mode(
+        SessionMode::Live.to_wire(),
+        source_codec,
+        source_config_ptr,
+        source_config_len,
+        renditions_ptr,
+        renditions_len,
+        out_handle,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sapflow_transcode_session_create_with_mode(
+    mode: u8,
     source_codec: u8,
     source_config_ptr: *const u8,
     source_config_len: usize,
@@ -233,6 +256,7 @@ pub extern "C" fn sapflow_transcode_session_create(
         if renditions_len == 0 || renditions_len > MAX_RENDITIONS {
             return Err(TranscodeError::InvalidLadder);
         }
+        let mode = SessionMode::from_wire(mode).ok_or(TranscodeError::InvalidConfig)?;
         let codec = CodecKind::from_wire(source_codec).ok_or(TranscodeError::UnsupportedCodec)?;
         // Safety: pointers and lengths validated non-null and bounded above.
         let cfg = unsafe { slice::from_raw_parts(source_config_ptr, source_config_len) };
@@ -253,7 +277,7 @@ pub extern "C" fn sapflow_transcode_session_create(
             });
         }
 
-        let session = TranscodeSession::new(codec, cfg, &renditions)?;
+        let session = TranscodeSession::with_mode(mode, codec, cfg, &renditions)?;
         let raw_handle = Box::into_raw(Box::new(session)) as *mut c_void;
         unsafe {
             *out_handle = raw_handle;
@@ -450,11 +474,13 @@ mod macos_vt {
         hardware_accelerated: bool,
         zero_copy_surface: bool,
         metal_compatible_surfaces: bool,
+        real_time_encoding: bool,
     }
 
     unsafe extern "C" {
         fn sapflow_vt_probe(out_probe: *mut SapflowVtProbe);
         fn sapflow_vt_create(
+            real_time: bool,
             source_codec: u8,
             sps_ptr: *const u8,
             sps_len: usize,
@@ -596,6 +622,7 @@ mod macos_vt {
 
     impl VtBridgeHandle {
         pub(crate) fn create(
+            mode: SessionMode,
             src: &ValidatedSourceConfig,
             renditions: &[RenditionSpec],
         ) -> Result<Self, TranscodeError> {
@@ -618,6 +645,7 @@ mod macos_vt {
             let mut raw = ptr::null_mut();
             let rc = unsafe {
                 sapflow_vt_create(
+                    mode == SessionMode::Live,
                     src.codec.to_wire(),
                     src.sps.as_ptr(),
                     src.sps.len(),
@@ -728,6 +756,7 @@ mod macos_vt {
                 hardware_accelerated: st.hardware_accelerated,
                 zero_copy_surface: st.zero_copy_surface,
                 metal_compatible_surfaces: st.metal_compatible_surfaces,
+                real_time_encoding: st.real_time_encoding,
                 ..SessionTelemetry::default()
             }
         }
@@ -748,6 +777,7 @@ pub(crate) struct VtBridgeHandle;
 #[cfg(not(target_os = "macos"))]
 impl VtBridgeHandle {
     pub(crate) fn create(
+        _mode: SessionMode,
         _src: &ValidatedSourceConfig,
         _renditions: &[RenditionSpec],
     ) -> Result<Self, TranscodeError> {
@@ -888,6 +918,43 @@ mod tests {
                 assert_eq!(session().pipeline.owes_keyframe(), force);
             }
             sapflow_transcode_session_free(handle);
+        }
+    }
+
+    /// Whether the encoders of a session opened by `open` run in real time.
+    fn real_time_after(
+        open: impl FnOnce(*const SapflowTranscodeRendition, *mut *mut c_void) -> SapflowTranscodeStatus,
+    ) -> bool {
+        let mut handle = ptr::null_mut();
+        assert_eq!(open(&rendition(), &mut handle), SapflowTranscodeStatus::Ok);
+        // Safety: the call above returned a live session, which is freed below.
+        let telemetry = unsafe { &*handle.cast::<TranscodeSession>() }.telemetry();
+        sapflow_transcode_session_free(handle);
+        telemetry.real_time_encoding
+    }
+
+    #[test]
+    fn macos_c_callers_choose_the_mode() {
+        if !has_hardware() {
+            return;
+        }
+        let codec = CodecKind::H264.to_wire();
+        assert!(real_time_after(|rendition, out| {
+            sapflow_transcode_session_create(codec, AVCC.as_ptr(), AVCC.len(), rendition, 1, out)
+        }));
+        for (mode, real_time) in [(0, true), (1, false)] {
+            let opened = real_time_after(|rendition, out| {
+                sapflow_transcode_session_create_with_mode(
+                    mode,
+                    codec,
+                    AVCC.as_ptr(),
+                    AVCC.len(),
+                    rendition,
+                    1,
+                    out,
+                )
+            });
+            assert_eq!(opened, real_time, "mode {mode}");
         }
     }
 }

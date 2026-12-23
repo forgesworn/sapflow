@@ -7,8 +7,8 @@ use sapflow_transcode_ffi::{
     SapflowTranscodeBatch, SapflowTranscodeRendition, SapflowTranscodeStatus,
     SapflowTranscodeTelemetry, TranscodeError, decode_wire_ladder, probe_capabilities,
     sapflow_transcode_batch_free, sapflow_transcode_probe, sapflow_transcode_session_create,
-    sapflow_transcode_session_free, sapflow_transcode_session_telemetry, validate_ladder,
-    validate_source_config,
+    sapflow_transcode_session_create_with_mode, sapflow_transcode_session_free,
+    sapflow_transcode_session_telemetry, validate_ladder, validate_source_config,
 };
 
 // Build a valid H.264 `avcC` record via sapflow-hls without hardcoding byte counts.
@@ -205,6 +205,28 @@ fn capi_checks_null_pointers_and_bounds() {
         SapflowTranscodeStatus::InvalidConfig
     );
 
+    // An unknown mode is refused even when everything else is valid.
+    let (avcc, w, h) = sample_avcc_320p();
+    let valid = SapflowTranscodeRendition {
+        width: w,
+        height: h,
+        ..r
+    };
+    handle = ptr::dangling_mut();
+    assert_eq!(
+        sapflow_transcode_session_create_with_mode(
+            2,
+            CodecKind::H264.to_wire(),
+            avcc.as_ptr(),
+            avcc.len(),
+            &valid,
+            1,
+            &mut handle,
+        ),
+        SapflowTranscodeStatus::InvalidConfig
+    );
+    assert!(handle.is_null());
+
     let mut telemetry = SapflowTranscodeTelemetry::default();
     assert_eq!(
         sapflow_transcode_session_telemetry(ptr::null(), &mut telemetry),
@@ -251,8 +273,8 @@ mod macos_hw_tests {
     use sapflow_hls::playlist::{self, RuleCheck};
     use sapflow_hls::{EsIngest, MuxerConfig, PartLookup};
     use sapflow_transcode_ffi::{
-        BackendKind, CodecKind, RenditionSpec, TranscodeError, TranscodeSession, TranscodedSample,
-        probe_capabilities,
+        BackendKind, CodecKind, RenditionSpec, SessionMode, TranscodeError, TranscodeSession,
+        TranscodedSample, probe_capabilities,
     };
 
     /// Whether to run a hardware test. `SAPFLOW_REQUIRE_HARDWARE` turns a skip
@@ -585,38 +607,63 @@ mod macos_hw_tests {
             rung(2, CodecKind::Hevc, 1280, 720, 1_800_000),
         ];
 
-        let mut session = TranscodeSession::new(CodecKind::H264, &avcc, &renditions)
-            .expect("create VideoToolbox session");
+        for mode in [SessionMode::Live, SessionMode::File] {
+            let mut session =
+                TranscodeSession::with_mode(mode, CodecKind::H264, &avcc, &renditions)
+                    .expect("create VideoToolbox session");
 
-        let mut all_samples = Vec::new();
-        for (index, frame) in frames.iter().enumerate() {
-            let batch = session
-                .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, index == 0)
-                .expect("submit hardware frame");
-            all_samples.extend(batch);
+            let mut all_samples = Vec::new();
+            for (index, frame) in frames.iter().enumerate() {
+                let batch = session
+                    .submit_frame(&frame.data, frame.pts_90k, frame.dts_90k, index == 0)
+                    .expect("submit hardware frame");
+                all_samples.extend(batch);
+            }
+            all_samples.extend(session.flush().expect("flush hardware session"));
+
+            // Renditions encode in parallel, but each keeps the source order.
+            let source_pts: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
+            for rendition in 0..3 {
+                let pts: Vec<i64> = all_samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                assert_eq!(pts, source_pts, "rendition {rendition} order");
+            }
+
+            let telemetry = session.telemetry();
+            assert_eq!(telemetry.frames_decoded, 90);
+            assert_eq!(telemetry.frames_encoded, 90 * 3);
+            assert!(telemetry.hardware_accelerated);
+            assert!(telemetry.zero_copy_surface);
+            assert!(telemetry.metal_compatible_surfaces);
+            assert_eq!(telemetry.gpu_surface_transfers, 90 * 3);
+            assert_eq!(telemetry.real_time_encoding, mode == SessionMode::Live);
+
+            // Every rendition has the scheduled keyframes on the same frames. A busy
+            // encoder in file mode may add others, which moves where the open part
+            // starts.
+            for rendition in 0..3u16 {
+                let keyframes: Vec<i64> = all_samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition && s.keyframe)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                let scheduled = [source_pts[0], source_pts[30], source_pts[60]];
+                match mode {
+                    SessionMode::Live => assert_eq!(keyframes, scheduled),
+                    SessionMode::File => {
+                        assert!(scheduled.iter().all(|pts| keyframes.contains(pts)));
+                    }
+                }
+            }
+            let decoded = package_and_decode(ffmpeg, &all_samples, 3);
+            match mode {
+                SessionMode::Live => assert_eq!(decoded, [84, 84, 84]),
+                SessionMode::File => assert!(decoded.iter().all(|n| (84..90).contains(n))),
+            }
         }
-        all_samples.extend(session.flush().expect("flush hardware session"));
-
-        // Renditions encode in parallel, but each keeps the source order.
-        let source_pts: Vec<i64> = frames.iter().map(|f| f.pts_90k).collect();
-        for rendition in 0..3 {
-            let pts: Vec<i64> = all_samples
-                .iter()
-                .filter(|s| s.rendition_index == rendition)
-                .map(|s| s.pts_90khz)
-                .collect();
-            assert_eq!(pts, source_pts, "rendition {rendition} order");
-        }
-
-        let telemetry = session.telemetry();
-        assert_eq!(telemetry.frames_decoded, 90);
-        assert_eq!(telemetry.frames_encoded, 90 * 3);
-        assert!(telemetry.hardware_accelerated);
-        assert!(telemetry.zero_copy_surface);
-        assert!(telemetry.metal_compatible_surfaces);
-        assert_eq!(telemetry.gpu_surface_transfers, 90 * 3);
-
-        assert_eq!(package_and_decode(ffmpeg, &all_samples, 3), [84, 84, 84]);
     }
 
     /// Packages every rendition as LL-HLS, checks the playlists and returns how
@@ -706,6 +753,94 @@ mod macos_hw_tests {
             packaged.push(fmp4);
         }
         packaged
+    }
+
+    #[test]
+    fn macos_scheduled_keyframes_line_up_across_renditions() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (config, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 150));
+
+        // Left to its own interval, the encoder places keyframes differently in each
+        // size once B-frames are on.
+        let ladder = [
+            rung(0, CodecKind::H264, 1280, 720, 2_500_000),
+            rung(1, CodecKind::H264, 854, 480, 1_200_000),
+            rung(2, CodecKind::Hevc, 1280, 720, 1_800_000),
+        ]
+        .map(|r| RenditionSpec {
+            keyframe_interval_frames: 60,
+            allow_b_frames: true,
+            ..r
+        });
+        let scheduled = [0, 60, 120].map(|i: usize| frames[i].pts_90k);
+        for mode in [SessionMode::Live, SessionMode::File] {
+            let mut session = TranscodeSession::with_mode(mode, CodecKind::H264, &config, &ladder)
+                .expect("open session");
+            let mut samples = Vec::new();
+            for f in &frames {
+                samples.extend(
+                    session
+                        .submit_frame(&f.data, f.pts_90k, f.dts_90k, false)
+                        .expect("submit frame"),
+                );
+            }
+            samples.extend(session.flush().expect("flush session"));
+            for rendition in 0..3u16 {
+                let keyframes: Vec<i64> = samples
+                    .iter()
+                    .filter(|s| s.rendition_index == rendition && s.keyframe)
+                    .map(|s| s.pts_90khz)
+                    .collect();
+                match mode {
+                    SessionMode::Live => assert_eq!(keyframes, scheduled, "{rendition}"),
+                    SessionMode::File => assert!(
+                        scheduled.iter().all(|pts| keyframes.contains(pts)),
+                        "rendition {rendition}: {keyframes:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_a_slow_source_keeps_its_keyframe_schedule() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return;
+        };
+        if !has_hardware() {
+            return;
+        }
+        let (config, frames) = read_source(&generate_1080p_fmp4(ffmpeg, 150));
+        // The ladder says 30 fps, but the frames arrive at 10 fps.
+        let ladder = two_rungs().map(|r| RenditionSpec {
+            keyframe_interval_frames: 60,
+            ..r
+        });
+        let mut session =
+            TranscodeSession::new(CodecKind::H264, &config, &ladder).expect("open session");
+        let mut samples = Vec::new();
+        for f in &frames {
+            samples.extend(
+                session
+                    .submit_frame(&f.data, 3 * f.pts_90k, 3 * f.dts_90k, false)
+                    .expect("submit frame"),
+            );
+        }
+        samples.extend(session.flush().expect("flush session"));
+        let scheduled = [0, 60, 120].map(|i: usize| 3 * frames[i].pts_90k);
+        for rendition in 0..2 {
+            let keyframes: Vec<i64> = samples
+                .iter()
+                .filter(|s| s.rendition_index == rendition && s.keyframe)
+                .map(|s| s.pts_90khz)
+                .collect();
+            assert_eq!(keyframes, scheduled, "rendition {rendition}");
+        }
     }
 
     #[test]
