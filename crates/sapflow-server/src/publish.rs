@@ -2219,6 +2219,10 @@ mod publication_capacity_tests {
 mod fragment_tests;
 
 #[cfg(test)]
+#[path = "publish_tracks_tests.rs"]
+mod tracks_tests;
+
+#[cfg(test)]
 mod configured_publication_cap_regression {
     use super::*;
 
