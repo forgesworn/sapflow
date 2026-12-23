@@ -86,23 +86,24 @@ Each cell reads Sapflow / FFmpeg GPU / FFmpeg CPU. Lower is better. All but the 
 
 | Source | Time (ms) | CPU time (ms) | CPU cycles (millions) | Peak memory (MiB) |
 |---|---:|---:|---:|---:|
-| 1080p30 H.264 | 778 / 858 / 852 | 562 / 547 / 1,896 | 1,277 / 1,595 / 5,009 | 211 / 306 / 336 |
-| 1080p60 H.264 | 777 / 853 / 846 | 561 / 534 / 1,886 | 1,249 / 1,578 / 4,974 | 201 / 301 / 331 |
-| 4K30 H.264 | 1,434 / 2,358 / 2,331 | 953 / 1,400 / 6,540 | 1,502 / 2,287 / 13,867 | 488 / 778 / 866 |
-| 4K30 HEVC | 1,448 / 2,303 / 2,389 | 962 / 1,362 / 6,678 | 1,510 / 2,127 / 13,961 | 528 / 1,066 / 1,157 |
-| 4K60 HEVC | 1,450 / 2,332 / 2,342 | 963 / 1,352 / 6,739 | 1,520 / 2,069 / 13,835 | 505 / 1,051 / 1,154 |
-| 8K30 HEVC | 2,245 / 4,458 / 3,803 | 804 / 1,411 / 9,244 | 1,264 / 2,426 / 19,338 | 917 / 3,292 / 3,586 |
-| 1080p30 H.264, four at once | 2,160 / 2,537 / 2,412 | 2,522 / 2,858 / 8,081 | 6,008 / 7,737 / 20,779 | 844 / 1,239 / 1,345 |
-| 4K30 H.264, four at once | 2,188 / 3,287 / 2,531 | 2,440 / 3,760 / 10,286 | 4,291 / 7,258 / 27,086 | 1,758 / 3,113 / 3,641 |
-| 1080p30 H.264, live mode | 1,291 / 1,410 / 1,000 | 885 / 1,034 / 2,316 | 1,394 / 1,770 / 5,185 | 122 / 217 / 251 |
+| 1080p30 H.264 | 766 / 853 / 849 | 476 / 544 / 1,758 | 1,369 / 1,632 / 4,947 | 210 / 307 / 336 |
+| 1080p60 H.264 | 778 / 855 / 851 | 548 / 551 / 1,877 | 1,256 / 1,573 / 5,016 | 201 / 302 / 330 |
+| 4K30 H.264 | 1,432 / 2,360 / 2,378 | 948 / 1,404 / 6,401 | 1,546 / 2,346 / 14,023 | 490 / 780 / 861 |
+| 4K30 HEVC | 1,438 / 2,254 / 2,319 | 677 / 1,166 / 5,862 | 1,796 / 2,334 / 13,722 | 529 / 1,071 / 1,161 |
+| 4K60 HEVC | 1,454 / 2,350 / 2,307 | 945 / 1,366 / 6,488 | 1,498 / 2,164 / 13,547 | 504 / 1,058 / 1,160 |
+| 8K30 HEVC | 2,173 / 4,390 / 3,400 | 580 / 1,112 / 6,904 | 1,391 / 2,608 / 17,787 | 918 / 3,295 / 3,586 |
+| 1080p30 H.264, four at once | 2,170 / 2,595 / 2,966 | 2,411 / 3,079 / 9,032 | 6,040 / 7,715 / 21,095 | 844 / 1,248 / 1,342 |
+| 4K30 H.264, four at once | 2,188 / 3,291 / 2,519 | 2,486 / 3,814 / 10,139 | 4,343 / 7,390 / 27,082 | 1,745 / 3,118 / 3,650 |
+| 1080p30 H.264, live mode | 1,309 / 1,338 / 988 | 900 / 1,015 / 2,247 | 1,386 / 1,768 / 5,300 | 123 / 218 / 251 |
 
-Measured on 22 December 2026 on a `Mac16,5` with 16 cores. Each figure is the median of 5 shuffled rounds after a warm-up, or of 15 for one 1080p30 stream in either mode and for four 4K streams. Sources have 300 frames, or 150 for 8K and for four 4K streams. A separate check found the machine at least 88% idle before each case.
+Measured on 23 December 2026 on a `Mac16,5` with 16 cores. Each figure is the median of 5 shuffled rounds after a warm-up, or of 15 for one 1080p30 stream in either mode and for four 4K streams. Sources have 300 frames, or 150 for 8K and for four 4K streams. A separate check found the machine at least 88% idle before each case. Two cases (4K60 and 8K30) ended with it busy, so they were run again and the second run is given.
 
 ### Interpretation and caveats
 
 - **In file mode Sapflow took the least time and memory in every case,** and in every round.
-- **In file mode one 1080p stream saves no CPU time against FFmpeg's GPU path.** It uses about 20% fewer CPU cycles, but macOS runs them at a lower clock speed. From 4K up both are lower.
-- **In live mode FFmpeg's CPU path finished sooner,** for 2.6 times the CPU time and twice the memory. Times varied widely with the real-time setting on: 857 to 1,316 ms for Sapflow, 1,154 to 1,433 ms for FFmpeg GPU and 930 to 1,129 ms for FFmpeg CPU. This test sends frames as fast as they are accepted, so it does not measure the delay of a live stream.
+- **In file mode one 1080p stream saves little CPU time against FFmpeg's GPU path:** about 12% at 30 fps and none at 60 fps. It uses 16 to 20% fewer CPU cycles. From 4K up both are clearly lower.
+- **CPU time depends on the clock speed macOS picks,** so compare it only within a row. Over three runs that began on a quiet machine, one 4K30 stream took Sapflow 480 to 953 ms of CPU time but 1,502 to 1,784 million cycles. Sapflow stayed below both FFmpeg paths each time.
+- **In live mode FFmpeg's CPU path finished sooner in every round,** for 2.5 times the CPU time and twice the memory. Times vary widely with the real-time setting on: 947 to 1,340 ms for Sapflow, 1,183 to 1,427 ms for FFmpeg GPU and 906 to 1,124 ms for FFmpeg CPU. In a shorter run the same day the order was different, with medians of 805, 904 and 899 ms. This test sends frames as fast as they are accepted, so it does not measure the delay of a live stream.
 - **FFmpeg's CPU path gives the better picture.** Sapflow and FFmpeg's GPU path both use Apple's scaler and score the same, to within 0.1 dB. FFmpeg's CPU path scores about 1 to 4 dB higher from 1080p and 4K, and 6 to 11 dB higher from 8K. The smallest rendition has the widest gap. These are luma PSNR figures over the 114 to 120 frames each program had written of the same kind of source, measured apart from the script with FFmpeg's `psnr` filter against the source scaled three ways (bicubic, area and Lanczos). A cleaner source widens the gap.
 - In a separate Time Profiler run of one 1080p30 stream in file mode, Sapflow's own code was under 1% of its process's CPU time. About half went to Apple's scaler, `VTPixelTransferSession`, and much of the rest to messages to and from the helpers.
 - The script decodes every output with FFmpeg and counts the frames. Sapflow encodes every frame, but leaves the last LL-HLS part open, so its files end up to a fifth of a second early.
