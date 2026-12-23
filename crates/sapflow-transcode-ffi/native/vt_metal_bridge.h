@@ -60,18 +60,43 @@ int32_t sapflow_vt_create(
     size_t renditions_len,
     void **out_ctx);
 
-int32_t sapflow_vt_submit(
+/* Decodes one frame before returning. If `out_has_picture` is set, the surface
+   is kept under `token` until sapflow_vt_encode or sapflow_vt_discard takes it. */
+int32_t sapflow_vt_decode(
     void *ctx_ptr,
     const uint8_t *frame_ptr,
     size_t frame_len,
     int64_t pts_90khz,
     int64_t dts_90khz,
+    uint64_t token,
+    bool *out_has_picture);
+
+/* Queues a kept surface on every rendition. The encoders are given `pts_90khz`
+   plus `clock_offset`, which must rise from call to call, and the offset is taken
+   off again from the packet's times. Waits up to `wait_ns` in all for room, or
+   without limit if it is negative. Returns false if any rendition could not take
+   the surface, and the next collect or flush then reports the failure. */
+bool sapflow_vt_encode(
+    void *ctx_ptr,
+    uint64_t token,
+    int64_t pts_90khz,
+    int64_t clock_offset,
     bool force_keyframe,
+    int64_t wait_ns);
+
+/* Releases a kept surface without encoding it. */
+void sapflow_vt_discard(void *ctx_ptr, uint64_t token);
+
+int32_t sapflow_vt_collect(
+    void *ctx_ptr,
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len);
 
+/* Finishes every queued surface and takes the packets. A rendition that is not
+   done after `wait_ns` is reported as a failure. A negative wait has no limit. */
 int32_t sapflow_vt_flush(
     void *ctx_ptr,
+    int64_t wait_ns,
     SapflowVtEncodedPacket **out_packets_ptr,
     size_t *out_packets_len);
 

@@ -53,6 +53,8 @@ typedef struct SapflowTranscodeRendition {
     uint32_t bitrate_bps;
     uint16_t fps;
     uint16_t keyframe_interval_frames;
+    // Not ready for use: some samples then have a decode time later than their
+    // presentation time.
     bool allow_b_frames;
 } SapflowTranscodeRendition;
 
@@ -61,6 +63,7 @@ typedef struct SapflowTranscodeTelemetry {
     uint64_t frames_encoded;
     uint64_t backend_calls;
     uint64_t gpu_surface_transfers;
+    uint64_t frames_dropped_late;
     bool hardware_accelerated;
     bool zero_copy_surface;
     bool metal_compatible_surfaces;
@@ -85,6 +88,7 @@ typedef struct SapflowTranscodeBatch {
 
 SapflowTranscodeCapabilities sapflow_transcode_probe(void);
 
+// `out_handle` is overwritten, and is null after a failure.
 SapflowTranscodeStatus sapflow_transcode_session_create(
     uint8_t source_codec,
     const uint8_t *source_config_ptr,
@@ -93,9 +97,34 @@ SapflowTranscodeStatus sapflow_transcode_session_create(
     size_t renditions_len,
     void **out_handle);
 
+// Takes frames in decode order. `dts_90khz` must rise from frame to frame and be
+// no later than `pts_90khz`, nor more than a minute earlier. Every rendition comes
+// out in presentation order. A frame is held until `dts_90khz` reaches its
+// presentation time, and no more than 16 are held.
+//
+// When the times jump back by more than half a second, or ahead by more than a
+// minute, the frame starts a new timeline. Every earlier frame is then finished,
+// and the first frame of the new timeline to be shown is a keyframe.
+//
+// Any other frame that has missed its place is left out of every rendition. So is
+// one whose presentation time leaps ahead by more than a minute without its decode
+// time, or is over 198 years from zero. The call still succeeds, and
+// `frames_dropped_late` counts them.
+//
+// With `force_keyframe` this frame is a keyframe in every rendition. If it cannot
+// be encoded, the next frame that is encoded takes the keyframe over.
+//
 // Returns the output samples that are ready, which may belong to earlier frames.
 // Scaling and encoding continue after this returns, so their failures are
-// reported by a later submit or by flush.
+// reported by a later submit or by flush. An encoder that has stopped is waited
+// for about five seconds. A failed scale or encode discards the samples that were
+// ready. Samples already on their way may then not decode, up to the next
+// keyframe, which is the next frame encoded. A frame that does not decode loses
+// no samples, but the decoder may refuse later ones until the source's next
+// keyframe.
+//
+// `out_batch` is overwritten, so free the last one first. It is empty after a
+// failure.
 SapflowTranscodeStatus sapflow_transcode_session_submit(
     void *handle,
     const uint8_t *frame_ptr,
@@ -105,6 +134,10 @@ SapflowTranscodeStatus sapflow_transcode_session_submit(
     bool force_keyframe,
     SapflowTranscodeBatch *out_batch);
 
+// Finishes every frame sent so far, however long the encoders take. The next
+// frame may have any timestamp, and the first one shown after this is a keyframe.
+// After a failure, flush again for any samples that were not lost.
+// `out_batch` is overwritten, as in submit.
 SapflowTranscodeStatus sapflow_transcode_session_flush(
     void *handle,
     SapflowTranscodeBatch *out_batch);
@@ -115,6 +148,7 @@ SapflowTranscodeStatus sapflow_transcode_session_telemetry(
 
 void sapflow_transcode_batch_free(SapflowTranscodeBatch batch);
 
+// Waits for the frames already queued, however long the encoders take.
 void sapflow_transcode_session_free(void *handle);
 
 #ifdef __cplusplus

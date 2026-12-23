@@ -11,10 +11,11 @@ compressed H.264/HEVC in (avcC / hvcC + 4-byte length-prefixed AU)
   -> [safe Rust: validate_source_config + validate_ladder (1..=8 rungs, <=16 MiB AU)]
   -> [Apple macOS native bridge: vt_metal_bridge.m]
        VTDecompressionSession (HW required, NV12 IOSurface + Metal-compatible)
+         -> [safe Rust: ReorderQueue puts B-frames back in presentation order]
          -> one serial queue per rung (at most 4 decoded surfaces waiting)
               |-- same size rung --> direct CVImageBuffer (zero copy, zero scale)
               +-- downscale rung --> VTPixelTransferSession -> IOSurface CVPixelBufferPool
-              -> VTCompressionSession (HW required, RealTime, no B-frames)
+              -> VTCompressionSession (HW required, RealTime, closed groups, no B-frames by default)
   -> compressed H.264/HEVC out (canonical avcC/hvcC + AVCC/HVCC sample)
   -> [sapflow-hls EsIngest + RuleCheck + LL-HLS fMP4]
 ```
@@ -29,11 +30,27 @@ Platform boundary targets:
 
 There is intentionally no silent software transcoding fallback: when a host lacks verified hardware acceleration, `TranscodeSession::new` returns `TranscodeError::UnsupportedBackend`.
 
-Decoding finishes before a submit returns; scaling and encoding do not. A submit can therefore return samples from earlier frames, and a scaling or encoding failure is reported by a later submit or by the flush. Samples within one rendition stay in the order the frames were submitted. Freeing a session waits for the work already queued.
+Decoding finishes before a submit returns; scaling and encoding do not. A submit can therefore return samples from earlier frames, and a scaling or encoding failure is reported by a later submit or by the flush. That failure discards the samples that were ready, so samples already on their way may not decode until the next keyframe, which is the next frame encoded. A source frame that does not decode loses none of those samples, but the decoder may refuse the frames after it until the source's next keyframe.
+
+A submit waits about five seconds in all for encoders that have stopped, however many there are. A flush, and freeing a session, wait for the work already queued however long it takes.
+
+### Frame order
+
+Frames go in decode order and every rendition comes out in presentation order. A decoded frame is held only until the source's decode time reaches its presentation time, so a source whose two times are equal gains no delay. No more than 16 frames are held.
+
+- **Caller's part:** decode times must rise from frame to frame and be no later than presentation times, nor more than a minute earlier. fMP4 with negative composition offsets needs its decode times moved earlier first.
+- **Late frames:** a frame is left out of every rendition, and counted in `SessionTelemetry::frames_dropped_late`, when its presentation time has already passed, repeats a held frame's, leaps ahead by more than a minute without its decode time, or is over 198 years from zero. A wrong time less than a minute ahead is not recognised: its frame is held and shown when the stream reaches that time.
+- **New timelines:** when the times jump back by more than half a second, or ahead by more than a minute, the session finishes every earlier frame, and the first frame shown in the new timeline is a keyframe. A smaller step back counts as a late frame. VideoToolbox requires times that rise for the whole session, so the encoders run on a clock of their own and the output carries the source's times.
+- **Flushing:** a flush also ends the timeline, so the next frame may have any timestamp and the first one shown is a keyframe.
+- **Forced keyframes:** a keyframe asked for on a frame that cannot be encoded moves to the next frame that is.
+
+HEVC renditions use closed groups, so every keyframe is an IDR picture and each segment decodes on its own. A session is refused if an HEVC encoder with B-frames will not close its groups.
+
+`allow_b_frames` is not ready for use. VideoToolbox then gives some samples a decode time later than their presentation time, and the session does not correct it.
 
 ## 2. Boundary safety, privacy and fuzzing
 
-- **`unsafe` confinement:** Workspace `unsafe_code = "deny"` holds across `src/lib.rs`, `src/ladder.rs` and `src/probe.rs`. `unsafe` is confined to `crates/sapflow-transcode-ffi/src/capi.rs` (C ABI entry points with `catch_unwind` + null/bounds guards and `vt_metal_bridge.m` ARC-managed FFI wrappers) and `crates/sapflow-transcode-ffi/native/vt_metal_bridge.m` (compiled only on macOS with `-Wall -Wextra -Werror`).
+- **`unsafe` confinement:** Workspace `unsafe_code = "deny"` holds across `src/lib.rs`, `src/ladder.rs`, `src/pipeline.rs`, `src/probe.rs` and `src/reorder.rs`. `unsafe` is confined to `crates/sapflow-transcode-ffi/src/capi.rs` (C ABI entry points with `catch_unwind` + null/bounds guards and `vt_metal_bridge.m` ARC-managed FFI wrappers) and `crates/sapflow-transcode-ffi/native/vt_metal_bridge.m` (compiled only on macOS with `-Wall -Wextra -Werror`).
 - **Bounds:** `1..=8` renditions per session, `<= 64 KiB` decoder configuration records, `<= 16 MiB` input frames, even dimensions `16..=7680` x `16..=4320` without upscaling above source geometry, `64 kbps..=200 Mbps`, `1..=240` fps and `1..=600` keyframe intervals.
 - **Privacy and distribution:** All processing is local in-process; zero network sockets, zero telemetry uploads, zero persistence and no third-party dependencies added to `THIRD_PARTY_LICENSES.txt` (`101` workspace crates unchanged).
 - **Fuzzing:** `fuzz/fuzz_targets/transcode_config.rs` fuzzes `validate_source_config`, `decode_wire_ladder`, `validate_ladder` and C ABI invalid/bounds guards, achieving `74,448` executions in `61` s under ASan + overflow (`cov: 1462`, `ft: 1881`, `0` crashes/leaks/timeouts). Synthetic scalar seeds under `fuzz/seeds/transcode_config/` are replayed on every `cargo test` run.
@@ -49,8 +66,8 @@ Environment: `Mac16,5` (16-core Apple Silicon arm64), FFmpeg `8.1.2`, `hw-transc
 | Metric | Sapflow VT+IOSurface | FFmpeg 8.1.2 VT | Comparison (per run) |
 |---|---:|---:|---|
 | Wall time | `1,116.6` to `1,309.9` ms | `836.5` to `847.5` ms | FFmpeg `1.32x` to `1.55x` faster wall |
-| Process CPU time (`user + sys`) | `297.6` to `447.0` ms | `1,362.0` to `1,559.0` ms | Sapflow `3.0x` to `4.6x` less CPU |
-| Peak RSS | `67.0` to `68.6` MiB | `220.1` to `221.7` MiB | Sapflow `3.2x` to `3.3x` lower RSS |
+| Process CPU time (`user + sys`) | `297.6` to `447.0` ms | `1,362.0` to `1,559.0` ms | Sapflow `3.0x` to `4.6x` less in its own process |
+| Peak RSS | `67.0` to `68.6` MiB | `220.1` to `221.7` MiB | Sapflow `3.2x` to `3.3x` lower in its own process |
 
 Before each rung had its own queue, the same workload took Sapflow `2,251.5` ms wall, `749.4` ms CPU and `65.5` MiB (FFmpeg `2.67x` faster wall). Decoded output is unchanged: `framemd5` of both renditions matches the earlier build in three runs out of three.
 
@@ -61,8 +78,10 @@ Verified hardware telemetry per Sapflow run (`frames_decoded = 300`, `frames_enc
 
 ### Interpretation and caveats
 
+- **CPU and memory cover each program's own process only.** VideoToolbox does part of its work in Apple's helper processes (`VTDecoderXPCService` and `VTEncoderXPCService`), which these figures leave out for both programs. The whole-system difference is smaller than the table shows.
+- **The FFmpeg command scales on the CPU.** FFmpeg can also scale on the GPU with `scale_vt`, which uses much less CPU than this command. The CPU comparison does not apply to that path.
 - Decoded NV12 surfaces stay in `IOSurface` memory, which avoids the CPU `split`/`scale` pixel transfers in the FFmpeg command.
 - Scaling was the bottleneck, not decoding. `VTPixelTransferSessionTransferImage` blocks until it finishes, and one shared session scaled the rungs one after another: about `1,400` of `2,200` ms. An asynchronous decode was also tried on top of the per-rung queues and made no measurable difference, so decoding stays synchronous.
 - The encoders set `kVTCompressionPropertyKey_RealTime`, which Apple recommends for live work. FFmpeg leaves it off by default. In a separate shuffled comparison (medians of 7 to 9 runs), FFmpeg with `-realtime 1` took `1,047` to `1,065` ms against `1,226` ms for Sapflow, and a prototype of this bridge with the hint off took `818` ms against `887` ms for FFmpeg's default.
-- **Known limitation:** sources with B-frames are not reordered. Frames reach the encoders in decode order, so samples come out with presentation times that go backwards, and LL-HLS packaging then repeats timestamps. A `bf=2` version of this workload left `279` decodable 720p frames instead of `294`. The benchmark and tests use `bf=0`.
-- On M4 Max, end-to-end 3-rung mixed-codec transcoding (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) is also verified into `sapflow-hls` playlists (`RuleCheck` + `framemd5`) via `SAPFLOW_REQUIRE_FFMPEG=1 cargo test -p sapflow-transcode-ffi`.
+- The benchmark source has no B-frames. A `bf=2` version of the same workload also yields `294` decodable frames in both renditions.
+- On M4 Max, end-to-end 3-rung mixed-codec transcoding (`1080p -> 720p H.264 + 480p H.264 + 720p HEVC`) is also verified into `sapflow-hls` playlists (`RuleCheck` + `framemd5`) via `SAPFLOW_REQUIRE_FFMPEG=1 SAPFLOW_REQUIRE_HARDWARE=1 cargo test -p sapflow-transcode-ffi`. Without those two variables the hardware tests skip themselves when FFmpeg or the hardware is missing.

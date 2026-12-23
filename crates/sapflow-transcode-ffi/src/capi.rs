@@ -5,15 +5,17 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::time::Instant;
 
 use crate::ladder::ValidatedSourceConfig;
+use crate::pipeline::{Backend, Picture};
 use crate::{
     BackendKind, CodecKind, HardwareCapabilities, MAX_CONFIG_BYTES, MAX_FRAME_BYTES,
     MAX_RENDITIONS, RenditionSpec, SessionTelemetry, TranscodeError, TranscodeSession,
     TranscodedSample,
 };
 
-#[repr(u8)]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SapflowTranscodeStatus {
     Ok = 0,
@@ -60,6 +62,7 @@ pub struct SapflowTranscodeTelemetry {
     pub frames_encoded: u64,
     pub backend_calls: u64,
     pub gpu_surface_transfers: u64,
+    pub frames_dropped_late: u64,
     pub hardware_accelerated: bool,
     pub zero_copy_surface: bool,
     pub metal_compatible_surfaces: bool,
@@ -210,7 +213,14 @@ pub extern "C" fn sapflow_transcode_session_create(
     out_handle: *mut *mut c_void,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if out_handle.is_null() || source_config_ptr.is_null() || renditions_ptr.is_null() {
+        if out_handle.is_null() {
+            return Err(TranscodeError::NullPointer);
+        }
+        // Safety: non-null, and the caller owns a pointer there.
+        unsafe {
+            out_handle.write(ptr::null_mut());
+        }
+        if source_config_ptr.is_null() || renditions_ptr.is_null() {
             return Err(TranscodeError::NullPointer);
         }
         if source_config_len == 0 || source_config_len > MAX_CONFIG_BYTES {
@@ -252,6 +262,21 @@ pub extern "C" fn sapflow_transcode_session_create(
     })
 }
 
+/// Empties the caller's batch, so that freeing it after a failure does nothing.
+fn empty_batch(out_batch: *mut SapflowTranscodeBatch) -> Result<(), TranscodeError> {
+    if out_batch.is_null() {
+        return Err(TranscodeError::NullPointer);
+    }
+    // Safety: non-null, and the caller owns a batch there. `write` reads nothing.
+    unsafe {
+        out_batch.write(SapflowTranscodeBatch {
+            packets_ptr: ptr::null_mut(),
+            packets_len: 0,
+        });
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn sapflow_transcode_session_submit(
@@ -264,17 +289,27 @@ pub extern "C" fn sapflow_transcode_session_submit(
     out_batch: *mut SapflowTranscodeBatch,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if handle.is_null() || frame_ptr.is_null() || out_batch.is_null() {
+        empty_batch(out_batch)?;
+        if handle.is_null() {
             return Err(TranscodeError::NullPointer);
-        }
-        if frame_len == 0 {
-            return Err(TranscodeError::EmptyFrame);
-        }
-        if frame_len > MAX_FRAME_BYTES {
-            return Err(TranscodeError::FrameTooLarge);
         }
         // Safety: handle owned by caller until `sapflow_transcode_session_free`.
         let session = unsafe { &mut *(handle as *mut TranscodeSession) };
+        let refused = if frame_ptr.is_null() {
+            Some(TranscodeError::NullPointer)
+        } else if frame_len == 0 {
+            Some(TranscodeError::EmptyFrame)
+        } else if frame_len > MAX_FRAME_BYTES {
+            Some(TranscodeError::FrameTooLarge)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            if force_keyframe {
+                session.pipeline.owe_keyframe();
+            }
+            return Err(refused);
+        }
         let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
         let out = session.submit_frame(frame, pts_90khz, dts_90khz, force_keyframe)?;
         unsafe {
@@ -291,7 +326,8 @@ pub extern "C" fn sapflow_transcode_session_flush(
     out_batch: *mut SapflowTranscodeBatch,
 ) -> SapflowTranscodeStatus {
     guard(|| {
-        if handle.is_null() || out_batch.is_null() {
+        empty_batch(out_batch)?;
+        if handle.is_null() {
             return Err(TranscodeError::NullPointer);
         }
         // Safety: handle owned by caller until `sapflow_transcode_session_free`.
@@ -323,6 +359,7 @@ pub extern "C" fn sapflow_transcode_session_telemetry(
                 frames_encoded: t.frames_encoded,
                 backend_calls: t.backend_calls,
                 gpu_surface_transfers: t.gpu_surface_transfers,
+                frames_dropped_late: t.frames_dropped_late,
                 hardware_accelerated: t.hardware_accelerated,
                 zero_copy_surface: t.zero_copy_surface,
                 metal_compatible_surfaces: t.metal_compatible_surfaces,
@@ -429,18 +466,32 @@ mod macos_vt {
             renditions_len: usize,
             out_ctx: *mut *mut c_void,
         ) -> i32;
-        fn sapflow_vt_submit(
+        fn sapflow_vt_decode(
             ctx_ptr: *mut c_void,
             frame_ptr: *const u8,
             frame_len: usize,
             pts_90khz: i64,
             dts_90khz: i64,
+            token: u64,
+            out_has_picture: *mut bool,
+        ) -> i32;
+        fn sapflow_vt_encode(
+            ctx_ptr: *mut c_void,
+            token: u64,
+            pts_90khz: i64,
+            clock_offset: i64,
             force_keyframe: bool,
+            wait_ns: i64,
+        ) -> bool;
+        fn sapflow_vt_discard(ctx_ptr: *mut c_void, token: u64);
+        fn sapflow_vt_collect(
+            ctx_ptr: *mut c_void,
             out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
             out_packets_len: *mut usize,
         ) -> i32;
         fn sapflow_vt_flush(
             ctx_ptr: *mut c_void,
+            wait_ns: i64,
             out_packets_ptr: *mut *mut SapflowVtEncodedPacket,
             out_packets_len: *mut usize,
         ) -> i32;
@@ -584,39 +635,63 @@ mod macos_vt {
             }
             Ok(Self { raw })
         }
+    }
 
-        pub(crate) fn submit(
+    /// The time left until `deadline`, or a negative number to wait for ever.
+    fn wait_ns(deadline: Option<Instant>) -> i64 {
+        deadline.map_or(-1, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            i64::try_from(left.as_nanos()).unwrap_or(i64::MAX)
+        })
+    }
+
+    impl Backend for VtBridgeHandle {
+        fn decode(
             &mut self,
             frame: &[u8],
             pts_90khz: i64,
             dts_90khz: i64,
-            force_keyframe: bool,
-        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
-            let mut pkt_ptr = ptr::null_mut();
-            let mut pkt_len = 0usize;
+            token: u64,
+        ) -> Result<bool, TranscodeError> {
+            let mut has_picture = false;
             let rc = unsafe {
-                sapflow_vt_submit(
+                sapflow_vt_decode(
                     self.raw,
                     frame.as_ptr(),
                     frame.len(),
                     pts_90khz,
                     dts_90khz,
-                    force_keyframe,
-                    &mut pkt_ptr,
-                    &mut pkt_len,
+                    token,
+                    &mut has_picture,
                 )
             };
-            let packets = convert_packets(pkt_ptr, pkt_len)?;
             if rc != 0 {
                 return Err(status_err(rc, false));
             }
-            Ok(packets)
+            Ok(has_picture)
         }
 
-        pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        fn encode(&mut self, picture: Picture, deadline: Option<Instant>) -> bool {
+            unsafe {
+                sapflow_vt_encode(
+                    self.raw,
+                    picture.token,
+                    picture.pts_90khz,
+                    picture.clock_offset,
+                    picture.force_keyframe,
+                    wait_ns(deadline),
+                )
+            }
+        }
+
+        fn discard(&mut self, token: u64) {
+            unsafe { sapflow_vt_discard(self.raw, token) };
+        }
+
+        fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
             let mut pkt_ptr = ptr::null_mut();
             let mut pkt_len = 0usize;
-            let rc = unsafe { sapflow_vt_flush(self.raw, &mut pkt_ptr, &mut pkt_len) };
+            let rc = unsafe { sapflow_vt_collect(self.raw, &mut pkt_ptr, &mut pkt_len) };
             let packets = convert_packets(pkt_ptr, pkt_len)?;
             if rc != 0 {
                 return Err(status_err(rc, false));
@@ -624,7 +699,22 @@ mod macos_vt {
             Ok(packets)
         }
 
-        pub(crate) fn telemetry(&self) -> SessionTelemetry {
+        fn flush(
+            &mut self,
+            deadline: Option<Instant>,
+        ) -> Result<Vec<TranscodedSample>, TranscodeError> {
+            let mut pkt_ptr = ptr::null_mut();
+            let mut pkt_len = 0usize;
+            let wait_ns = wait_ns(deadline);
+            let rc = unsafe { sapflow_vt_flush(self.raw, wait_ns, &mut pkt_ptr, &mut pkt_len) };
+            let packets = convert_packets(pkt_ptr, pkt_len)?;
+            if rc != 0 {
+                return Err(status_err(rc, false));
+            }
+            Ok(packets)
+        }
+
+        fn telemetry(&self) -> SessionTelemetry {
             let mut st = SapflowVtStats::default();
             let rc = unsafe { sapflow_vt_stats(self.raw, &mut st) };
             if rc != 0 {
@@ -638,6 +728,7 @@ mod macos_vt {
                 hardware_accelerated: st.hardware_accelerated,
                 zero_copy_surface: st.zero_copy_surface,
                 metal_compatible_surfaces: st.metal_compatible_surfaces,
+                ..SessionTelemetry::default()
             }
         }
     }
@@ -662,22 +753,141 @@ impl VtBridgeHandle {
     ) -> Result<Self, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
+}
 
-    pub(crate) fn submit(
+#[cfg(not(target_os = "macos"))]
+impl Backend for VtBridgeHandle {
+    fn decode(
         &mut self,
         _frame: &[u8],
         _pts_90khz: i64,
         _dts_90khz: i64,
-        _force_keyframe: bool,
+        _token: u64,
+    ) -> Result<bool, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    fn encode(&mut self, _picture: Picture, _deadline: Option<Instant>) -> bool {
+        false
+    }
+
+    fn discard(&mut self, _token: u64) {}
+
+    fn collect(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
+        Err(TranscodeError::UnsupportedBackend)
+    }
+
+    fn flush(
+        &mut self,
+        _deadline: Option<Instant>,
     ) -> Result<Vec<TranscodedSample>, TranscodeError> {
         Err(TranscodeError::UnsupportedBackend)
     }
 
-    pub(crate) fn flush(&mut self) -> Result<Vec<TranscodedSample>, TranscodeError> {
-        Err(TranscodeError::UnsupportedBackend)
+    fn telemetry(&self) -> SessionTelemetry {
+        SessionTelemetry::default()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// An `avcC` record for a small Main profile source.
+    const AVCC: [u8; 40] = [
+        1, 0x4d, 0x40, 0x0d, 0xff, 0xe1, 0, 25, 0x67, 0x4d, 0x40, 0x0d, 0xec, 0xa0, 0xa0, 0xcf,
+        0xcf, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x78, 0xa1,
+        0x4c, 0xb0, 1, 0, 4, 0x68, 0xef, 0xbc, 0x80,
+    ];
+
+    /// Whether to run a hardware test. `SAPFLOW_REQUIRE_HARDWARE` turns a skip
+    /// into a failure.
+    fn has_hardware() -> bool {
+        let found = crate::probe_capabilities().backend == BackendKind::VideoToolboxMetal;
+        assert!(
+            found || std::env::var_os("SAPFLOW_REQUIRE_HARDWARE").is_none(),
+            "SAPFLOW_REQUIRE_HARDWARE set but hardware transcoding is unavailable"
+        );
+        found
     }
 
-    pub(crate) fn telemetry(&self) -> SessionTelemetry {
-        SessionTelemetry::default()
+    /// One rendition the size of the source.
+    fn rendition() -> SapflowTranscodeRendition {
+        let source = crate::validate_source_config(CodecKind::H264, &AVCC).expect("valid avcC");
+        SapflowTranscodeRendition {
+            id: 0,
+            codec: CodecKind::H264.to_wire(),
+            width: source.width,
+            height: source.height,
+            bitrate_bps: 1_000_000,
+            fps: 30,
+            keyframe_interval_frames: 60,
+            allow_b_frames: false,
+        }
+    }
+
+    /// What a caller has left after freeing an earlier batch.
+    fn freed_batch() -> SapflowTranscodeBatch {
+        SapflowTranscodeBatch {
+            packets_ptr: ptr::dangling_mut(),
+            packets_len: 1,
+        }
+    }
+
+    #[test]
+    fn a_missing_session_empties_the_batch() {
+        let frame = [0u8; 4];
+        let submit = |batch: &mut SapflowTranscodeBatch| {
+            let none = ptr::null_mut();
+            sapflow_transcode_session_submit(none, frame.as_ptr(), 4, 0, 0, false, batch)
+        };
+        let flush = |batch: &mut SapflowTranscodeBatch| {
+            sapflow_transcode_session_flush(ptr::null_mut(), batch)
+        };
+        for call in [&submit as &dyn Fn(&mut _) -> _, &flush] {
+            let mut batch = freed_batch();
+            assert_eq!(call(&mut batch), SapflowTranscodeStatus::NullPointer);
+            assert!(batch.packets_ptr.is_null() && batch.packets_len == 0);
+        }
+    }
+
+    #[test]
+    fn macos_a_refused_frame_empties_the_batch_and_passes_on_its_keyframe() {
+        if !has_hardware() {
+            return;
+        }
+        let frame = [0u8; 4];
+        for (frame_ptr, len, refusal) in [
+            (ptr::null(), 0, SapflowTranscodeStatus::NullPointer),
+            (frame.as_ptr(), 0, SapflowTranscodeStatus::FrameTooLarge),
+            (
+                frame.as_ptr(),
+                MAX_FRAME_BYTES + 1,
+                SapflowTranscodeStatus::FrameTooLarge,
+            ),
+        ] {
+            let mut handle = ptr::null_mut();
+            let opened = sapflow_transcode_session_create(
+                CodecKind::H264.to_wire(),
+                AVCC.as_ptr(),
+                AVCC.len(),
+                &rendition(),
+                1,
+                &mut handle,
+            );
+            assert_eq!(opened, SapflowTranscodeStatus::Ok);
+            // Safety: the call above returned a live session, which is freed below.
+            let session = || unsafe { &*handle.cast::<TranscodeSession>() };
+            for force in [false, true] {
+                let mut batch = freed_batch();
+                let status = sapflow_transcode_session_submit(
+                    handle, frame_ptr, len, 0, 0, force, &mut batch,
+                );
+                assert_eq!(status, refusal);
+                assert!(batch.packets_ptr.is_null() && batch.packets_len == 0);
+                assert_eq!(session().pipeline.owes_keyframe(), force);
+            }
+            sapflow_transcode_session_free(handle);
+        }
     }
 }
