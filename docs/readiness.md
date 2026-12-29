@@ -1,6 +1,6 @@
 # Readiness to replace mediamtx
 
-**29 December 2026:** the v4v live stage now runs on sapflow. No show with an
+As of 29 December 2026 the v4v live stage runs on sapflow. No show with an
 audience is recorded here yet, nor the wired Linux run at 250 and 750 viewers.
 The assessment below dates from 28 October and has not been redone.
 

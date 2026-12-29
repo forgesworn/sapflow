@@ -10,9 +10,9 @@ from each section. The only measured figures quoted are binary and image sizes,
 which that file already records against mediamtx 1.19.1, and a few ingest
 figures in the SRT and RTMP library sections.
 
-**Changed in sapflow since this check (29 December 2026).** The tables below
-still describe `eee669c`, and the other projects' columns have not been
-rechecked. Since then:
+**Changed in sapflow since this check (29 December 2026).** The tables and
+measured sizes below still describe `eee669c`, and the other projects' columns
+have not been rechecked. Since then:
 
 - As of 29 December 2026 the v4v live stage runs on sapflow. No show with an
   audience is recorded here yet, nor the wired Linux run at 250 and 750
@@ -160,10 +160,10 @@ the file at tag v1.21.2.
 
 ## Libraries: ours and the ones they replace
 
-Common facts for every sapflow crate: licence MIT, version 0.1.0 (on
-crates.io for `sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`, `sapflow-core` and
-`sapflow`), `unsafe` denied (the C ABI file in each of three native-binding
-crates is the exception), Rust edition 2024.
+Common facts for every sapflow crate: licence MIT, `unsafe` denied (the C ABI
+file in each of three native-binding crates is the exception), Rust edition
+2024. `sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`, `sapflow-core` and `sapflow`
+are on crates.io: 0.1.0 is the stable release and 0.2.0-rc.1 the prerelease.
 Dependency counts are unique transitive crates on normal edges from
 `Cargo.lock`, so they are not like for like with Go module counts, which are
 the direct requirements in `go.mod` (and include test-only modules).
@@ -316,7 +316,7 @@ the native performance targets are unmeasured
 Use HaishinKit or StreamPack today if you want a ready-made capture-to-network
 SDK for one platform. The sapflow crates are for a single Rust protocol and
 session core shared by both platforms, and they are not yet something to
-adopt: no external consumer exists and no package is published
+adopt: no external consumer exists and no mobile package is published
 (`docs/library-quality-plan.md`, LQ5 and LQ7).
 
 ## Gaps sapflow has today

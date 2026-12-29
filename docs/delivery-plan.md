@@ -1,6 +1,6 @@
 # Delivery plan
 
-**29 December 2026:** the v4v live stage now runs on sapflow, and
+As of 29 December 2026 the v4v live stage runs on sapflow and
 [WHIP ingest](#whip-ingest) is built. No show with an audience is recorded here
 yet, nor the wired Linux run at 250 and 750 viewers. The other task states were
 not reassessed then.
