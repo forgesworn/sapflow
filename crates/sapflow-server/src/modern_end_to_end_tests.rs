@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, atomic::AtomicUsize};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use sapflow_hls::playlist::RuleCheck;
 
 use crate::stream::Registry;
 use crate::test_support::{Pending, app, viewer};
-use crate::{rtmp, srt};
+use crate::{App, rtmp, srt};
 
 fn free_tcp_addr() -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp");
@@ -133,6 +133,55 @@ async fn wait_for_multivariant(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("timed out waiting for multivariant playlist for {event}");
+}
+
+/// An `srt-live-transmit` publisher, for an FFmpeg built without SRT. Killed
+/// when dropped, so a failing test leaves none behind.
+///
+/// It takes its MPEG-TS over UDP and not through a pipe: libsrt 1.5.7 fills a
+/// short pipe read up to a whole packet with zeros, which the server takes for
+/// damaged TS (docs/benchmarks.md, "Found on the way").
+struct SrtSender {
+    child: Child,
+    input: SocketAddr,
+}
+
+impl SrtSender {
+    /// Starts it and waits until the server has its publisher: the sender drops
+    /// any input it reads before it is connected.
+    async fn connect(app: &App, srt_addr: SocketAddr, event: &str) -> Self {
+        let input = free_udp_addr();
+        let child = Command::new("srt-live-transmit")
+            .args(["-q", "-a:no", "-c:1316"])
+            .arg(format!("udp://{input}"))
+            .arg(format!("srt://{srt_addr}?streamid=publish:live/{event}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn srt-live-transmit");
+        let mut sender = Self { child, input };
+        for _ in 0..200 {
+            if app.streams.get(event).is_some() {
+                return sender;
+            }
+            let exited = sender.child.try_wait().expect("srt-live-transmit status");
+            assert!(exited.is_none(), "{event}: srt-live-transmit {exited:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{event}: srt-live-transmit did not connect");
+    }
+
+    /// Where FFmpeg writes, a whole number of TS packets to a datagram.
+    fn url(&self) -> String {
+        format!("udp://{}?pkt_size=1316", self.input)
+    }
+}
+
+impl Drop for SrtSender {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -336,7 +385,7 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
             "Opus",
         ),
     ] {
-        let srt_url = format!("srt://{srt_addr}?streamid=publish:live/{event}");
+        let sender = SrtSender::connect(&app, srt_addr, event).await;
         let mut ff_args = vec![
             "-nostdin".to_owned(),
             "-loglevel".to_owned(),
@@ -353,22 +402,14 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
         ];
         ff_args.extend(v_args.into_iter().map(str::to_owned));
         ff_args.extend(a_args.into_iter().map(str::to_owned));
-        ff_args.extend(["-f".to_owned(), "mpegts".to_owned(), "pipe:1".to_owned()]);
+        ff_args.extend(["-f".to_owned(), "mpegts".to_owned(), sender.url()]);
 
-        let mut ff = std::process::Command::new(&ffmpeg_bin)
+        let ff = Command::new(&ffmpeg_bin)
             .args(&ff_args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ffmpeg srt feed");
-        let ff_out = ff.stdout.take().expect("ffmpeg stdout");
-        let mut tx = Command::new("srt-live-transmit")
-            .args(["-q", "file://con", &srt_url])
-            .stdin(Stdio::from(ff_out))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn srt-live-transmit");
+            .expect("spawn ffmpeg srt feed");
         let ff_join = tokio::task::spawn_blocking(move || ff.wait_with_output().expect("wait ff"));
 
         let mv = wait_for_multivariant(viewer_addr, event, expected_v).await;
@@ -379,11 +420,9 @@ async fn live_server_ingests_hevc_aac_and_h264_opus_over_srt_with_clean_hls_and_
             "ffmpeg srt failed: {}",
             String::from_utf8_lossy(&ff_res.stderr)
         );
+        // Longer than the sender holds what it has read (SRT's latency).
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Ok(None) = tx.try_wait() {
-            let _ = tx.kill();
-            let _ = tx.wait();
-        }
+        drop(sender);
         app.recording_limits.writers_finished().await;
         let rec_dir = scratch.0.join("live").join(event);
         assert!(verify_framemd5_file(&ffmpeg_bin, &latest_recording(&rec_dir)) >= 80);
@@ -415,42 +454,35 @@ async fn h264_aac_only_server_refuses_hevc_over_rtmp_and_srt_and_still_takes_h26
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     // FFmpeg speaks RTMP itself; SRT goes through srt-live-transmit, as above.
-    let publish = |event: &str, codec: &str, over_srt: bool| {
-        let output = if over_srt {
-            "-f mpegts pipe:1".to_owned()
-        } else {
-            format!("-f flv rtmp://{rtmp_addr}/live/{event}")
-        };
-        let args = format!(
-            "-nostdin -loglevel error -re -f lavfi -i testsrc2=size=320x240:rate=30:d=3 \
-             -f lavfi -i sine=frequency=440:sample_rate=48000:d=3 -c:v {codec} \
-             -preset ultrafast -g 30 -bf 0 -pix_fmt yuv420p -c:a aac -ac 2 {output}"
-        );
-        let mut ff = Command::new(&ffmpeg_bin)
-            .args(args.split_whitespace())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ffmpeg");
-        let feed = ff.stdout.take().expect("ffmpeg stdout");
-        let tx = over_srt.then(|| {
-            let url = format!("srt://{srt_addr}?streamid=publish:live/{event}");
-            Command::new("srt-live-transmit")
-                .args(["-q", "file://con", &url])
-                .stdin(Stdio::from(feed))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn srt-live-transmit")
-        });
-        tokio::task::spawn_blocking(move || {
-            let sent = ff.wait().expect("wait ffmpeg").success();
-            if let Some(mut tx) = tx {
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = tx.kill();
-                let _ = tx.wait();
-            }
-            sent
+    let publish = |event: &'static str, codec: &'static str, over_srt: bool| {
+        let (app, ffmpeg_bin) = (app.clone(), ffmpeg_bin.clone());
+        tokio::spawn(async move {
+            let (output, sender) = if over_srt {
+                let sender = SrtSender::connect(&app, srt_addr, event).await;
+                (format!("-f mpegts {}", sender.url()), Some(sender))
+            } else {
+                (format!("-f flv rtmp://{rtmp_addr}/live/{event}"), None)
+            };
+            let args = format!(
+                "-nostdin -loglevel error -re -f lavfi -i testsrc2=size=320x240:rate=30:d=3 \
+                 -f lavfi -i sine=frequency=440:sample_rate=48000:d=3 -c:v {codec} \
+                 -preset ultrafast -g 30 -bf 0 -pix_fmt yuv420p -c:a aac -ac 2 {output}"
+            );
+            tokio::task::spawn_blocking(move || {
+                let sent = Command::new(&ffmpeg_bin)
+                    .args(args.split_whitespace())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("run ffmpeg")
+                    .success();
+                if sender.is_some() {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                sent
+            })
+            .await
+            .expect("ffmpeg task")
         })
     };
     let hevc_rtmp = publish("event-only-hevc-rtmp", "libx265", false);
@@ -472,7 +504,10 @@ async fn h264_aac_only_server_refuses_hevc_over_rtmp_and_srt_and_still_takes_h26
             assert_eq!(status, 404, "{refused} must not be served");
         }
     }
-    let _ = (hevc_rtmp.await, hevc_srt.await);
+    // Both were refused, so FFmpeg's own result does not matter, only that each
+    // publisher ran.
+    hevc_rtmp.await.expect("HEVC over RTMP ran");
+    hevc_srt.await.expect("HEVC over SRT connected");
     assert!(h264_rtmp.await.expect("join") && h264_srt.await.expect("join"));
     app.recording_limits.writers_finished().await;
     let recorded = |event: &str| {

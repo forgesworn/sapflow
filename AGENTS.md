@@ -24,6 +24,7 @@ iOS rules and the mediamtx/gohlslib source they came from.
 
 ```bash
 cargo test --workspace
+scripts/media-tests.sh   # the tests that need FFmpeg 7+ and srt-live-transmit
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 scripts/smoke.sh     # end to end: SRT and RTMP in, LL-HLS out, recording
@@ -33,10 +34,10 @@ python3 scripts/third-party-licences.py   # after dependency changes
 ```
 
 CI (`.github/workflows/ci.yml`) runs the fmt, clippy and test commands above,
-the fuzz regressions plus 60 s per target, and
-`scripts/smoke.sh`. `fuzz-nightly.yml` fuzzes each target for 20 minutes; run
-it by hand for longer campaigns (below). Keep the local commands and the
-workflow in step.
+the fuzz regressions plus 60 s per target, `scripts/smoke.sh` and
+`scripts/media-tests.sh`. `fuzz-nightly.yml` fuzzes each target for 20
+minutes; run it by hand for longer campaigns (below). Keep the local commands
+and the workflow in step.
 
 ## Rust builds: keep them tidy
 

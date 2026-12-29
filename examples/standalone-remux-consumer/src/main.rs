@@ -290,6 +290,9 @@ mod tests {
         {
             return Some("ffmpeg".to_owned());
         }
+        if std::env::var_os("SAPFLOW_REQUIRE_FFMPEG").is_some() {
+            panic!("SAPFLOW_REQUIRE_FFMPEG is set, but `ffmpeg` is missing from PATH");
+        }
         None
     }
 
