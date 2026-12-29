@@ -3,10 +3,10 @@
 [![CI](https://github.com/forgesworn/sapflow/actions/workflows/ci.yml/badge.svg)](https://github.com/forgesworn/sapflow/actions/workflows/ci.yml)
 
 A small live media server in Rust for one job: take a stream over SRT or
-RTMP (H.264 and AAC), serve it as Low-Latency HLS, record it to fragmented
-MP4, and tell your app how the stream is doing. One 3.3 MB binary, a handful
-of environment variables, no `unsafe`. The SRT, RTMP and LL-HLS code is our
-own, written as sans-IO Rust libraries that an iOS or Android app can share.
+RTMP, serve it as Low-Latency HLS, record it to fragmented MP4, and tell your
+app how the stream is doing. One binary, set up with environment variables, no
+`unsafe`. The SRT, RTMP and LL-HLS code is our own, written as sans-IO Rust
+libraries that an iOS or Android app can share.
 
 **Needs:** Rust 1.94+ to build, and a server you run. The internet for SRT or RTMP publishers and viewers, plus an HTTP callback to your app. No money, no account.
 
@@ -51,8 +51,9 @@ in [docs/comparison.md](docs/comparison.md).
 
 - You need RTSP, WebRTC, MPEG-TS/RTP, Media-over-QUIC, or to pull from
   cameras and other servers.
-- You need codecs beyond H.264 and AAC (HEVC, AV1, VP9, Opus, ...), RTMPS,
-  or Enhanced RTMP.
+- You need VP9 or another codec beyond H.264, HEVC, AV1, AAC and Opus, or
+  RTMPS without a TLS front of your own. HEVC, AV1 and Opus, over SRT and
+  Enhanced RTMP, are on `main`; 0.2.0-rc.1 takes H.264 and AAC only.
 - You want an HTTP API, Prometheus metrics, per-path auth rules or hooks
   that run commands.
 - You need delta playlists (`_HLS_skip`) or several renditions.
@@ -63,6 +64,13 @@ recorded", you care about CPU, memory and a small attack surface, and you
 want the protocol code as reusable, fuzzed, memory-safe Rust.
 
 ## Status
+
+As of 29 December 2026 the v4v live stage runs on sapflow. No show with an
+audience is recorded here yet, nor the wired Linux run at 250 and 750 viewers.
+
+WHIP publishing (browsers and OBS over WebRTC) is built on `main`, off by
+default and not for the internet until its remaining tests pass
+([docs/whip-ingest.md](docs/whip-ingest.md)). It is not in 0.2.0-rc.1.
 
 Reviewed 28 October 2026 against `3c7e1aa`: the own HTTP viewer loop,
 Hyper/Axum removal, private Tor publishing and receiver TV player are merged,
@@ -95,6 +103,7 @@ New coding sessions can start with the [Codex handover](docs/codex-handover.md).
 | `sapflow-core` | Shared types: stream paths, callback events. No async runtime |
 | `sapflow-client` | Runtime-free media validation, bounded queues and session policy for apps |
 | `sapflow-ffi` | Typed Swift/Kotlin boundary for the shared core |
+| `sapflow-rtp`, `sapflow-dtls`, `sapflow-whip` | Receive-only WHIP ingest, sans-IO: RTP and SRTP, a DTLS 1.2 server, then ICE-lite, SDP and the session. On `main`, not on crates.io |
 | `sapflow` | The server binary (`crates/sapflow-server`): ingest, HTTP, callbacks, recording |
 
 The server serves viewers from our own Mio HTTP event loop; the Hyper viewer

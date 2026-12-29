@@ -1,14 +1,14 @@
 # sapflow
 
-> A small live media server in pure Rust: SRT or RTMP in (H.264 and AAC), Low-Latency HLS out, recording to fragmented MP4 and a stream-health webhook. One 3.3 MB binary, no `unsafe`, no C dependencies. Its SRT, RTMP and LL-HLS code is its own, written as sans-IO Rust libraries (`sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`). A lightweight alternative to mediamtx for the single job "one encoder in, LL-HLS out". MIT.
+> A small live media server in pure Rust: SRT or RTMP in, Low-Latency HLS out, recording to fragmented MP4 and a stream-health webhook. One binary, no `unsafe`, no C dependencies. Its SRT, RTMP and LL-HLS code is its own, written as sans-IO Rust libraries (`sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`). A lightweight alternative to mediamtx for the single job "one encoder in, LL-HLS out". MIT.
 
 Needs: Rust 1.94+ to build, and a server you run. The internet for SRT or RTMP publishers and viewers, plus an HTTP callback to your app. No money, no account.
 
-Status: experimental. Not yet run in a production show; measurements are from macOS. The latest stable crates on crates.io are 0.1.0, and 0.2.0-rc.1 is a pre-release: `cargo add sapflow-srt` (also `sapflow-rtmp`, `sapflow-hls`, `sapflow-core`), `cargo install sapflow` for the server; API docs on docs.rs. Rust 1.94, edition 2024.
+Status: as of 29 December 2026 the v4v live stage runs on sapflow. No show with an audience is recorded yet, nor the wired Linux run at 250 and 750 viewers; most measurements are from macOS. The latest stable crates on crates.io are 0.1.0, and 0.2.0-rc.1 is a pre-release: `cargo add sapflow-srt` (also `sapflow-rtmp`, `sapflow-hls`, `sapflow-core`), `cargo install sapflow` for the server; API docs on docs.rs. Rust 1.94, edition 2024.
 
 Measured against mediamtx 1.21.2 on one machine (medians of three runs, 250 / 750 LL-HLS viewers all fetching video): CPU 18% / 62% of a core against 60% / 155%; peak memory 69 / 216 MB against 161 / 274 MB; no failed requests in 3.55 million. Its SRT receiver asked for no more retransmissions than libsrt 1.5.7 or gosrt under 2 to 10% loss. Conditions and caveats are in docs/benchmarks.md.
 
-Choose mediamtx instead for RTSP, WebRTC, pulling from cameras, codecs beyond H.264/AAC, RTMPS, an HTTP API or metrics, delta playlists or several renditions.
+Choose mediamtx instead for RTSP, WebRTC, pulling from cameras, codecs beyond H.264, HEVC, AV1, AAC and Opus (H.264 and AAC only in 0.2.0-rc.1 and earlier), RTMPS without a TLS front, an HTTP API or metrics, delta playlists or several renditions.
 
 ## ForgeSworn ecosystem
 
@@ -29,6 +29,7 @@ Choose mediamtx instead for RTSP, WebRTC, pulling from cameras, codecs beyond H.
 - [sapflow-srt listener example](https://github.com/forgesworn/sapflow/blob/main/crates/sapflow-srt/examples/listen.rs): a complete program that accepts callers and prints each payload
 - [sapflow-rtmp](https://github.com/forgesworn/sapflow/blob/main/crates/sapflow-rtmp/README.md): RTMP publishing in pure Rust, sans-IO: the server side of a publish and a publishing client; fuzzed
 - [sapflow-hls](https://github.com/forgesworn/sapflow/blob/main/crates/sapflow-hls/README.md): FLV and MPEG-TS ingest, LL-HLS packaging and playlists following Apple's rules
+- `sapflow-rtp`, `sapflow-dtls`, `sapflow-whip`: receive-only WHIP ingest, sans-IO; on `main`, not on crates.io, and off by default in the server until [its gates](https://github.com/forgesworn/sapflow/blob/main/docs/whip-ingest.md) pass
 - `sapflow-core`, `sapflow-client`, `sapflow-ffi`: shared types, a runtime-free publishing core for apps, and its Swift/Kotlin boundary
 
 ## Running the server

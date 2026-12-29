@@ -6,8 +6,9 @@ It exists to replace mediamtx behind the v4v live stage with something that
 does only what the stage needs, and to give native iOS and Android apps a
 shared Rust core and native SDK.
 
-It is an experiment until milestone 4 says otherwise. Nothing here replaces
-mediamtx in production before the numbers favour it and the user decides.
+As of 29 December 2026 the v4v live stage runs on sapflow. No show with an
+audience is recorded here yet, nor the wired Linux run at 250 and 750 viewers;
+both are still in the [remaining work](#remaining-work).
 
 **Current review (2026-10-28, source `3c7e1aa`):** the own HTTP viewer loop,
 Hyper/Axum removal, private TV publishing and receiver player are merged.
@@ -21,20 +22,25 @@ scope; a historical failure or missing measurement is not a current verdict.
 
 - **Only what the stage needs.** One way in, one way out, recording, one
   callback. No RTSP, transcoding, playback API or config file the size
-  of mediamtx's. WebRTC only as receive-only WHIP ingest, which is designed
-  but not built ([whip-ingest.md](docs/whip-ingest.md)).
-- **Do not hand-roll hostile-input parsers** without a reason. MPEG-TS and
-  H.264 bitstream parsing come from maintained crates. The ingest protocols
-  are the exception: no maintained Rust choice exists for RTMP or SRT, so
-  sapflow carries its own, narrow to what the stage needs (see Decisions),
-  and proves each against the reference implementation before it ships.
+  of mediamtx's. WebRTC only as receive-only WHIP ingest, which is built, off
+  by default and not for the internet until its gates pass
+  ([whip-ingest.md](docs/whip-ingest.md)).
+- **Do not hand-roll hostile-input parsers** without a reason. The ingest
+  protocols are one exception: no maintained Rust choice exists for RTMP or
+  SRT, so sapflow carries its own, narrow to what the stage needs (see
+  Decisions), and proves each against the reference implementation before it
+  ships. MPEG-TS and bitstream parsing are another: they moved from maintained
+  crates to our own `mpegts-kit` and `bitstream-kit`
+  ([bitstream-kit.md](docs/bitstream-kit.md)), and the tests compare ours with
+  those crates.
   WHIP ingest is a deliberate further exception: maintained Rust WebRTC
   stacks exist, and the reasons and gates for our own are in
   [whip-ingest.md](docs/whip-ingest.md#decision-and-how-it-fits-the-goals). Our other code is glue,
   policy and the LL-HLS playlist logic. Anything we parse ourselves gets a
   fuzz target before it faces the internet.
-- **Private by default.** No outbound calls except the configured callback. Do
-  not log viewer IPs unless asked. One shared viewer session, so playlists and
+- **Private by default.** No outbound calls except the configured callback and,
+  if set, the request that asks the app about each publisher. Do not log viewer
+  IPs unless asked. One shared viewer session, so playlists and
   chunk URLs are identical for everyone (cacheable, swarm-friendly), the way
   mediamtx's `hlsCDNSecret` mode behaves.
 - **`unsafe` denied** across the workspace. Only the reviewed `capi.rs` C ABI
@@ -482,8 +488,8 @@ installed-release acceptance remain open under [LQ1 to LQ8](docs/library-quality
 - [ ] Native RelaySwarm playback (B6), then a second rendition and wider
   formats (B7), under their own acceptance gates.
 - [ ] Decide on an OBS adapter and any scenes, mixing or desktop studio work.
-- [ ] Add server capabilities only when a show needs them: RTMPS ingest, HEVC
-  and AV1, delta playlists, metrics, configuration and release binaries.
+- [ ] Add server capabilities only when a show needs them: RTMPS ingest, delta
+  playlists, metrics, configuration and release binaries.
 - [ ] Maintainer: verify completion of the publisher-credential rotation
   previously requested. No current host audit was performed for this review.
   Coordinate affected servers, V4V templates, restarts and saved encoders in a
