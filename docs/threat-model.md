@@ -103,8 +103,8 @@ and the host.
   target 20 minutes, and eight SRT, RTMP, HTTP, TS and FLV targets had five
   hours each on 29 October 2026 without a finding (`fuzz/README.md`). No such
   run is recorded for a WHIP target.
-- Finish WHIP's qualification: publishing from physical phones (A4.3) and
-  TCP 443 against a public address (A0.3), both in
+- Finish WHIP's qualification, including publishing from physical phones
+  (A4.3) and TCP 443 against a public address (A0.3), both in
   [whip-ingest.md](whip-ingest.md).
 - SRT encryption hardening from the M6b review (2026-10-21), all low:
   rate-limit only failed in-session key messages, so a forged one (which

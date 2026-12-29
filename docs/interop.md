@@ -258,7 +258,7 @@ running; `CADDY_NETWORK=host` runs the container on Linux's host network.
 
 ## Not yet tried
 
-- Larix on Android.
+- Larix on Android over RTMP.
 - The phone locked or backgrounded.
 - OBS's Apple hardware encoder; vMix.
 

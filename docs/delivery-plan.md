@@ -1,5 +1,10 @@
 # Delivery plan
 
+**29 December 2026:** the v4v live stage now runs on sapflow, and
+[WHIP ingest](#whip-ingest) is built. No show with an audience is recorded here
+yet, nor the wired Linux run at 250 and 750 viewers. The other task states were
+not reassessed then.
+
 Reviewed 2026-10-28 against `3c7e1aa`, superseding the task states written on
 23 October. It sequences [the current goals](../GOALS.md#remaining-work) and
 names the owner, dependencies and remaining acceptance for each task. Source,
@@ -166,18 +171,19 @@ Goal: other people can build on our crates and SDK. Work queue LQ1 to LQ8 in
 
 ## WHIP ingest
 
-Designed, not built: [whip-ingest.md](whip-ingest.md). W0 gathers evidence
-(captured browser and OBS offers, Opus playback, TCP 443, rate ramp) before
-any code. W1 to W4 carry their own acceptance checks, and W4 includes an
-independent review of the DTLS and SRTP code before WHIP is enabled on a
-public deployment. It can progress independently of the phases above.
+Built (W1 to W3) and off by default: [whip-ingest.md](whip-ingest.md). It is
+not for the internet until W4 passes. The open gates include publishing from
+physical phones (A4.3) and TCP 443 against a public address (A0.3). The
+independent review of the DTLS and SRTP code (A4.4) is
+[recorded as met](whip-evidence/a4.4-security-review-2026-11-12.md) on a
+narrowed scope. The rest can progress independently of the phases above.
 
 ## Phase 5: later
 
 - RelaySwarm peer playback in the apps (B6), after phase 3.
 - A second rendition and wider formats (B7).
-- Server features left out until a show needs them: RTMPS ingest, HEVC and
-  AV1, delta playlists, a metrics endpoint, a config file, release binaries
+- Server features left out until a show needs them: RTMPS ingest, delta
+  playlists, a metrics endpoint, a config file, release binaries
   ([comparison.md](comparison.md), "Gaps sapflow has today").
 
 ## Order
