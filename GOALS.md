@@ -410,7 +410,8 @@ qualification remains open in the resource contract below.
   justifies it; all historical encoder checks used version 5.
 - [ ] Measure Safari delay through the actual Caddy route against mediamtx.
 - [ ] Revalidate rollout and viewer recovery, then complete one real V4V show
-  with mediamtx ready and an explicit maintainer production decision.
+  with mediamtx ready. The production decision is
+  [recorded below](#decisions-made).
 
 Performance evidence PR #14 and harness PR #15 merged on 29 October, with
 current-main CI passing. Screening runs do not establish the wired deployment result.
@@ -533,6 +534,10 @@ installed-release acceptance remain open under [LQ1 to LQ8](docs/library-quality
   does not transcode it. Apple's native HLS players did not decode Opus in
   W0, so a deployment with Apple viewers converts the audio to AAC
   downstream (user's decision, the same day).
+
+- **2026-12-29, production:** the maintainer keeps the v4v live stage on
+  sapflow. A show with an audience and the wired run at 250 and 750 viewers are
+  still to come.
 
 ## Decisions owed by the user
 

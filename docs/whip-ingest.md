@@ -61,8 +61,10 @@ The conditions that came with SRT and RTMP apply, and are gates here:
   example str0m, webrtc-rs, Pion, libwebrtc, libdatachannel or OpenSSL). Run
   them only as black boxes.
 - **Maintained crates where parsing is not the protocol.** Cryptographic
-  primitives, X.509/DER parsing and H.264 bitstream parsing (`h264-reader`)
-  stay third-party. [fmp4-kit](fmp4-kit.md) writes the MP4 boxes.
+  primitives and X.509/DER parsing stay third-party. H.264 bitstream parsing
+  is our own [bitstream-kit](bitstream-kit.md), which has its own fuzz target
+  and is tested against `h264-reader`. [fmp4-kit](fmp4-kit.md) writes the MP4
+  boxes.
 - **A fuzz target for everything we parse**, before it faces the internet.
 - **Differential tests against references**, run as black boxes (see W1 to W4).
 - **An independent review of the DTLS and SRTP code**, by someone other than
