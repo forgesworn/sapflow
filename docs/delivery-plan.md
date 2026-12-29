@@ -1,5 +1,10 @@
 # Delivery plan
 
+As of 29 December 2026 the v4v live stage runs on sapflow and
+[WHIP ingest](#whip-ingest) is built. No show with an audience is recorded here
+yet, nor the wired Linux run at 250 and 750 viewers. The other task states were
+not reassessed then.
+
 Reviewed 2026-10-28 against `3c7e1aa`, superseding the task states written on
 23 October. It sequences [the current goals](../GOALS.md#remaining-work) and
 names the owner, dependencies and remaining acceptance for each task. Source,
@@ -28,7 +33,8 @@ The immediate queue is:
 - [ ] **Then server qualification, 2.1 to 2.5:** performance evidence PR #14
   and harness PR #15 merged on 29 October with current-main CI passing.
   Complete wired Linux/Caddy/HTTP2 load, Safari delay and rollback
-  tests before a real V4V show and the maintainer's production decision.
+  tests before a real V4V show. The production decision is already
+  [recorded](../GOALS.md#decisions-made).
 - [ ] **Next TV acceptance, TV1:** reserve the physical iPhone and name the
   tested build. Pass track changes, a full programme loop, Stop and
   interruption recovery. Simulator and Chrome receipts do not close this gate.
@@ -44,8 +50,8 @@ The immediate queue is:
 Server, TV and native work can progress independently, with each phone reserved
 for one session. The tables below retain owners, dependencies and acceptance
 for the rest of the app/V4V journey, libraries, signed releases and later work.
-Library contracts and consumer checks can progress now; publication and the
-production switch retain their separate maintainer gates.
+Library contracts and consumer checks can progress now; publication and further
+production changes retain their separate maintainer gates.
 
 ## Who carries what
 
@@ -107,8 +113,8 @@ Unblocks: phase 3, and using our app rather than Larix for a show.
 ## Phase 2: the first show on sapflow
 
 Goal: one real V4V show served by sapflow, with a measured mediamtx rollback.
-TV deployment does not complete this production-switch gate. Steps and prior
-rehearsal evidence: [trial-plan.md](trial-plan.md).
+TV deployment does not complete this phase. Steps and prior rehearsal evidence:
+[trial-plan.md](trial-plan.md).
 
 | # | Task | Owner | Needs | Done when |
 |---|------|-------|-------|-----------|
@@ -116,7 +122,7 @@ rehearsal evidence: [trial-plan.md](trial-plan.md).
 | 2.2 | Safari delay through Caddy over HTTP/2, against mediamtx on the same stream | Server work with the maintainer's iPhone | none | A measured figure for each server in the trial plan |
 | 2.3 | Revalidate current V4V viewer recovery during rollback | Maintainer decides; V4V work if needed | Current player and trial build | Observed automatic recovery or explicit reload steps are recorded; the historical stall report is not a current test |
 | 2.4 | Verify the previously requested publisher-credential rotation | Maintainer | Quiet window and private host audit | Affected servers, V4V templates and saved encoders are updated; restarts and a test signal pass; credentials stay private |
-| 2.5 | The show itself, with a qualified encoder such as Larix | Maintainer runs; server work watches | 2.1 to 2.4, current ingest gates and rehearsed rollback | Show and replay complete, or rollback is executed and timed; maintainer records the production decision |
+| 2.5 | The show itself, with a qualified encoder such as Larix | Maintainer runs; server work watches | 2.1 to 2.4, current ingest gates and rehearsed rollback | Show and replay complete, or rollback is executed and timed; maintainer confirms or changes the production decision |
 | 2.6 | Bound retained HLS paths/bytes and slow-viewer ownership | Server work | Retained-media contract and existing admission controls | Exhaustion, final-owner release, reconnect/codec changes, incomplete recordings and slow-response deadlines pass; accounting and RSS stay separate |
 
 Performance PRs [#14](https://github.com/forgesworn/sapflow/pull/14)
@@ -166,18 +172,19 @@ Goal: other people can build on our crates and SDK. Work queue LQ1 to LQ8 in
 
 ## WHIP ingest
 
-Designed, not built: [whip-ingest.md](whip-ingest.md). W0 gathers evidence
-(captured browser and OBS offers, Opus playback, TCP 443, rate ramp) before
-any code. W1 to W4 carry their own acceptance checks, and W4 includes an
-independent review of the DTLS and SRTP code before WHIP is enabled on a
-public deployment. It can progress independently of the phases above.
+Built (W1 to W3) and off by default: [whip-ingest.md](whip-ingest.md). It is
+not for the internet until W4 passes. The open gates include publishing from
+physical phones (A4.3) and TCP 443 against a public address (A0.3). The
+independent review of the DTLS and SRTP code (A4.4) is
+[recorded as met](whip-evidence/a4.4-security-review-2026-11-12.md) on a
+narrowed scope. The rest can progress independently of the phases above.
 
 ## Phase 5: later
 
 - RelaySwarm peer playback in the apps (B6), after phase 3.
 - A second rendition and wider formats (B7).
-- Server features left out until a show needs them: RTMPS ingest, HEVC and
-  AV1, delta playlists, a metrics endpoint, a config file, release binaries
+- Server features left out until a show needs them: RTMPS ingest, delta
+  playlists, a metrics endpoint, a config file, release binaries
   ([comparison.md](comparison.md), "Gaps sapflow has today").
 
 ## Order

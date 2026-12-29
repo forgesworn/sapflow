@@ -4,10 +4,11 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-A small live media server in Rust that will replace mediamtx behind the v4v
-live stage if it measures better. Read `GOALS.md` for scope and milestones,
-`docs/v4v-contract.md` for what v4v expects, and `docs/reference.md` for the
-iOS rules and the mediamtx/gohlslib source they came from.
+A small live media server in Rust, built to replace mediamtx behind the v4v
+live stage, which runs on it as of 29 December 2026. Read `GOALS.md` for scope
+and milestones, `docs/v4v-contract.md` for what v4v expects, and
+`docs/reference.md` for the iOS rules and the mediamtx/gohlslib source they
+came from.
 
 | Crate | Role |
 |-------|------|
@@ -18,6 +19,10 @@ iOS rules and the mediamtx/gohlslib source they came from.
 | `sapflow-client` | Runtime-free native compressed-media validation, bounded queues, session policy and MPEG-TS writing. No camera, codec, network, file or billing runtime. |
 | `sapflow-ffi` | Typed Swift/Kotlin boundary for shared compressed samples and protocol/session state; platform adapters own sockets, TLS and native codecs. |
 | `sapflow-transcode-ffi` | Isolated hardware-first zero-copy ABR transcoding FFI (`VideoToolbox` + `IOSurface` + `Metal`-compatible on macOS), separated from `sapflow` server ingest/packaging. |
+| `sapflow-rtp`, `sapflow-dtls`, `sapflow-whip` | Our own receive-only WHIP ingest, sans-IO: RTP and SRTP; a DTLS 1.2 server; ICE-lite, SDP and the session. Read `docs/whip-ingest.md` first: it bars reading or copying other WebRTC, DTLS or SRTP source. |
+| `sapflow-signet-ffi` | Creator login for the apps through the ForgeSworn NIP-46 client. |
+| `sapflow-realtime-wasm` | Numeric browser boundary for the opaque real-time frame scheduler. |
+| `sapflow-bench` | Benchmark tools: simulated LL-HLS viewers and a lossy UDP proxy. |
 | `sapflow` (`crates/sapflow-server`) | The `sapflow` binary: ingest, HTTP, callbacks, recording. |
 
 ## Run and test

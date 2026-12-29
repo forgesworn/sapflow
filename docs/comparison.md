@@ -10,10 +10,30 @@ from each section. The only measured figures quoted are binary and image sizes,
 which that file already records against mediamtx 1.19.1, and a few ingest
 figures in the SRT and RTMP library sections.
 
+**Changed in sapflow since this check (29 December 2026).** The tables and
+measured sizes below still describe `eee669c`, and the other projects' columns
+have not been rechecked. Since then:
+
+- As of 29 December 2026 the v4v live stage runs on sapflow. No show with an
+  audience is recorded here yet, nor the wired Linux run at 250 and 750
+  viewers.
+- `sapflow`, `sapflow-core`, `sapflow-hls`, `sapflow-rtmp` and `sapflow-srt`
+  are on crates.io at 0.1.0, with 0.2.0-rc.1 as a prerelease.
+- `main` takes HEVC, AV1 and Opus as well as H.264 and AAC, over SRT and
+  Enhanced RTMP. 0.2.0-rc.1 does not.
+- An app can authorise each publisher over HTTP and give each SRT stream its
+  own passphrase. RTMP can sit behind a TLS front that sends PROXY protocol v2.
+- Transport stream and bitstream parsing is our own code, so the dependency
+  counts have changed.
+- `unsafe` is denied rather than forbidden. The exceptions are the C ABI file
+  in each of three native-binding crates, none of which the server uses.
+- Ingest memory, SRT loss and a six-hour run with drops have been measured on
+  Linux.
+
 ## Summary
 
 sapflow is a small live media server written in Rust for one job: take a
-publisher over SRT or RTMP (H.264 and AAC), serve it as one Low-Latency HLS
+publisher over SRT or RTMP, serve it as one Low-Latency HLS
 rendition, record it to fragmented MP4, and send an HTTP callback about its
 health. It was written to replace mediamtx behind the v4v live stage, and it
 is deliberately narrow. mediamtx is a general media router: it ingests RTSP,
@@ -22,15 +42,15 @@ back out, and has an API, metrics, hooks, per-path authentication and a
 playback server. sapflow has none of those and does not intend to.
 
 Pick sapflow if your workload is exactly that one job, you want a single small
-binary with a handful of environment variables, and you accept that it is an
-experiment: it has not run in production, and every measurement so far is from
+binary set up with environment variables, and you accept young software: no
+show with an audience is recorded here yet, and most measurements are from
 macOS (`README.md`, `docs/readiness.md`). Pick mediamtx for anything wider, or
 whenever you need a broadly featured server with official releases today.
 
 The Rust libraries inside sapflow (SRT, RTMP, LL-HLS packaging, a runtime-free
-mobile publishing core) are written to be reusable, but are not published: every
-crate is `publish = false` at version 0.0.0 (`Cargo.toml`), so none is on
-crates.io. Neither number, 0.0.0 nor 1.21.2, says anything about maturity;
+mobile publishing core) are written to be reusable. The SRT, RTMP and LL-HLS
+ones are on crates.io at 0.1.0, with 0.2.0-rc.1 as a prerelease; the mobile core
+is not. No version number, ours or mediamtx's, says anything about maturity;
 compare the evidence rows instead.
 
 ## Feature comparison: sapflow and mediamtx 1.21.2
@@ -96,10 +116,13 @@ the file at tag v1.21.2.
 - You need a protocol sapflow lacks: RTSP (cameras), WebRTC in or out, SRT or
   RTMP output, MPEG-TS or RTP over UDP, Media-over-QUIC, or pulling a stream
   from another server.
-- Your publishers use RTMPS, Enhanced RTMP, HEVC, AV1, VP9, Opus or any codec
-  other than H.264 and AAC, or you need several audio tracks.
-- You need per-user, per-path or per-IP permissions, HTTP or JWT
-  authentication, or authenticated viewers.
+- Your publishers use VP9 or any codec other than H.264, HEVC, AV1, AAC and
+  Opus, or RTMPS with no TLS front of your own, or you need several audio
+  tracks.
+- You need per-user, per-path or per-IP permissions held in the server, JWT
+  authentication, or authenticated viewers. sapflow can ask your app about
+  each publisher over HTTP ([v4v-contract.md](v4v-contract.md)), but keeps no
+  such rules itself.
 - You want a control API, Prometheus metrics, hooks that run commands (for
   example a simulcast relay), a playback server, always-available streams or
   hot configuration reload.
@@ -107,13 +130,13 @@ the file at tag v1.21.2.
   tunable segment and part duration.
 - You run Windows, or a 32-bit ARM board, or want official release binaries and
   an image today.
-- You cannot afford to be the first production user of a single-maintainer
+- You cannot afford to be an early production user of a single-maintainer
   server whose protocol stacks are all new code.
 
 ## Choose sapflow when
 
-- The whole job is: SRT and/or RTMP in (H.264 and AAC), one LL-HLS rendition
-  out, a recording, and a webhook. Nothing else needs to ride on the server.
+- The whole job is: SRT and/or RTMP in, one LL-HLS rendition out, a
+  recording, and a webhook. Nothing else needs to ride on the server.
 - You want one small binary configured by a few environment variables, with no
   config file to maintain (3.5 MB against 50.5 MB for 1.19.1; see
   [benchmarks.md](benchmarks.md) for resource use).
@@ -127,18 +150,20 @@ the file at tag v1.21.2.
   though Safari fell further behind live after each (`docs/interop.md`).
 - You want an SRT passphrase that every caller is required to use, and an SRT
   receiver written with no panicking constructs outside tests (denied by lint)
-  and fuzzed, so far for no more than 20 minutes per target.
+  and fuzzed: 20 minutes a target every night, and five hours each for eight
+  targets on 29 October 2026 (`fuzz/README.md`).
 - You intend to reuse the protocol code in an app: the SRT, RTMP and mobile
   publishing cores are sans-IO Rust with no runtime, camera or socket
   dependency (but see the library status below).
-- You are willing to run an experiment, with mediamtx kept ready as the way
+- You are willing to run young software, with mediamtx kept ready as the way
   back (`docs/readiness.md`, `docs/trial-plan.md`).
 
 ## Libraries: ours and the ones they replace
 
-Common facts for every sapflow crate: licence MIT, version 0.1.0 (on
-crates.io for `sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`, `sapflow-core` and
-`sapflow`), `unsafe` forbidden, Rust edition 2024.
+Common facts for every sapflow crate: licence MIT, `unsafe` denied (the C ABI
+file in each of three native-binding crates is the exception), Rust edition
+2024. `sapflow-srt`, `sapflow-rtmp`, `sapflow-hls`, `sapflow-core` and `sapflow`
+are on crates.io: 0.1.0 is the stable release and 0.2.0-rc.1 the prerelease.
 Dependency counts are unique transitive crates on normal edges from
 `Cargo.lock`, so they are not like for like with Go module counts, which are
 the direct requirements in `go.mod` (and include test-only modules).
@@ -291,18 +316,20 @@ the native performance targets are unmeasured
 Use HaishinKit or StreamPack today if you want a ready-made capture-to-network
 SDK for one platform. The sapflow crates are for a single Rust protocol and
 session core shared by both platforms, and they are not yet something to
-adopt: no external consumer exists and no package is published
+adopt: no external consumer exists and no mobile package is published
 (`docs/library-quality-plan.md`, LQ5 and LQ7).
 
 ## Gaps sapflow has today
 
 Origin server:
 
-- No production use. The first trial is a planned staged one on a single
-  non-critical show, with mediamtx kept running (`docs/readiness.md`).
-- Every benchmark and profile is from macOS. Linux, a wired two-machine run at
-  250 and 750 full viewers, behind a real Caddy, and a show-length soak are all
-  open (`docs/readiness.md`, section 3).
+- No show with an audience is recorded yet. The v4v live stage runs on sapflow
+  as of 29 December 2026 (`docs/readiness.md`).
+- Most benchmarks and profiles are from macOS. Ingest memory, SRT loss and a
+  six-hour run with drops have been measured on Linux
+  ([benchmarks.md](benchmarks.md),
+  [retained-media-contract.md](retained-media-contract.md)). A wired Linux run
+  at 250 and 750 full viewers behind Caddy is still open.
 - The one side-by-side delay test against mediamtx put sapflow several seconds
   further behind in Safari over HTTP/1.1, because its target duration was 3
   against 2. It has not been repeated through Caddy over HTTP/2
@@ -310,39 +337,39 @@ Origin server:
 - sapflow does not serve TLS or HTTP/2 itself, and Safari only takes the
   low-latency position over HTTP/2, so a proxy is mandatory for Safari
   (`docs/interop.md`).
-- Ingest is H.264 and AAC only, over SRT and plain RTMP. No RTMPS server, no
-  Enhanced RTMP, no HEVC or AV1, no RTSP, no WebRTC, no MPEG-TS over UDP.
+- Ingest is SRT, RTMP and Enhanced RTMP, with H.264, HEVC or AV1 video and AAC
+  or Opus audio. No VP9, no RTMPS server, no RTSP, no WebRTC, no MPEG-TS over
+  UDP.
 - One output: HLS. No SRT or RTMP out, no relay, no WebRTC monitor
   (`docs/readiness.md`, section 4).
 - One video rendition, no delta playlists, no MPEG-TS HLS, no tunable segment or
   part duration.
-- Authentication is one global publisher credential, or scoped sessions through
-  the loopback control API. Viewers are unauthenticated. No roles, JWT or
-  per-path rules.
+- Publisher authentication is one global credential, a request to your app for
+  each publisher, or scoped sessions through the loopback control API. Viewers
+  are unauthenticated. No roles, JWT or per-path rules.
 - No metrics endpoint, no general API, no hooks that run commands. Observability
   is logs and the `health` webhook.
 - No config file and no hot reload.
 - No Windows build or test is recorded, and there are no release binaries.
 - Larix's first SRT attempt sometimes connects and sends no data, unexplained
-  (`docs/interop.md`). vMix, Larix on Android and a locked phone are untried.
+  (`docs/interop.md`). vMix and a locked phone are untried.
 - One maintainer, and both ingest protocols are our own code with no upstream
   to lean on. Mitigations are fuzzing, the libsrt loss comparison and the
   mediamtx fallback (`docs/readiness.md`, section 4).
 
 Libraries:
 
-- Not yet on crates.io: the libraries are prepared at 0.1.0
-  (`docs/crates-io-plan.md`), with no API stability promise beyond 0.x, migration policy or external consumer
+- On crates.io at 0.1.0, with 0.2.0-rc.1 as a prerelease. There is no API
+  stability promise beyond 0.x, and no outside user is recorded
   (`docs/library-quality-plan.md`).
 - SRT: live mode only, handshake version 5 only, AES-128 and AES-256 in CTR
   mode only (no GCM, no AES-192), no FEC, bonding, rendezvous or file mode. The
   stream ID and its credentials are always visible; media encryption does not
   hide them (`docs/threat-model.md`). A full encrypted qualification matrix is
   open (`GOALS.md`, M6).
-- Fuzzing: ten targets ran 20 minutes each on GitHub on 2026-10-21 with no
-  crash. Targets added after that (including `own_srt_caller`) have only 60 s
-  CI runs on record, and no target has run for hours (`docs/readiness.md`,
-  `fuzz/README.md`).
+- Fuzzing: every target runs for 20 minutes a night on GitHub. Eight,
+  including `own_srt_caller`, ran for five hours each on 29 October 2026 with
+  no crash. No other run of hours is recorded (`fuzz/README.md`).
 - Mobile: no physical-device acceptance, only H.264 and AAC-LC, and no
   capture or codec code in the libraries by design
   (`docs/mobile-delivery-status.md`).

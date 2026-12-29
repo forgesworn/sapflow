@@ -4,7 +4,9 @@ Status: design, 10 November 2026, updated 12 November 2026. The WHIP
 libraries `sapflow-rtp`, `sapflow-dtls` and `sapflow-whip` are built and
 wired into the server (W1 to W3), but WHIP stays off unless
 `SAPFLOW_WHIP_ADDR` is set. It does not face the internet before the gates
-in [Delivery and gates](#delivery-and-gates) pass.
+in [Delivery and gates](#delivery-and-gates) pass. On 29 December 2026 the
+open ones include publishing from physical phones (A4.3) and TCP 443 against a
+public address (A0.3).
 
 WHIP (RFC 9725) lets a publisher send live media over WebRTC after a single
 HTTP exchange. A browser can publish with no app installed, and OBS 30 and
@@ -59,8 +61,10 @@ The conditions that came with SRT and RTMP apply, and are gates here:
   example str0m, webrtc-rs, Pion, libwebrtc, libdatachannel or OpenSSL). Run
   them only as black boxes.
 - **Maintained crates where parsing is not the protocol.** Cryptographic
-  primitives, X.509/DER parsing and H.264 bitstream parsing (`h264-reader`)
-  stay third-party. [fmp4-kit](fmp4-kit.md) writes the MP4 boxes.
+  primitives and X.509/DER parsing stay third-party. H.264 bitstream parsing
+  is our own [bitstream-kit](bitstream-kit.md), which has its own fuzz target
+  and is tested against `h264-reader`. [fmp4-kit](fmp4-kit.md) writes the MP4
+  boxes.
 - **A fuzz target for everything we parse**, before it faces the internet.
 - **Differential tests against references**, run as black boxes (see W1 to W4).
 - **An independent review of the DTLS and SRTP code**, by someone other than
