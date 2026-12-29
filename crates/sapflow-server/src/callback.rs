@@ -991,6 +991,7 @@ mod tests {
             audio: true,
             breaks: 0,
             transport_dropped: None,
+            delivered: Default::default(),
         })
     }
     fn completion() -> StreamEvent {

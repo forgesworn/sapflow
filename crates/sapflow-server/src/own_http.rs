@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
+use sapflow_core::delivery::Delivery;
 use sapflow_hls::playlist::{self, Chunk};
 use sapflow_hls::{PartLookup, Readiness};
 
@@ -283,9 +284,30 @@ enum Request {
     },
 }
 
+/// What an answer depends on beside the request, and counts by.
+#[derive(Default)]
+struct Ask {
+    /// HEAD, which sends no media.
+    head_only: bool,
+    /// How often the stream had changed when this was last told to wait.
+    waited: Option<u64>,
+}
+
+impl Ask {
+    /// Under the stream's lock, so no change falls between the check and the
+    /// count: the request has its answer, or waits for another change.
+    fn settle(&mut self, delivery: &mut Delivery, answered: bool) {
+        if !answered {
+            self.waited = Some(delivery.changes());
+        } else if let Some(waited) = self.waited.take() {
+            delivery.answered(waited, Instant::now());
+        }
+    }
+}
+
 struct Parked {
     request: Request,
-    head_only: bool,
+    ask: Ask,
     deadline: Instant,
     /// The stream's version when last checked: re-check only after it moves.
     seen: u64,
@@ -645,8 +667,8 @@ fn drive(
         }
         if let Some(mut p) = conn.parked.take() {
             let seen = stream_of(&p.request).version();
-            match answer(app, &p.request) {
-                Some(r) => respond(conn, r, p.head_only, now),
+            match answer(app, &p.request, &mut p.ask) {
+                Some(r) => respond(conn, r, p.ask.head_only, now),
                 None if now >= p.deadline => {
                     respond(conn, Response::empty("503 Service Unavailable"), false, now)
                 }
@@ -749,24 +771,27 @@ fn take_request(app: &App, conn: &mut Conn, now: Instant) -> bool {
     }
     conn.close_after = req.close;
     conn.keep_alive_10 = req.keep_alive_10;
-    let head_only = req.method == Method::Head;
+    let mut ask = Ask {
+        head_only: req.method == Method::Head,
+        waited: None,
+    };
     match route(app, req.method, &req.target) {
         Ok(request) => {
             let seen = stream_of(&request).version();
-            match answer(app, &request) {
-                Some(r) => respond(conn, r, head_only, now),
+            match answer(app, &request, &mut ask) {
+                Some(r) => respond(conn, r, ask.head_only, now),
                 None => {
                     let deadline = now + block_limit(stream_of(&request));
                     conn.parked = Some(Parked {
                         request,
-                        head_only,
+                        ask,
                         deadline,
                         seen,
                     });
                 }
             }
         }
-        Err(r) => respond(conn, r, head_only, now),
+        Err(r) => respond(conn, r, ask.head_only, now),
     }
     true
 }
@@ -876,7 +901,8 @@ fn route(app: &App, method: Method, target: &str) -> Result<Request, Response> {
 }
 
 /// The response if it can be given now, `None` if the request must wait.
-fn answer(app: &App, request: &Request) -> Option<Response> {
+/// Counts the media it sends and how late it was, for the health callback.
+fn answer(app: &App, request: &Request, ask: &mut Ask) -> Option<Response> {
     let not_found = || Some(Response::not_found());
     match request {
         Request::Multivariant(stream) => match stream.lock().multivariant.clone() {
@@ -892,27 +918,22 @@ fn answer(app: &App, request: &Request) -> Option<Response> {
                 .ingest
                 .muxer()
                 .map_or(Readiness::Wait, |m| m.readiness(*msn, *part));
-            match readiness {
-                Readiness::BadRequest => Some(Response::empty("400 Bad Request")),
-                Readiness::Ready => {
-                    if !app.config.low_latency {
-                        return st
-                            .conventional_playlist()
-                            .map(|body| Response::ok(body, PLAYLIST_TYPE, "no-cache"));
-                    }
-                    st.media
-                        .clone()
-                        .map(|b| Response::ok(b, PLAYLIST_TYPE, "no-cache"))
-                }
+            let playlist = match readiness {
+                Readiness::BadRequest => return Some(Response::empty("400 Bad Request")),
+                Readiness::Ready if app.config.low_latency => st.media.clone(),
+                Readiness::Ready => st.conventional_playlist(),
                 Readiness::Wait => None,
-            }
+            };
+            ask.settle(&mut st.delivery, playlist.is_some());
+            playlist.map(|b| Response::ok(b, PLAYLIST_TYPE, "no-cache"))
         }
         Request::Chunk {
             stream,
             prefix,
             chunk,
         } => {
-            let st = stream.lock();
+            let mut st = stream.lock();
+            let st = &mut *st;
             // Reconnect codec epochs keep this prefix; closed presentations
             // do not.
             if st.closed || &st.prefix != prefix {
@@ -933,16 +954,29 @@ fn answer(app: &App, request: &Request) -> Option<Response> {
                     }
                 }
                 Chunk::Segment(id) => match m.segment(*id) {
-                    Some(s) => Some(Response::ok(s.data.clone(), "video/mp4", CHUNK_CACHE)),
+                    Some(s) => {
+                        if !ask.head_only {
+                            st.delivery.sent(s.duration, m.well_behind(*id));
+                        }
+                        Some(Response::ok(s.data.clone(), "video/mp4", CHUNK_CACHE))
+                    }
                     None => not_found(),
                 },
                 Chunk::Part(id) => match m.part(*id) {
                     PartLookup::Found(p) => {
+                        ask.settle(&mut st.delivery, true);
+                        if !ask.head_only {
+                            // The playlist lists parts only near the live edge.
+                            st.delivery.sent(p.span, false);
+                        }
                         Some(Response::ok(p.data.clone(), "video/mp4", CHUNK_CACHE))
                     }
                     PartLookup::Missing => not_found(),
                     // The preload hint: hold the request until the part exists.
-                    PartLookup::Next => None,
+                    PartLookup::Next => {
+                        ask.settle(&mut st.delivery, false);
+                        None
+                    }
                 },
             }
         }
@@ -1203,6 +1237,12 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert!(headers.contains(&"content-type: video/mp4".to_string()));
         assert!(!body.is_empty());
+        // The health callback is told how long the slower of them took.
+        let delivered = stream
+            .lock()
+            .delivery
+            .report(Duration::ZERO, Duration::ZERO);
+        assert!(delivered.part_delay_ms.is_some_and(|ms| ms < 5_000));
         publisher.end();
     }
 
@@ -1347,6 +1387,10 @@ mod tests {
 #[cfg(test)]
 #[path = "own_http_deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "own_http_delivery_tests.rs"]
+mod delivery_tests;
 
 #[cfg(test)]
 #[path = "own_http_performance_tests.rs"]

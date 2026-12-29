@@ -292,8 +292,9 @@ per target). The Linux and Caddy measurements are not done.
   reconnects, but fell further behind with each (`docs/interop.md`); OBS
   restarted 62 s later resumed its held stream.
 - The `health` callback every `SAPFLOW_HEALTH_INTERVAL` (default 30 s):
-  bitrate, keyframe interval, audio, breaks (`docs/v4v-contract.md`). v4v
-  reads the bitrate today; it reads the keyframe interval from the playlist.
+  bitrate, keyframe interval, audio, breaks, dropped packets and how players
+  were served (`docs/v4v-contract.md`). v4v reads the bitrate and the dropped
+  packets today; it reads the keyframe interval from the playlist.
 
 - An encoder that drops (phone locked, network switch) and returns within a
   grace period continues the same stream with `EXT-X-DISCONTINUITY`, and

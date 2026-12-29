@@ -350,7 +350,7 @@ fn parked_waiting_is_excluded_and_head_releases_media_without_a_body_transfer() 
     conn.last_progress = now;
     conn.parked = Some(Parked {
         request: Request::Multivariant(stream),
-        head_only: false,
+        ask: Ask::default(),
         deadline: now + Duration::from_secs(1),
         seen,
     });
