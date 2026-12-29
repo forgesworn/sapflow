@@ -370,6 +370,12 @@ jobs:
           SAPFLOW_HTTP_IMPL: own
           SAPFLOW_HTTP_THREADS: 1
         run: scripts/smoke.sh
+      - name: Media tests
+        timeout-minutes: 15
+        # The checks job has no ffmpeg, so there these tests return early or
+        # stay ignored. They need FFmpeg 7 or later and Ubuntu's is 6.1: the
+        # WHIP publisher's build goes first on PATH, for this step only.
+        run: PATH="$(dirname "$SMOKE_WHIP_FFMPEG"):$PATH" scripts/media-tests.sh
       - name: Prepared TV script regressions (generated media only)
         run: |
           bash -n scripts/tv-prepare.sh scripts/tv-playout.sh
