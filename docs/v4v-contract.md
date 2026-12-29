@@ -302,7 +302,7 @@ content-type: application/json
 | Stream ready to play | `{"event":"publish","path":"live/<eventId>"}` |
 | Stream gone | `{"event":"unpublish","path":"live/<eventId>"}` |
 | Recording finished | `{"event":"recordSegmentComplete","path":"live/<eventId>","segmentPath":"/recordings/live/<eventId>/<unix-start>.mp4","segmentDuration":"3723.5","recordingState":"finalised","recordingReason":null}` |
-| While live, every `SAPFLOW_HEALTH_INTERVAL` (sapflow only; default 30 s) | `{"event":"health","path":"live/<eventId>","health":{"bitrateKbps":2620,"keyframeIntervalMs":1000,"audio":true,"breaks":0,"transportDropped":0}}` |
+| While live, every `SAPFLOW_HEALTH_INTERVAL` (sapflow only; default 30 s) | `{"event":"health","path":"live/<eventId>","health":{"bitrateKbps":2620,"keyframeIntervalMs":1000,"audio":true,"breaks":0,"transportDropped":0,"players":48,"playersBehind":2,"partDelayMs":12}}` |
 
 Both legacy and scoped recording completions may carry `recordingGaps`, for
 example `[{"atMs":8000,"skippedMs":null}]`. Each entry gives the resume
@@ -321,18 +321,48 @@ An absent field means there is no timeline report. The output timestamps
 alone cannot establish source continuity.
 
 v4v reads `health.bitrateKbps` (Studio's bitrate and its lagging and
-unstable thresholds) and leaves the stage's status alone for an event name
-it does not know. It works out the keyframe interval from the playlist
-itself, so `keyframeIntervalMs`, `audio` and `breaks` are not yet read by
-v4v. `transportDropped` is sent for an SRT publisher only: the packets the
+unstable thresholds) and `health.transportDropped`, and leaves the stage's
+status alone for an event name it does not know. It works out the keyframe
+interval from the playlist itself, so `keyframeIntervalMs`, `audio` and
+`breaks` are not yet read by v4v, and nor are the three player figures
+below. `transportDropped` is sent for an SRT publisher only: the packets the
 receiver gave up on since that connection began, which never arrived even
 resent. It starts again from zero when the encoder reconnects. A count that
 climbs by thousands at a time, with a break each time, means the encoder is
-discarding media its uplink cannot carry, and the cure is a lower bitrate. `bitrateKbps` is 0 when
-nothing was published since the previous report (reports at least two
-segments apart): the encoder is still connected, but no playable media is
-coming out, so the last measured figure would be stale. The callback endpoint allows 120 requests a minute from one address:
-at 30 s, 16 live stages use 32.
+discarding media its uplink cannot carry, and the cure is a lower bitrate.
+v4v takes a rise of 200 or more between two reports as such a discard.
+`bitrateKbps` is 0 when nothing was published since the previous report
+(reports at least two segments apart): the encoder is still connected, but
+no playable media is coming out, so the last measured figure would be stale.
+The callback endpoint allows 120 requests a minute from one address: at
+30 s, 16 live stages use 32.
+
+Three figures say how players were served since the previous report. Each is
+left out when it cannot be told.
+
+| Field | Meaning |
+|-------|---------|
+| `players` | How many players' worth of media sapflow sent: the playing time of the segments and parts it sent, over the playing time it published. |
+| `playersBehind` | How much of `players` was whole segments that ended more than three target durations before the newest one. Players start about that far back at most, so these were well behind live, usually on a slow connection. A player that stays a long way back after a pause or a rewind counts too, and one that has just joined can count for a moment. |
+| `partDelayMs` | The longest any player already waiting for new media waited for sapflow once that media was published, up to handing the answer to the connection. The network is not included. |
+
+`players` is an estimate averaged over the report, not a head count. A
+player that joins fetches a few seconds extra, and one that pauses or cannot
+keep up counts for less than one. A HEAD request or a client that reads only
+the playlist counts for nothing. Both player counts are left out when the
+encoder published less than half of the time the report covers, and
+`partDelayMs` when no player waited, which is usual in whole-segment mode.
+
+The slower a player's connection, the less it fetches and the less it adds
+to either count, and one slow player alone can round to 0 in both. A
+`playersBehind` of 0 therefore does not mean that nobody is struggling,
+above all with a small audience.
+
+Only what this sapflow sends is counted. Viewers served from a cache in
+front of it, by an adaptive-bitrate worker or by a peer-to-peer swarm are
+not, and such a worker counts as the one player it is, so `players` is never
+the audience: v4v measures that itself. The figures are totals for a stream.
+sapflow keeps no viewer's address, session or cookie to work them out.
 
 When an encoder drops, sapflow sends `unpublish` at once and holds the
 stream for `SAPFLOW_RECONNECT_GRACE` (default 90 s); an encoder back in

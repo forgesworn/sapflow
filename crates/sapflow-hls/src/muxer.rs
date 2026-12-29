@@ -42,6 +42,11 @@ const START_OFFSET: Duration = Duration::ZERO;
 /// iOS needs the playlist to open with this many gap segments.
 pub const LEADING_GAPS: u64 = 7;
 
+/// A player still fetching a segment that ended more than this many target
+/// durations before the newest complete one is well behind. Players join about
+/// this far back at most; one with a slow round trip can start just past it.
+const WELL_BEHIND_TARGETS: u32 = 3;
+
 /// How far short of `MuxerConfig::segment_min` a keyframe may be and still
 /// end a video segment: more than a millisecond's rounding, far less than a
 /// frame at any usual rate.
@@ -4774,6 +4779,16 @@ impl Muxer {
         }
     }
 
+    /// Whether a player fetching the segment with media sequence number `id`
+    /// is well behind the live edge. Also true of a number with no segment.
+    pub fn well_behind(&self, id: u64) -> bool {
+        let far = Duration::from_secs(self.target_duration()) * WELL_BEHIND_TARGETS;
+        // Only the newest few are looked at, however long the window is.
+        let newest = self.tagged.iter().rev();
+        let mut near = newest.take_while(|t| self.published.saturating_sub(t.appeared) <= far);
+        !near.any(|t| t.msn == id)
+    }
+
     fn held_part(&self, id: u64) -> Option<&Held> {
         let first = self.parts.front()?.part.id;
         self.parts
@@ -5791,6 +5806,27 @@ pub(crate) mod tests {
         assert_eq!(m.breaks(), 0);
         m.interrupt(SystemTime::UNIX_EPOCH);
         assert_eq!(m.breaks(), 1);
+    }
+
+    /// A player that has just joined is about three targets back at most, so
+    /// one further back than that has been left behind.
+    #[test]
+    fn a_player_is_well_behind_after_three_target_durations() {
+        let mut m = Muxer::new(MuxerConfig::default(), video(), Some(aac()));
+        // Two-second segments on a three-second target, through a reconnect.
+        feed(&mut m, 0..900, 60);
+        m.interrupt(SystemTime::UNIX_EPOCH);
+        feed(&mut m, 900..2400, 60);
+        assert_eq!(m.target_duration(), 3);
+        let newest = m.media_sequence() + m.entries().len() as u64 - 1;
+        assert!(m.segment(newest).is_some());
+        for (back, behind) in [(0, false), (1, false), (4, false), (5, true), (23, true)] {
+            let id = newest - back;
+            assert!(m.segment(id).is_some(), "{back} segments back is served");
+            assert_eq!(m.well_behind(id), behind, "{back} segments back");
+        }
+        assert!(m.well_behind(LEADING_GAPS), "left the window long ago");
+        assert!(m.well_behind(0), "a gap has no segment");
     }
 
     /// A drop before the first segment is complete: nothing was served, so

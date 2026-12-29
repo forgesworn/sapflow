@@ -218,6 +218,13 @@ Notes for the release after 0.2.0-rc.1.
   discarding media its uplink could not carry was invisible while the
   stream ran. Other transports leave the field out; the rest of the body
   is unchanged.
+- The health callback gains three figures on how players were served since
+  the previous report: `players`, an estimate of how many players' worth of
+  media was sent; `playersBehind`, how much of that went to players well
+  behind live; and `partDelayMs`, the longest a waiting player waited for
+  sapflow once new media was published. Each is left out when it cannot be
+  told, and the rest of the body is unchanged. They are totals for a stream:
+  no viewer is identified (`docs/v4v-contract.md`).
 - An SRT caller refused for sending no key material where encryption is
   required is now reported to the publish-auth app, in a request carrying
   `"srtKey":"missing"`, at most once per address every 30 s. The listener

@@ -282,7 +282,8 @@ echo "ok   unpublish callback"
 
 grep -q '"event":"health","path":"live/event-smoke","health":{"bitrateKbps":[1-9]' "$WORK/cb.log" || fail "no health callback"
 grep -q '"keyframeIntervalMs":1000,"audio":true' "$WORK/cb.log" || fail "health: keyframe interval or audio"
-echo "ok   health callback (bitrate, keyframe interval, audio)"
+grep -Eq '"event":"health".*"players":[0-9]+,"playersBehind":[0-9]+' "$WORK/cb.log" || fail "health: players"
+echo "ok   health callback (bitrate, keyframe interval, audio, players)"
 
 # The recording finishes when the reconnect grace (4 s here) is over.
 for _ in $(seq 1 30); do grep -q recordSegmentComplete "$WORK/cb.log" && break; sleep 0.5; done

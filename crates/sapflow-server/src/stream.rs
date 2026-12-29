@@ -7,9 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use sapflow_core::StreamPath;
+use sapflow_core::delivery::Delivery;
 use sapflow_core::limits::{PublicationPermit, PublicationQuota};
 use sapflow_core::residency::{PresentationPermit, PresentationQuota, default_presentation_limit};
-use sapflow_hls::muxer::Part;
+use sapflow_hls::muxer::{Entry, Part};
 use sapflow_hls::{
     EsIngest, FlvIngest, IngestError, Muxer, MuxerConfig, PartLookup, TsIngest, Update, playlist,
 };
@@ -230,6 +231,8 @@ pub struct State {
     /// muxer had them after a push, so an epoch's recording can still be
     /// started once the muxer has moved on (`Stream::feed_outgoing`).
     epoch_tracks: Vec<(u64, Tracks)>,
+    /// What players are sent, for the health callback.
+    pub delivery: Delivery,
 }
 
 /// Who owns the stream: the connected publisher, or nobody while it is
@@ -512,6 +515,7 @@ impl LiveStream {
                 conventional_media: None,
                 multivariant: None,
                 epoch_tracks: Vec::new(),
+                delivery: Delivery::default(),
             }),
             session: Mutex::new(Session {
                 generation: 0,
@@ -719,9 +723,18 @@ impl LiveStream {
         });
         let ready = rendered.is_some();
         if let Some((media, mv)) = rendered {
+            if st.media.is_none()
+                && let Some(m) = st.ingest.muxer()
+            {
+                // A new playlist opens with gaps, which no player can fetch.
+                let gaps = m.entries().iter();
+                let gaps = gaps.filter(|e| matches!(e, Entry::Gap { .. }));
+                st.delivery.begin(gaps.map(Entry::duration).sum());
+            }
             st.media = Some(media);
             st.multivariant = Some(mv);
         }
+        st.delivery.changed(Instant::now());
         ready
     }
 

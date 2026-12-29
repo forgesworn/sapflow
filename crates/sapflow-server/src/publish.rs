@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sapflow_core::limits::RateCap;
 
-use sapflow_core::{Health, PublishError, PublishRequest, StreamEvent};
+use sapflow_core::{Delivered, Health, PublishError, PublishRequest, StreamEvent};
 use sapflow_hls::MuxerConfig;
 
 use crate::App;
@@ -215,6 +215,7 @@ fn health_of(m: &sapflow_hls::Muxer) -> Option<Health> {
         audio: m.audio_config().is_some(),
         breaks: m.breaks(),
         transport_dropped: None,
+        delivered: Delivered::default(),
     })
 }
 
@@ -943,13 +944,15 @@ impl Publication {
         let since_last = self.last_health.elapsed();
         self.last_health = Instant::now();
         let (mut health, progress, target) = {
-            let st = self.stream.lock();
+            let mut st = self.stream.lock();
+            let st = &mut *st;
             let Some(m) = st.ingest.muxer() else {
                 return;
             };
-            let Some(health) = health_of(m) else {
+            let Some(mut health) = health_of(m) else {
                 return;
             };
+            health.delivered = st.delivery.report(m.published_media(), since_last);
             (health, m.next_part_id(), m.target_duration())
         };
         if stalled(self.health_progress, progress, since_last, target) {
@@ -1137,12 +1140,13 @@ pub(crate) mod loss_tests {
                 crate::srt::feed(publication, bytes).expect("generated fixture feed");
             }
         }
-        pub(super) fn expect_callback(&mut self, event: &str) {
+        pub(super) fn expect_callback(&mut self, event: &str) -> serde_json::Value {
             let item = self.callbacks.try_recv().expect("already queued callback");
             let body: serde_json::Value = serde_json::from_slice(&item.body).expect("JSON");
             assert_eq!(body["event"], event);
             assert_eq!(body["sessionId"], self.scope.key().session_id.as_str());
             assert_eq!(body["connectionEpoch"], self.scope.connection_epoch());
+            body
         }
         pub async fn completion(&mut self, state: &str) -> serde_json::Value {
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1568,6 +1572,45 @@ pub(crate) mod loss_tests {
             fixture.completion("incomplete").await;
             assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn the_health_report_says_what_players_were_sent() {
+        let mut fixture = Fixture::new();
+        let app = Arc::get_mut(&mut fixture.app).expect("sole App");
+        app.config.health_interval = Duration::from_secs(4);
+        let mut publication = fixture.begin();
+        Fixture::feed(&mut publication);
+        fixture.expect_callback("publish");
+        let media = {
+            let st = publication.stream.lock();
+            let m = st.ingest.muxer().expect("muxer");
+            let gaps = m.entries()[0].duration() * sapflow_hls::muxer::LEADING_GAPS as u32;
+            m.published_media() - gaps
+        };
+        let mut report = |publication: &mut Publication| {
+            {
+                let mut st = publication.stream.lock();
+                st.delivery.sent(media * 3, false);
+                st.delivery.sent(media, true);
+            }
+            publication.last_health -= Duration::from_secs(4);
+            publication.report_health();
+            fixture.expect_callback("health")["health"].take()
+        };
+        let health = report(&mut publication);
+        assert_eq!(
+            (&health["players"], &health["playersBehind"]),
+            (&4.into(), &1.into())
+        );
+        assert_eq!(health.get("partDelayMs"), None, "no player waited");
+        // The encoder has sent nothing since, so there is no telling.
+        let health = report(&mut publication);
+        assert_eq!(health["bitrateKbps"], 0);
+        assert_eq!(
+            (health.get("players"), health.get("playersBehind")),
+            (None, None)
+        );
     }
 
     #[tokio::test]

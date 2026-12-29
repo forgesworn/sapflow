@@ -11,6 +11,7 @@
 
 #![warn(missing_docs)]
 
+pub mod delivery;
 pub mod fragment;
 pub mod limits;
 pub mod memory;
@@ -21,6 +22,7 @@ pub mod recording;
 pub mod residency;
 pub mod tracks;
 
+pub use delivery::Delivered;
 pub use tracks::TrackSet;
 
 /// The prefix every stage stream lives under, matching the v4v contract.
@@ -335,6 +337,8 @@ pub struct Health {
     /// them (only SRT does). A count that climbs while little is resent
     /// means the encoder is discarding media its uplink cannot carry.
     pub transport_dropped: Option<u64>,
+    /// What players were sent since the last report.
+    pub delivered: Delivered,
 }
 
 impl StreamEvent {
@@ -373,8 +377,15 @@ impl StreamEvent {
                     h.audio,
                     h.breaks
                 ));
-                if let Some(dropped) = h.transport_dropped {
-                    s.push_str(&format!(",\"transportDropped\":{dropped}"));
+                for (name, value) in [
+                    ("transportDropped", h.transport_dropped),
+                    ("players", h.delivered.players),
+                    ("playersBehind", h.delivered.players_behind),
+                    ("partDelayMs", h.delivered.part_delay_ms),
+                ] {
+                    if let Some(value) = value {
+                        s.push_str(&format!(",\"{name}\":{value}"));
+                    }
                 }
                 s.push('}');
             }
@@ -617,6 +628,7 @@ mod tests {
             audio: true,
             breaks: 2,
             transport_dropped: None,
+            delivered: Delivered::default(),
         });
         // v4v reads `health.bitrateKbps` and leaves the stage's status as it
         // is for an event name it does not know.
@@ -631,10 +643,29 @@ mod tests {
             audio: true,
             breaks: 2,
             transport_dropped: Some(3600),
+            delivered: Delivered::default(),
         });
         assert_eq!(
             srt.callback_body(&p),
             r#"{"event":"health","path":"live/event-a1","health":{"bitrateKbps":2620,"keyframeIntervalMs":1000,"audio":true,"breaks":2,"transportDropped":3600}}"#
+        );
+        // What players were sent comes last, in names v4v does not read: it
+        // would publish a `viewers` or `viewerCount` as its audience.
+        let watched = StreamEvent::Health(Health {
+            bitrate_kbps: 2620,
+            keyframe_interval_ms: Some(1000),
+            audio: true,
+            breaks: 2,
+            transport_dropped: Some(3600),
+            delivered: Delivered {
+                players: Some(48),
+                players_behind: Some(2),
+                part_delay_ms: Some(12),
+            },
+        });
+        assert_eq!(
+            watched.callback_body(&p),
+            r#"{"event":"health","path":"live/event-a1","health":{"bitrateKbps":2620,"keyframeIntervalMs":1000,"audio":true,"breaks":2,"transportDropped":3600,"players":48,"playersBehind":2,"partDelayMs":12}}"#
         );
     }
 
@@ -647,6 +678,7 @@ mod tests {
             audio: true,
             breaks: 0,
             transport_dropped: None,
+            delivered: Delivered::default(),
         });
         assert_eq!(
             event.callback_body(&path),
