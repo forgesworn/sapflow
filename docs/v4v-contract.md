@@ -551,10 +551,12 @@ sapflow is not converted.
 
 Re-encoding a recording with FFmpeg: give it `-enc_time_base:v demux`, or a
 frame rate of your own. Left to guess the rate, FFmpeg can pick a clock on which
-two frames share one time when some frames came late, and then fails with
-`Non-monotonic DTS`. In tests it did so with an indexed file where the
-fragmented one had passed, if a frame every two seconds was 10 ms late or more;
-steady jitter of up to 8 ms and dropped frames were fine either way.
+two frames share one time, and with `-xerror` it then fails with
+`Non-monotonic DTS`. It guesses from more of an indexed file, so the index
+changes which recordings trip it. In 45-second clips of 14 made-up timing
+patterns, three failed only with the index (one frame 10 ms late near the start
+was enough) and two only without it (a start at 24 fps, and jitter of 8 ms).
+Either option above avoided it on all 14, with and without the index.
 
 Sound after lost packets: when packets are lost for good while the encoder stays
 connected, the recording has a hole in it. Every sample keeps its correct time
