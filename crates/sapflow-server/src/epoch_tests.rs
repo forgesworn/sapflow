@@ -1439,6 +1439,7 @@ impl EpochRun {
                 clock.set(Duration::from_nanos(ticks * 100_000 / 9));
             }
             let before = epoch(publisher);
+            let was_recording = publisher.stream.session().recorder.is_some();
             publisher
                 .push(|source, now| {
                     let crate::stream::Source::Es(es) = source else {
@@ -1455,8 +1456,11 @@ impl EpochRun {
                     }
                 })
                 .expect("fixture frames");
+            // Also after the change that runs out of rolls, which starts no
+            // file: the last two files would otherwise finish together, and
+            // their callbacks come in either order.
             let recording = publisher.stream.session().recorder.is_some();
-            if epoch(publisher) != before && recording {
+            if epoch(publisher) != before && (was_recording || recording) {
                 self.until_a_writer_is_free().await;
             }
         }
@@ -1512,8 +1516,10 @@ impl EpochRun {
         }
     }
 
-    /// Ends the presentation (no reconnect hold) and collects every file.
+    /// Ends the presentation (no reconnect hold) and collects every file,
+    /// the one still being written last.
     async fn end(&mut self, publisher: crate::publish::Publication) {
+        self.until_a_writer_is_free().await;
         publisher.end();
         let path = StreamPath::parse("live/event-epochs").expect("path");
         let (stream, generation, _) = self
