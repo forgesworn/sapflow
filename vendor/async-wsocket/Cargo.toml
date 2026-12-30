@@ -95,7 +95,7 @@ version = "0.5"
 optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokio-tungstenite]
-version = "0.28"
+version = "0.30"
 features = [
     "handshake",
     "stream",
