@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generated UDP publisher, decoded cadence and A/V sync checks."""
+"""Generated UDP publisher, and checks of decoded cadence, A/V sync and recording layout."""
 
 import argparse
 from fractions import Fraction
@@ -194,6 +194,24 @@ def check_sync(media, sources):
     return check_sync_offsets(marker_offsets(media), expected)
 
 
+def check_indexed(path):
+    """A finished recording is an ordinary MP4: `ftyp`, one `mdat`, then the index."""
+    kinds, at, size = [], 0, path.stat().st_size
+    with path.open("rb") as recording:
+        while at < size and len(kinds) < 4:
+            recording.seek(at)
+            header = recording.read(16)
+            length = int.from_bytes(header[:4], "big")
+            if length == 1:
+                length = int.from_bytes(header[8:], "big")
+            if len(header) < 8 or length < 8 or length > size - at:
+                raise ValueError(f"{path.name}: a box at byte {at} does not fit the file")
+            kinds.append(header[4:8].decode("latin-1"))
+            at += length
+    if kinds != ["ftyp", "mdat", "moov"]:
+        raise ValueError(f"{path.name}: starts {', '.join(kinds)}, not ftyp, mdat, moov")
+
+
 def check_tcp_ports(ports):
     # Match a restarting server: permit TIME_WAIT, refuse a live listener.
     owned = []
@@ -225,6 +243,8 @@ def main():
     sync = commands.add_parser("sync")
     sync.add_argument("media", type=Path)
     sync.add_argument("sources", type=Path, nargs="+")
+    indexed = commands.add_parser("indexed")
+    indexed.add_argument("recordings", type=Path, nargs="+")
     ports = commands.add_parser("ports")
     ports.add_argument("--tcp", type=udp.port_number, nargs="+", required=True)
     args = parser.parse_args()
@@ -232,6 +252,10 @@ def main():
         return publish(args.uri, args.seconds, args.port, source=args.source)
     if args.command == "ports":
         check_tcp_ports(args.tcp)
+        return 0
+    if args.command == "indexed":
+        for recording in args.recordings:
+            check_indexed(recording)
         return 0
     if args.command == "sync-source":
         make_sync_source(args.path, args.delay_ms)

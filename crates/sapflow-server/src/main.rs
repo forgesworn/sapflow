@@ -159,6 +159,7 @@ fn log_memory_limits(config: &Config) {
         retained_bytes = budgets.retained_bytes,
         retained_source = %budgets.retained_source,
         combined_bytes,
+        recording_index_bytes = budgets.recording_index_bytes(),
         memory_limit = budgets.memory_limit,
         safe_max_bytes = budgets.safe_max_bytes,
         response_deadline_secs = config.http_body_timeout.as_secs(),
@@ -273,7 +274,10 @@ async fn run(config: Config) -> std::io::Result<()> {
     }
     let app = Arc::new(App {
         srt_replay: std::sync::Mutex::new(srt_replay),
-        recording_limits: Arc::new(recorder::RecordingLimits::new(config.max_publishers)),
+        recording_limits: Arc::new(
+            recorder::RecordingLimits::new(config.max_publishers)
+                .with_index_bytes(config.memory_budgets.recording_index_bytes()),
+        ),
         publish_sessions,
         callbacks,
         streams: Arc::new(
@@ -570,6 +574,7 @@ mod memory_tests {
         assert!(logs.contains("retained_bytes=134217728"), "{logs}");
         assert!(logs.contains("retained_source=default"), "{logs}");
         assert!(logs.contains("combined_bytes=671088640"), "{logs}");
+        assert!(logs.contains("recording_index_bytes=268435456"), "{logs}");
         assert!(!logs.contains("memory_limit="), "{logs}");
         assert!(!logs.contains("safe_max_bytes="), "{logs}");
         assert!(
@@ -584,6 +589,7 @@ mod memory_tests {
         assert!(logs.contains("fragment_source=default"), "{logs}");
         assert!(logs.contains("retained_bytes=134217728"), "{logs}");
         assert!(logs.contains("retained_source=default"), "{logs}");
+        assert!(logs.contains("recording_index_bytes=67108864"), "{logs}");
         assert!(logs.contains("memory_limit=1073741824"), "{logs}");
         assert!(logs.contains("safe_max_bytes=805306368"), "{logs}");
         assert!(

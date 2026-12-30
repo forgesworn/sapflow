@@ -28,6 +28,13 @@ generated recording cut short with bytes flipped. It checks the prefix never
 passes the bytes there, and that cutting the file where the prefix ends
 finds the same prefix. It does not touch a filesystem or the outbox.
 
+`recording_index` makes the index of a real generated recording with bytes
+flipped and fragments dropped or repeated, and of raw bytes. Any index it
+makes must turn the file into exactly `ftyp`, `mdat` and `moov`, with tables
+that agree with each other and samples that lie inside the media. The
+recording as it was must never be refused, and the tables must keep to their
+memory limit.
+
 The Python TV preview allowlist has a separate finite mutation target:
 `python3 -B fuzz/tv_preview_fuzz.py 20000`. It exercises bounded hostile
 manifests and resource/query paths without opening sockets or processing media.

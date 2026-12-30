@@ -164,6 +164,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "recording_index"
+path = "fuzz_targets/recording_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "recording_checkpoint"
 path = "fuzz_targets/recording_checkpoint.rs"
 test = false

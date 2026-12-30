@@ -189,5 +189,36 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(events, [])
 
 
+class RecordingLayout(unittest.TestCase):
+    def check(self, *parts):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recording.mp4"
+            path.write_bytes(b"".join(parts))
+            media.check_indexed(path)
+
+    @staticmethod
+    def box(kind, payload=b"\0" * 4, long=False):
+        if long:
+            return b"\0\0\0\1" + kind + (16 + len(payload)).to_bytes(8, "big") + payload
+        return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+    def test_an_indexed_recording_passes(self):
+        self.check(self.box(b"ftyp"), self.box(b"mdat", long=True), self.box(b"moov"))
+
+    def test_fragments_a_cut_file_and_trailing_bytes_are_refused(self):
+        head, rest = self.box(b"ftyp"), self.box(b"moof") + self.box(b"mdat")
+        whole = head + self.box(b"mdat", long=True) + self.box(b"moov")
+        for broken in (
+            head + self.box(b"moov") + rest * 3,
+            head + self.box(b"moov"),
+            whole[:-1],
+            whole + b"\0",
+            whole + self.box(b"free"),
+            b"",
+        ):
+            with self.assertRaises(ValueError):
+                self.check(broken)
+
+
 if __name__ == "__main__":
     unittest.main()

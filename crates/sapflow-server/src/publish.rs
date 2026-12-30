@@ -1335,24 +1335,7 @@ pub(crate) mod loss_tests {
         old.grace = Duration::from_secs(1);
         old.end();
         let (tracks, parts) = stream.parts_after(None).expect("sealed old epoch");
-        let duration = parts
-            .iter()
-            .fold(Duration::ZERO, |sum, part| sum + part.span);
-        let mut expected =
-            sapflow_hls::fmp4::init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-                .expect("old codec header")
-                .to_vec();
-        let mut origin = None;
-        for part in parts {
-            expected.extend_from_slice(
-                &sapflow_hls::fmp4::rebase_part_for_file(
-                    &part.data,
-                    tracks.audio().map(|a| a.sample_rate),
-                    &mut origin,
-                )
-                .expect("old accepted part"),
-            );
-        }
+        let expected = crate::recorder::tests::expected_file(&tracks, &parts);
         let mut replacement = fixture.begin_kind(SourceKind::Flv);
         let (identity, _) = replacement.rtmp_progress().expect("new RTMP epoch");
         let mut restarted = false;
