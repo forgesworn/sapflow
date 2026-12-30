@@ -446,8 +446,8 @@ The same high-bitrate run found a memory limit that does not hold (finding 4).
    file in the table above, one in each 4501 s soak file). In a frame dump the old run's
    last reordered frame has PTS 15.68 s while the resuming keyframe gets DTS
    15.56 s and PTS 15.64 s. The resume rebases decode time to the end of the
-   previous run (`rebase` from `crates/sapflow-hls/src/muxer.rs` lines 816 and
-   934), not past its largest presentation time, so B-frame streams overlap by
+   previous run (`rebase` in `crates/sapflow-hls/src/muxer/breaks.rs`), not
+   past its largest presentation time, so B-frame streams overlap by
    their reorder delay. SRT-first files did not show it with this clip. Live
    HLS parts carry the same timestamps; player impact is untested.
 

@@ -86,8 +86,8 @@ immediately after a discontinuity.
 
 ## Narrow changes in this packet
 
-`crates/sapflow-hls/src/muxer.rs` now returns the current playlist for evicted
-_HLS_msn requests. An MSN-only request waits for the complete parent; a part
+`crates/sapflow-hls/src/muxer/window.rs` now returns the current playlist for
+evicted _HLS_msn requests. An MSN-only request waits for the complete parent; a part
 request can still complete when that part appears. Future-request validation and
 part-index rollover are preserved. These follow
 [section 6.2.5.2](https://datatracker.ietf.org/doc/html/draft-pantos-hls-rfc8216bis-22#section-6.2.5.2).
