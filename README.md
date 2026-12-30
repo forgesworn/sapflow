@@ -3,8 +3,8 @@
 [![CI](https://github.com/forgesworn/sapflow/actions/workflows/ci.yml/badge.svg)](https://github.com/forgesworn/sapflow/actions/workflows/ci.yml)
 
 A small live media server in Rust for one job: take a stream over SRT or
-RTMP, serve it as Low-Latency HLS, record it to fragmented MP4, and tell your
-app how the stream is doing. One binary, set up with environment variables, no
+RTMP, serve it as Low-Latency HLS, record it to MP4, and tell your app how
+the stream is doing. One binary, set up with environment variables, no
 `unsafe`. The SRT, RTMP and LL-HLS code is our own, written as sans-IO Rust
 libraries that an iOS or Android app can share.
 

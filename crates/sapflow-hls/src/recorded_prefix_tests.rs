@@ -7,16 +7,21 @@ use std::time::{Duration, SystemTime};
 use crate::fmp4::{self, RecordedPrefix, rebase_part_for_file_timed};
 use crate::{MuxerConfig, PartLookup, TsIngest};
 
-struct Recording {
-    bytes: Vec<u8>,
-    audio_rate: Option<u32>,
+pub(crate) struct Recording {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) audio_rate: Option<u32>,
     /// Where each fragment ends in the file, with the writer's duration so far.
-    ends: Vec<(u64, Duration)>,
+    pub(crate) ends: Vec<(u64, Duration)>,
 }
 
 fn recording() -> Recording {
+    recording_of(include_bytes!("../tests/fixtures/testsrc-3s.ts"))
+}
+
+/// What the recorder writes for one generated MPEG-TS show.
+pub(crate) fn recording_of(show: &[u8]) -> Recording {
     let mut ingest = TsIngest::new(MuxerConfig::default());
-    for bytes in include_bytes!("../tests/fixtures/testsrc-3s.ts").chunks(1316) {
+    for bytes in show.chunks(1316) {
         ingest
             .push(bytes, SystemTime::UNIX_EPOCH)
             .expect("generated fixture");

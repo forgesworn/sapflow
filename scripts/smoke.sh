@@ -189,8 +189,19 @@ assert 7900 <= gap["atMs"] <= 8100 and gap["skippedMs"] is None, gap
   echo "ok   decoded flash and tone timing preserved in HLS and the recording across SRT packet loss"
 }
 
+# A browser starts an ordinary MP4 at once, and reads the whole of a
+# fragmented one first. $1: how many finished recordings there should be.
+recordings_indexed() {
+  grep -o '"segmentPath":"[^"]*"' "$WORK/cb.log" | cut -d'"' -f4 | sort -u > "$WORK/recordings"
+  [ "$(wc -l < "$WORK/recordings")" -ge "$1" ] || fail "expected $1 finished recordings or more"
+  tr '\n' '\0' < "$WORK/recordings" | xargs -0 python3 -B scripts/smoke-media.py indexed \
+    || fail "a finished recording has no index"
+  echo "ok   $(wc -l < "$WORK/recordings" | tr -d ' ') finished recordings are ordinary MP4s with an index"
+}
+
 if [ "${1:-}" = --sync ]; then
   srt_sync_smoke
+  recordings_indexed 2
   echo "PASS"
   exit 0
 fi
@@ -494,6 +505,7 @@ assert (audio[0]["codec_name"], int(audio[0]["sample_rate"]), audio[0]["channels
   echo "ok   WHIP DELETE: session ended, unpublish callback, recording ($(basename "$wrec"))"
 }
 whip_smoke
+recordings_indexed 4
 
 # SIGTERM (docker stop, systemd) is handled: a clean exit, not the signal's
 # default kill (status 143), which a container's first process would not get.

@@ -1,34 +1,12 @@
 //! Real generated-media recording under shared backing exhaustion and recovery.
 use super::loss_tests::Fixture;
 use super::*;
+use crate::recorder::tests::expected_file;
 
 fn configure(fixture: &mut Fixture, maximum: usize) {
     let app = Arc::get_mut(&mut fixture.app).expect("sole App");
     app.config.max_fragment_bytes = maximum;
     app.streams = Arc::new(crate::stream::Registry::with_limits(4, maximum));
-}
-
-fn expected_file(
-    tracks: &crate::stream::Tracks,
-    parts: &[Arc<sapflow_hls::muxer::Part>],
-) -> Vec<u8> {
-    let duration = parts.iter().map(|part| part.span).sum();
-    let mut expected =
-        sapflow_hls::fmp4::init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-            .expect("recording header")
-            .to_vec();
-    let mut origin = None;
-    for part in parts {
-        expected.extend_from_slice(
-            &sapflow_hls::fmp4::rebase_part_for_file(
-                &part.data,
-                tracks.audio().map(|audio| audio.sample_rate),
-                &mut origin,
-            )
-            .expect("accepted fragment"),
-        );
-    }
-    expected
 }
 
 #[tokio::test]

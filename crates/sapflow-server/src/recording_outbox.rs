@@ -722,6 +722,16 @@ fn forget_added_fields(value: &mut serde_json::Value) {
     }
 }
 
+/// What became of writing an entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// It will be there after a power cut.
+    Durable,
+    /// It is there, but its directory was not synced.
+    Written,
+    Failed,
+}
+
 /// One recording's entry, carried by its writer and then its callback, so
 /// that the outcome can be written and the entry removed on delivery.
 /// Dropping it leaves the entry for the next start: a writer dropped at the
@@ -753,18 +763,18 @@ impl OutboxEntry {
         self.entry.scoped.as_ref().map(|s| s.event_sequence)
     }
 
-    async fn store(&self) -> bool {
+    async fn store(&self) -> Stored {
         let outbox = self.outbox.clone();
         let entry = self.entry.clone();
         let file = entry.file.clone();
         match tokio::task::spawn_blocking(move || outbox.write(&entry)).await {
-            Ok(Ok(true)) => true,
+            Ok(Ok(true)) => Stored::Durable,
             Ok(Ok(false)) => {
                 tracing::warn!(
                     file,
                     "recording outbox entry written but its directory not synced; a power cut now could lose it"
                 );
-                true
+                Stored::Written
             }
             result => {
                 let error = match result {
@@ -776,7 +786,7 @@ impl OutboxEntry {
                     error,
                     "recording outbox write failed; restart will use the last stored entry, if any"
                 );
-                false
+                Stored::Failed
             }
         }
     }
@@ -792,21 +802,23 @@ impl OutboxEntry {
         let mut entry = self.entry.clone();
         entry.version = READ_VERSION;
         entry.timeline_checkpoint = Some(Box::new(checkpoint));
-        Self::new(self.outbox.clone(), entry).store().await
+        Self::new(self.outbox.clone(), entry).store().await != Stored::Failed
     }
 
     /// Records the writer's outcome before its callback is queued. On a
     /// failed write the `open` entry stays: a crash then reports the file
-    /// interrupted rather than not at all.
-    pub async fn finish(&mut self, finished: Finished) {
+    /// interrupted rather than not at all. Whether the outcome is certain to
+    /// be what the next start reads: until it is, the file must stay one
+    /// that an `open` entry's recovery can measure.
+    pub async fn finish(&mut self, finished: Finished) -> bool {
         if self.entry.written_by_newer() {
-            return;
+            return false;
         }
         if !finished.recording_gaps.is_empty() {
             self.entry.version = READ_VERSION;
         }
         self.entry.finished = Some(finished);
-        self.store().await;
+        self.store().await == Stored::Durable
     }
 
     /// Removes the entry: the callback was delivered, or the writer decided

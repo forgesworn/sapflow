@@ -191,6 +191,14 @@ Notes for the release after 0.2.0-rc.1.
   the window will hold once full, from the completed segments, for a
   server's admission decision (`None` until a segment completes).
 
+- `recording_index::RecordingIndex` (new) turns a finished recording into an
+  ordinary MP4 without copying its media: fed each fragment as it is written,
+  it gives the bytes to append (a complete `moov`, hidden in a `free` box) and
+  the 16 to write over the old `moov` header last. It refuses what it cannot
+  index and leaves the file as it is. `fmp4` now refuses a track fragment with
+  a second `trun`, which this writer never makes. New fuzz target:
+  `recording_index`.
+
 ## sapflow-rtp
 
 - The timeline's start hold (`TimelineConfig::start_hold`) now defaults to
@@ -208,6 +216,16 @@ Notes for the release after 0.2.0-rc.1.
 
 ## sapflow
 
+- Finished recordings are now ordinary MP4s with one index, so a browser
+  starts a replay and skips through it without reading the whole file. In a
+  test at 50 Mbit/s, a 25-minute, 572 MB recording showed its first picture in
+  under half a second in Chrome and WebKit; one of about the same size without
+  the index took over 90 s. Recording itself is unchanged: files are still
+  fragmented until they finish, and stay so if sapflow is killed, or the index
+  cannot be written or would take too much memory. Consumers must accept both.
+  After packets are lost inside a connection that stays up, WebKit now plays
+  the later sound early, by about the length of the hole, as Chrome already
+  did. See the [v4v contract](../v4v-contract.md#recording).
 - WHIP video with a one-second keyframe request interval can now close
   a segment on a slightly early keyframe, reducing waits for live viewers.
   The default two-second request interval is unchanged.

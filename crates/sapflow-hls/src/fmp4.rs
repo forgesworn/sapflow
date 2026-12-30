@@ -613,6 +613,7 @@ pub fn rebase_part_for_file_timed(
         rate,
         track,
         length,
+        ..
     } in fields
     {
         let shift =
@@ -639,7 +640,7 @@ pub fn rebase_part_for_file_timed(
 /// Largest `moof` box accepted in a fragment.
 const MAX_MOOF_BYTES: usize = 1024 * 1024;
 
-fn u32_at(data: &[u8], at: usize) -> Result<u32, InvalidFileFragment> {
+pub(crate) fn u32_at(data: &[u8], at: usize) -> Result<u32, InvalidFileFragment> {
     Ok(u32::from_be_bytes(
         data.get(at..at.checked_add(4).ok_or(InvalidFileFragment)?)
             .ok_or(InvalidFileFragment)?
@@ -649,7 +650,11 @@ fn u32_at(data: &[u8], at: usize) -> Result<u32, InvalidFileFragment> {
 }
 
 /// The box at `at`: where it ends, and its type. It must end by `limit`.
-fn box_at(data: &[u8], at: usize, limit: usize) -> Result<(usize, &[u8]), InvalidFileFragment> {
+pub(crate) fn box_at(
+    data: &[u8],
+    at: usize,
+    limit: usize,
+) -> Result<(usize, &[u8]), InvalidFileFragment> {
     let size = u32_at(data, at)? as usize;
     let end = at.checked_add(size).ok_or(InvalidFileFragment)?;
     if size < 8 || end > limit {
@@ -659,24 +664,26 @@ fn box_at(data: &[u8], at: usize, limit: usize) -> Result<(usize, &[u8]), Invali
 }
 
 /// One `traf` of our own `moof`.
-struct TrackFragment {
+pub(crate) struct TrackFragment {
     /// Where the `tfdt` value starts.
     offset: usize,
     /// Whether that value is 64-bit (`tfdt` version 1).
     wide: bool,
     /// The decode time of the first sample.
-    ticks: u64,
+    pub(crate) ticks: u64,
     /// The track's timescale.
-    rate: u32,
-    track: u32,
+    pub(crate) rate: u32,
+    pub(crate) track: u32,
     /// The samples' total duration.
     length: u64,
+    /// Where its `trun`, the list of its samples, lies. Empty without one.
+    pub(crate) run: std::ops::Range<usize>,
 }
 
 /// The track fragments of the `moof` at the start of `data`, which ends at
 /// `moof_end`. Only our fixed structure: `mfhd`, then a `traf` per track of
 /// `tfhd`, `tfdt` and `trun`.
-fn moof_tracks(
+pub(crate) fn moof_tracks(
     data: &[u8],
     moof_end: usize,
     audio_rate: Option<u32>,
@@ -696,6 +703,7 @@ fn moof_tracks(
             let mut track = None;
             let mut field = None;
             let mut length = 0u64;
+            let mut run = 0..0;
             let mut children = 0;
             while child < end {
                 children += 1;
@@ -730,6 +738,10 @@ fn moof_tracks(
                         field = Some((child + 12, version != 0, ticks));
                     }
                     b"trun" => {
+                        if !run.is_empty() {
+                            return Err(InvalidFileFragment);
+                        }
+                        run = child..next;
                         // Per sample: duration, size, flags, composition
                         // offset, each if its flag is set; duration first.
                         let flags = u32_at(data, child + 8)? & 0x00ff_ffff;
@@ -781,6 +793,7 @@ fn moof_tracks(
                 rate,
                 track,
                 length,
+                run,
             });
         } else if kind != b"mfhd" {
             return Err(InvalidFileFragment);

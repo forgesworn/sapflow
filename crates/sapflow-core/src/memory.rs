@@ -21,6 +21,15 @@ pub const DEFAULT_FRAGMENT_BYTES: u64 = 512 * 1024 * 1024;
 /// smaller cgroup memory limit requires a reduction (128 MiB).
 pub const DEFAULT_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Most that the sample tables of all unfinished recordings may take together
+/// when no cgroup memory limit asks for less (256 MiB).
+pub const DEFAULT_RECORDING_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The sample tables' share of the memory limit, as its divisor. A finished
+/// index is as long again as its tables while it is made, so together they take
+/// about an eighth at most, beside the fragments' three quarters.
+const RECORDING_INDEX_SHARE: u64 = 16;
+
 /// The largest fragment cap that fits `limit` bytes of memory.
 pub fn max_fragment_bytes(limit: u64) -> u64 {
     limit / FRAGMENT_SHARE.1 * FRAGMENT_SHARE.0
@@ -83,6 +92,14 @@ impl MemoryBudgets {
     /// overflow.
     pub fn total_bytes(self) -> u64 {
         self.fragment_bytes.saturating_add(self.retained_bytes)
+    }
+
+    /// What the sample tables of all unfinished recordings may take together.
+    pub fn recording_index_bytes(self) -> u64 {
+        self.memory_limit
+            .map_or(DEFAULT_RECORDING_INDEX_BYTES, |limit| {
+                (limit / RECORDING_INDEX_SHARE).min(DEFAULT_RECORDING_INDEX_BYTES)
+            })
     }
 
     /// Whether either unset default was reduced to fit the cgroup memory limit.
@@ -333,6 +350,24 @@ mod tests {
             assert_eq!(budgets.total_bytes(), 640 * MIB);
             assert!(!budgets.was_reduced());
             assert!(!budgets.exceeds_safe_share());
+        }
+    }
+
+    #[test]
+    fn recording_tables_take_a_sixteenth_of_a_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        for (limit, tables) in [
+            (None, 256 * MIB),
+            (Some(384 * MIB), 24 * MIB),
+            (Some(1024 * MIB), 64 * MIB),
+            (Some(64 * 1024 * MIB), 256 * MIB),
+        ] {
+            let budgets = resolve_budgets(None, None, limit);
+            assert_eq!(budgets.recording_index_bytes(), tables, "{limit:?}");
+            if let Some(limit) = limit {
+                // The finished indexes are as long again as their tables.
+                assert!(budgets.total_bytes() + 2 * tables <= limit / 8 * 7);
+            }
         }
     }
 

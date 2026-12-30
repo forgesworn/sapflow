@@ -1760,10 +1760,13 @@ async fn a_late_resume_starts_its_file_at_a_keyframe() {
         "the first video packet is a keyframe: {:?}",
         flags.lines().next()
     );
+    // The joined clips each start off the beat, so on FFmpeg's guessed frame
+    // rate two frames can share one time. Decode on the file's own clock.
     let decode = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-v", "error", "-xerror", "-i"])
         .arg(&file)
-        .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+        .args(["-map", "0:v:0", "-map", "0:a:0"])
+        .args(["-enc_time_base:v", "demux", "-f", "null", "-"])
         .output()
         .expect("ffmpeg runs");
     assert!(

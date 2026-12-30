@@ -19,6 +19,7 @@ pub mod mpegts_kit;
 pub mod muxer;
 pub mod playlist;
 pub mod recording_checkpoint;
+pub mod recording_index;
 pub mod recording_programme;
 pub mod recording_programme_checkpoint;
 pub mod recording_timing;
@@ -74,6 +75,9 @@ mod recorded_prefix_tests;
 
 #[cfg(test)]
 mod recording_checkpoint_tests;
+
+#[cfg(test)]
+mod recording_index_tests;
 
 #[cfg(test)]
 mod recording_programme_tests;

@@ -1,9 +1,12 @@
-//! Fragmented MP4 recording per codec epoch. Scoped files include the callback
+//! MP4 recording per codec epoch. Scoped files include the callback
 //! recording identity after their real Unix start second; legacy names remain.
 //!
-//! The file is the init segment followed by every LL-HLS part, which is a
-//! valid fragmented MP4 that plays in a browser `<video>`. Writes happen on
-//! their own task so a slow disk never stalls ingest.
+//! While it is written the file is the init segment followed by every LL-HLS
+//! part, a valid fragmented MP4 whatever stops it. A browser must read all of
+//! one before it can show a picture, so at the end the file is given the
+//! index of an ordinary MP4 ([`sapflow_hls::recording_index`]), in place and
+//! before anyone is told of it. Writes happen on their own task so a slow
+//! disk never stalls ingest.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -12,12 +15,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sapflow_core::memory::DEFAULT_RECORDING_INDEX_BYTES;
 use sapflow_core::recording::{is_recording_name, recording_file, scoped_recording_file};
 use sapflow_core::{RecordingTracks, StreamEvent, StreamPath};
 #[cfg(test)]
 use sapflow_hls::fmp4::init_segment_for_tracks;
 use sapflow_hls::fmp4::{FileTimeBase, MAX_FILE_FRAGMENT_BYTES, rebase_part_for_file_timed};
 use sapflow_hls::muxer::Part;
+use sapflow_hls::recording_index::{IndexRefusal, RecordingIndex, RecordingTail};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -42,11 +47,19 @@ const GLOBAL_RETAINED_PART_BYTES: usize = 512 * 1024 * 1024;
 /// out, and the refused recording marks the next file.
 const PATH_WRITERS: usize = 3;
 const MAX_WRITERS: usize = 1024;
+/// The sample tables of one recording, held in memory until the file ends.
+/// All recordings also share a limit, which follows the memory limit. One that
+/// passes either stays fragmented.
+const INDEX_BYTES: usize = 32 * 1024 * 1024;
+/// What a recording takes of the shared limit at a time.
+const INDEX_STEP: usize = 64 * 1024;
 
 /// Shared by the App, factories and draining writers. These limits count
 /// retained part lengths, not allocations, cache storage or total process RSS.
 pub struct RecordingLimits {
     bytes: Arc<Semaphore>,
+    /// In steps of `INDEX_STEP`.
+    index: Arc<Semaphore>,
     writers: Arc<Semaphore>,
     paths: Mutex<HashMap<String, Weak<PathLimits>>>,
     path_bytes: usize,
@@ -68,6 +81,17 @@ impl RecordingLimits {
             writers,
             PATH_WRITERS,
         )
+    }
+
+    /// `bytes` for the sample tables of all recordings together.
+    pub fn with_index_bytes(mut self, bytes: u64) -> Self {
+        self.index = Self::index_share(bytes);
+        self
+    }
+
+    fn index_share(bytes: u64) -> Arc<Semaphore> {
+        let steps = usize::try_from(bytes / INDEX_STEP as u64).unwrap_or(usize::MAX);
+        Arc::new(Semaphore::new(steps.min(Semaphore::MAX_PERMITS)))
     }
 
     /// Default limits but `path_bytes` for each path's retained parts, for
@@ -141,6 +165,7 @@ impl RecordingLimits {
             // The ceiling remains valid when Semaphore's representable count
             // is smaller, notably for a 512 MiB byte count on 32-bit targets.
             bytes: Arc::new(Semaphore::new(bytes.min(Semaphore::MAX_PERMITS))),
+            index: Self::index_share(DEFAULT_RECORDING_INDEX_BYTES),
             writers: Arc::new(Semaphore::new(writers)),
             paths: Mutex::new(HashMap::new()),
             path_bytes: path_bytes.min(Semaphore::MAX_PERMITS),
@@ -508,6 +533,7 @@ impl WriterPlan {
                 min_free: self.min_free,
                 observation,
                 status,
+                index: self.limits.index.clone(),
                 #[cfg(test)]
                 test_files: test_files.clone(),
             }
@@ -777,11 +803,69 @@ impl Drop for Recorder {
     }
 }
 
+/// One recording's sample tables, counted against what all of them share.
+struct BoundedIndex {
+    tables: RecordingIndex,
+    shared: Arc<Semaphore>,
+    held: Option<OwnedSemaphorePermit>,
+}
+
+impl BoundedIndex {
+    fn new(header_len: usize, audio_rate: Option<u32>, shared: Arc<Semaphore>) -> Self {
+        Self {
+            tables: RecordingIndex::new(header_len, audio_rate, INDEX_BYTES),
+            shared,
+            held: None,
+        }
+    }
+
+    /// Takes in one fragment, as it was written. Past a limit the index is
+    /// given up and the recording goes on.
+    fn add(&mut self, fragment: &[u8]) {
+        self.tables.add(fragment);
+        let needed = self.tables.bytes().div_ceil(INDEX_STEP);
+        let held = self
+            .held
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        if needed > held {
+            let more = u32::try_from(needed - held)
+                .ok()
+                .and_then(|more| self.shared.clone().try_acquire_many_owned(more).ok());
+            match more {
+                None => self.tables.refuse(IndexRefusal::TooLarge),
+                Some(more) => match &mut self.held {
+                    Some(held) => held.merge(more),
+                    None => self.held = Some(more),
+                },
+            }
+        }
+        if self.tables.bytes() == 0 {
+            self.held = None;
+        }
+    }
+
+    /// The index for a file whose final header is `header`.
+    fn finish(self, header: &[u8]) -> Result<HeldIndex, IndexRefusal> {
+        Ok(HeldIndex {
+            tail: self.tables.finish(header)?,
+            _held: self.held,
+        })
+    }
+}
+
+/// An index ready to write, with its share of the limit until it is.
+struct HeldIndex {
+    tail: RecordingTail,
+    _held: Option<OwnedSemaphorePermit>,
+}
+
 async fn write_part(
     file: &mut (impl tokio::io::AsyncWrite + Unpin),
     retained: RetainedPart,
     audio_rate: Option<u32>,
     origin: &mut Option<FileTimeBase>,
+    index: &mut BoundedIndex,
 ) -> std::io::Result<Duration> {
     let (output, end) = rebase_part_for_file_timed(&retained.part.data, audio_rate, origin)
         .map_err(|_| {
@@ -792,6 +876,7 @@ async fn write_part(
         _retained: retained,
     };
     file.write_all(&part.output).await?;
+    index.add(&part.output);
     drop(part);
     // Where its media ends in the file, from its own timestamps: a run
     // that ended with its media may leave its last part's span (set when
@@ -813,24 +898,86 @@ impl Drop for WriteReceipt {
     }
 }
 
-/// Publishes a synced file's completion. With an outbox entry, the body is
-/// decided first, with the sequence the recording reserved: a refused body
-/// owes nothing later, so the entry is removed before anything else; only a
-/// body that will be sent has its outcome written into the entry, before it
-/// is queued.
-#[allow(clippy::too_many_arguments)]
+/// Publishes a synced file's completion, once the file has its index if it
+/// is to have one: from the callback on it never changes. With an outbox
+/// entry, the body is decided first, with the sequence the recording
+/// reserved: a refused body owes nothing later, so the entry is removed
+/// before anything else; only a body that will be sent has its outcome
+/// written into the entry, before the file is indexed and the body queued.
+/// A stop in between is reported from that entry at the next start.
 async fn publish_recording(
-    receipt: &mut WriteReceipt,
-    complete: bool,
-    reason: Option<IncompleteReason>,
+    file: &mut impl RecordingFile,
+    written: Written,
     callbacks: &Callbacks,
     path: &StreamPath,
     file_path: &Path,
-    duration: Duration,
-    recording_tracks: RecordingTracks,
     entry: Option<OutboxEntry>,
-    recording_gaps: Vec<RecordingGap>,
 ) {
+    let Written {
+        mut receipt,
+        complete,
+        reason,
+        duration,
+        tracks,
+        gaps,
+        index,
+    } = written;
+    if let Some(observation) = &receipt.observation {
+        observation.decided(complete);
+    }
+    let reason = reason.map(IncompleteReason::as_str);
+    tracing::info!(
+        file = %file_path.display(),
+        secs = duration.as_secs_f64(),
+        complete,
+        reason,
+        "recording finished"
+    );
+    // Both integrations must distinguish a finalised file from a synced prefix.
+    let event = StreamEvent::RecordSegmentComplete {
+        segment_path: file_path.display().to_string(),
+        duration_secs: duration_ms(duration) as f64 / 1000.0,
+        recording_tracks: tracks,
+    };
+    let completion = match entry {
+        None => Completion::Unstored,
+        Some(mut entry) => match callbacks.recording_body(
+            path,
+            &event,
+            complete,
+            reason,
+            entry.reserved_sequence(),
+            &gaps,
+        ) {
+            None => {
+                entry.remove().await;
+                Completion::Refused
+            }
+            Some(body) => {
+                let durable = entry
+                    .finish(Finished {
+                        complete,
+                        reason: if complete {
+                            None
+                        } else {
+                            reason.map(str::to_owned)
+                        },
+                        duration_ms: duration_ms(duration),
+                        recording_gaps: gaps.clone(),
+                    })
+                    .await;
+                Completion::Stored {
+                    body,
+                    entry: Box::new(entry),
+                    durable,
+                }
+            }
+        },
+    };
+    // The next start measures a file by its fragments if its entry still
+    // says `open`, so unless that is ruled out the file must keep them.
+    let may_index = !matches!(completion, Completion::Stored { durable: false, .. });
+    index_recording(file, index, may_index, file_path).await;
     if let Some(observation) = &receipt.observation {
         if complete {
             observation.finalised();
@@ -839,48 +986,92 @@ async fn publish_recording(
         }
     }
     receipt.completed = true;
-    tracing::info!(
+    match completion {
+        Completion::Unstored => callbacks.send_recording(path, event, complete, reason, &gaps),
+        Completion::Refused => {}
+        Completion::Stored { body, entry, .. } => callbacks.enqueue_recording(path, body, *entry),
+    }
+}
+
+/// How a recording's completion will be sent.
+enum Completion {
+    /// It has no outbox entry.
+    Unstored,
+    /// Not at all: its body was refused.
+    Refused,
+    /// With its entry, whose outcome is `durable` or may still be `open`.
+    Stored {
+        body: bytes::Bytes,
+        entry: Box<OutboxEntry>,
+        durable: bool,
+    },
+}
+
+/// Gives a synced recording its index, or says in the log why it keeps its
+/// fragments. It plays either way.
+async fn index_recording(
+    file: &mut impl RecordingFile,
+    index: Result<HeldIndex, IndexRefusal>,
+    may_index: bool,
+    file_path: &Path,
+) {
+    let refused = match index {
+        Ok(index) if may_index => {
+            match write_index(file, &index.tail).await {
+                Ok(()) => tracing::info!(
+                    file = %file_path.display(),
+                    bytes = index.tail.append.len(),
+                    "recording indexed"
+                ),
+                Err(error) => tracing::error!(
+                    file = %file_path.display(),
+                    %error,
+                    "recording index write failed; a replay may start slowly"
+                ),
+            }
+            return;
+        }
+        Ok(_) => "outbox",
+        Err(refusal) => refusal.as_str(),
+    };
+    tracing::warn!(
         file = %file_path.display(),
-        secs = duration.as_secs_f64(),
-        complete,
-        reason = reason.map(IncompleteReason::as_str),
-        "recording finished"
+        reason = refused,
+        "recording not indexed; its replay starts slowly"
     );
-    // Both integrations must distinguish a finalised file from a synced prefix.
-    let event = StreamEvent::RecordSegmentComplete {
-        segment_path: file_path.display().to_string(),
-        duration_secs: duration_ms(duration) as f64 / 1000.0,
-        recording_tracks,
-    };
-    let reason = reason.map(IncompleteReason::as_str);
-    let Some(mut entry) = entry else {
-        callbacks.send_recording(path, event, complete, reason, &recording_gaps);
-        return;
-    };
-    let Some(body) = callbacks.recording_body(
-        path,
-        &event,
-        complete,
-        reason,
-        entry.reserved_sequence(),
-        &recording_gaps,
-    ) else {
-        entry.remove().await;
-        return;
-    };
-    entry
-        .finish(Finished {
-            complete,
-            reason: if complete {
-                None
-            } else {
-                reason.map(str::to_owned)
-            },
-            duration_ms: duration_ms(duration),
-            recording_gaps,
-        })
-        .await;
-    callbacks.enqueue_recording(path, body, entry);
+}
+
+/// Makes a synced fragmented recording an ordinary MP4, in place. The index
+/// goes after the last fragment in a box that players skip, and is synced;
+/// then one write of 16 bytes over the old header makes it the header and
+/// everything before it media. Stopped anywhere, the file still plays.
+async fn write_index(file: &mut impl RecordingFile, tail: &RecordingTail) -> std::io::Result<()> {
+    if file.seek(std::io::SeekFrom::End(0)).await? != tail.end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "recording is not the length that was written",
+        ));
+    }
+    if let Err(error) = append_index(file, tail).await {
+        // Nothing refers to what was appended.
+        if let Err(error) = file.truncate_recording(tail.end).await {
+            tracing::warn!(%error, "part of an index is left after a recording");
+        }
+        return Err(error);
+    }
+    // From here the file may have either header, and both need all of it.
+    file.write_all(&tail.switch).await?;
+    file.flush().await?;
+    file.sync_recording().await
+}
+
+/// Everything that can fail while the file is still the one that was synced.
+async fn append_index(file: &mut impl RecordingFile, tail: &RecordingTail) -> std::io::Result<()> {
+    file.write_all(&tail.append).await?;
+    file.flush().await?;
+    file.sync_recording().await?;
+    file.seek(std::io::SeekFrom::Start(tail.switch_at)).await?;
+    Ok(())
 }
 
 /// What the writer decided to publish: a synced file.
@@ -891,6 +1082,7 @@ struct Written {
     duration: Duration,
     tracks: RecordingTracks,
     gaps: Vec<RecordingGap>,
+    index: Result<HeldIndex, IndexRefusal>,
 }
 
 pub(crate) fn remember_gap(gaps: &mut Vec<RecordingGap>, mut gap: RecordingGap) {
@@ -946,6 +1138,11 @@ trait RecordingFile: tokio::io::AsyncWrite + tokio::io::AsyncSeek + Unpin + Send
         std::future::ready(Err(std::io::ErrorKind::Unsupported.into()))
     }
     fn sync_recording(&mut self) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
+    /// Cuts the file back to `len` bytes, and syncs it.
+    fn truncate_recording(
+        &mut self,
+        len: u64,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
 }
 impl RecordingFile for tokio::fs::File {
     fn recording_metadata(
@@ -955,6 +1152,10 @@ impl RecordingFile for tokio::fs::File {
     }
     fn sync_recording(&mut self) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
         self.sync_all()
+    }
+    async fn truncate_recording(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len).await?;
+        self.sync_all().await
     }
 }
 
@@ -1034,6 +1235,7 @@ async fn write(
         min_free,
         observation,
         status,
+        index: RecordingLimits::new(1).index,
         test_files: None,
     }
     .run(rx)
@@ -1047,6 +1249,8 @@ struct RecordingWriter {
     min_free: u64,
     observation: Option<RecordingObservation>,
     status: Arc<RecordingStatus>,
+    /// `RecordingLimits::index`.
+    index: Arc<Semaphore>,
     #[cfg(test)]
     test_files: Option<Arc<tests::GatedFiles>>,
 }
@@ -1151,18 +1355,14 @@ impl RecordingWriter {
             // dropping it at the stop deadline, say) leaves the entry for
             // the next start.
             None => discard(entry).await,
-            Some(mut written) => {
+            Some(written) => {
                 publish_recording(
-                    &mut written.receipt,
-                    written.complete,
-                    written.reason,
+                    &mut file,
+                    written,
                     &self.callbacks,
                     &self.path,
                     &file_path,
-                    written.duration,
-                    written.tracks,
                     entry,
-                    written.gaps,
                 )
                 .await
             }
@@ -1199,6 +1399,7 @@ impl RecordingWriter {
         let mut origin = None;
         let mut gaps = Vec::new();
         let mut checkpoints = CheckpointPacing::default();
+        let mut index = BoundedIndex::new(init.len(), tracks.audio_rate(), self.index.clone());
         let mut failed = file.write_all(&init).await.is_err();
         let mut parts = 0u64;
         if failed {
@@ -1221,7 +1422,7 @@ impl RecordingWriter {
                     break;
                 }
                 let cut = p.part.recording_cut;
-                match write_part(file, p, tracks.audio_rate(), &mut origin).await {
+                match write_part(file, p, tracks.audio_rate(), &mut origin, &mut index).await {
                     Ok(end) => {
                         duration = duration.max(end);
                         if parts > 1
@@ -1298,6 +1499,7 @@ impl RecordingWriter {
                 gaps.retain(|gap| gap.at_ms < duration_ms(duration));
                 gaps
             },
+            index: index.finish(&final_init),
         })
     }
 }
@@ -1419,7 +1621,7 @@ pub async fn expire(dir: &Path, max_age: Duration, now: SystemTime) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sapflow_hls::fmp4::rebase_part_for_file;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1656,6 +1858,12 @@ mod tests {
     }
 
     impl RecordingFile for GatedFile {
+        async fn truncate_recording(&mut self, len: u64) -> std::io::Result<()> {
+            let len = usize::try_from(len).expect("test file length");
+            let mut state = self.state.lock().expect("gated file state");
+            state.data.get_mut().truncate(len);
+            Ok(())
+        }
         fn sync_recording(
             &mut self,
         ) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
@@ -1707,17 +1915,18 @@ mod tests {
         )
     }
 
-    fn expected_file(tracks: &Tracks, parts: &[Arc<Part>]) -> Vec<u8> {
+    /// The finished recording of these parts, byte for byte.
+    pub(crate) fn expected_file(tracks: &Tracks, parts: &[Arc<Part>]) -> Vec<u8> {
         let duration = parts
             .iter()
             .fold(Duration::ZERO, |sum, part| sum + part.span);
-        let mut bytes = init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
+        let bytes = init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
             .expect("generated recording init")
             .to_vec();
-        let mut origin = None;
+        let (mut origin, mut fragments) = (None, Vec::new());
         for part in parts {
-            bytes.extend_from_slice(
-                &rebase_part_for_file(
+            fragments.push(
+                rebase_part_for_file(
                     &part.data,
                     tracks.audio().map(|audio| audio.sample_rate),
                     &mut origin,
@@ -1725,7 +1934,72 @@ mod tests {
                 .expect("generated recording part"),
             );
         }
-        bytes
+        indexed(bytes, &fragments, tracks.audio_rate())
+    }
+
+    /// The finished file of a header and its fragments.
+    fn indexed(header: Vec<u8>, fragments: &[bytes::Bytes], audio_rate: Option<u32>) -> Vec<u8> {
+        let mut tables = RecordingIndex::new(header.len(), audio_rate, INDEX_BYTES);
+        let mut file = header.clone();
+        for fragment in fragments {
+            tables.add(fragment);
+            file.extend_from_slice(fragment);
+        }
+        let tail = tables.finish(&header).expect("generated recording index");
+        assert_eq!(tail.end, file.len() as u64);
+        file.extend_from_slice(&tail.append);
+        let at = usize::try_from(tail.switch_at).expect("header offset");
+        file[at..at + tail.switch.len()].copy_from_slice(&tail.switch);
+        file
+    }
+
+    /// An index for `header_len` bytes of header and 48 kHz sound.
+    fn index(header_len: usize) -> BoundedIndex {
+        BoundedIndex::new(header_len, Some(48_000), RecordingLimits::new(1).index)
+    }
+
+    /// The boxes that fill `bytes`: their kinds and what is in them.
+    fn boxes(bytes: &[u8]) -> Vec<(String, &[u8])> {
+        let (mut rest, mut boxes) = (bytes, Vec::new());
+        while !rest.is_empty() {
+            let word = u32::from_be_bytes(rest[..4].try_into().expect("size"));
+            let (header, size) = match word {
+                1 => (
+                    16,
+                    u64::from_be_bytes(rest[8..16].try_into().expect("long size")),
+                ),
+                size => (8, size.into()),
+            };
+            let kind = String::from_utf8_lossy(&rest[4..8]).into_owned();
+            let (whole, next) = rest.split_at(usize::try_from(size).expect("box size"));
+            boxes.push((kind, &whole[header..]));
+            rest = next;
+        }
+        boxes
+    }
+
+    /// The kinds of a file's top-level boxes.
+    pub(crate) fn kinds(file: &[u8]) -> Vec<String> {
+        boxes(file).into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    /// How many samples a finished recording's index lists, over all its
+    /// tracks. Fails unless it is an ordinary MP4.
+    pub(crate) fn indexed_samples(file: &[u8]) -> usize {
+        fn listed(bytes: &[u8]) -> usize {
+            boxes(bytes)
+                .into_iter()
+                .map(|(kind, body)| match kind.as_str() {
+                    "moov" | "trak" | "mdia" | "minf" | "stbl" => listed(body),
+                    "stsz" => {
+                        u32::from_be_bytes(body[8..12].try_into().expect("sample count")) as usize
+                    }
+                    _ => 0,
+                })
+                .sum()
+        }
+        assert_eq!(kinds(file), ["ftyp", "mdat", "moov"], "an ordinary MP4");
+        listed(file)
     }
 
     #[test]
@@ -1744,6 +2018,10 @@ mod tests {
                 RETAINED_PART_BYTES.min(Semaphore::MAX_PERMITS)
             );
         }
+        let limits = RecordingLimits::new(1);
+        assert_eq!(limits.index.available_permits(), 4096);
+        let limits = limits.with_index_bytes(24 * 1024 * 1024);
+        assert_eq!(limits.index.available_permits(), 384);
     }
 
     #[tokio::test]
@@ -2231,6 +2509,7 @@ mod tests {
             min_free: 0,
             observation: observation.clone(),
             status: Arc::new(RecordingStatus::default()),
+            index: limits.index.clone(),
             test_files: None,
         };
         let receipt = WriteReceipt {
@@ -2507,8 +2786,7 @@ mod tests {
                 assert!(parts.len() > 10, "real independently written audio parts");
                 let duration = parts.iter().fold(Duration::ZERO, |d, part| d + part.span);
                 assert!(duration > Duration::from_secs(5));
-                let header = init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-                    .expect("nonempty audio initialization");
+                let finished = expected_file(&tracks, &parts);
                 let mut recorder = Recorder::start(&scratch.0, &scope.key().path, callbacks, 0);
                 recorder.feed(tracks, parts);
                 if incomplete {
@@ -2534,8 +2812,7 @@ mod tests {
                 let bytes = tokio::fs::read(body["segmentPath"].as_str().expect("file path"))
                     .await
                     .expect("synced generated file");
-                assert!(bytes.len() > header.len());
-                assert_eq!(&bytes[..header.len()], header.as_ref());
+                assert!(bytes == finished, "the whole file, with its index");
                 assert_eq!(receiver.len(), 0, "one completion per actual writer");
             }
         }
@@ -2644,14 +2921,15 @@ mod tests {
             assert_eq!(tracks.audio_rate(), Some(48_000));
             assert!(parts.len() > 5);
             let duration = parts.iter().fold(Duration::ZERO, |d, part| d + part.span);
-            let mut expected = tracks.recording_init(duration).expect("Opus init").to_vec();
-            let mut origin = None;
+            let expected = tracks.recording_init(duration).expect("Opus init").to_vec();
+            let (mut origin, mut fragments) = (None, Vec::new());
             for part in &parts {
-                expected.extend_from_slice(
-                    &rebase_part_for_file(&part.data, Some(48_000), &mut origin)
+                fragments.push(
+                    rebase_part_for_file(&part.data, Some(48_000), &mut origin)
                         .expect("own fragment"),
                 );
             }
+            let expected = indexed(expected, &fragments, Some(48_000));
             let mut recorder = Recorder::start(&scratch.0, &scope.key().path, callbacks, 0);
             recorder.feed(tracks, parts);
             drop(recorder);
@@ -2745,11 +3023,7 @@ mod tests {
         let scope = crate::publish_observer::fixture_scope("a", 1, 11, 3);
         let (callbacks, mut receiver) = crate::callback::test_queue(scope.clone(), 4);
         let (tracks, parts) = fixture_parts();
-        let duration = parts
-            .iter()
-            .fold(Duration::ZERO, |duration, part| duration + part.span);
-        let expected_header = init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-            .expect("generated recording header");
+        let expected = expected_file(&tracks, &parts);
         let mut recorder = Recorder::start(&scratch.0, &scope.key().path, callbacks.clone(), 0);
         recorder.feed(tracks, parts);
         assert_ne!(scope.observations.recording_state(), "finalised");
@@ -2786,8 +3060,7 @@ mod tests {
         let bytes = tokio::fs::read(body["segmentPath"].as_str().expect("path"))
             .await
             .expect("read synced file");
-        assert!(bytes.len() > expected_header.len());
-        assert_eq!(&bytes[..expected_header.len()], expected_header.as_ref());
+        assert!(bytes == expected, "the whole file, with its index");
         drop(queued); // Queue consumption alone is not HTTP acknowledgement.
         assert_eq!(scope.observations.callback_state(), "failed");
     }
@@ -2921,7 +3194,7 @@ mod tests {
             let (mut writer, mut reader) = tokio::io::duplex(64);
             let audio_rate = tracks.audio().map(|audio| audio.sample_rate);
             let task = tokio::spawn(async move {
-                write_part(&mut writer, retained, audio_rate, &mut None).await
+                write_part(&mut writer, retained, audio_rate, &mut None, &mut index(0)).await
             });
             let mut first = [0; 1];
             tokio::time::timeout(Duration::from_secs(3), reader.read_exact(&mut first))
@@ -3002,7 +3275,7 @@ mod tests {
             };
             let (mut writer, mut reader) = tokio::io::duplex(64);
             let task = tokio::spawn(async move {
-                write_part(&mut writer, retained, audio_rate, &mut None).await
+                write_part(&mut writer, retained, audio_rate, &mut None, &mut index(0)).await
             });
             let mut first = [0];
             tokio::time::timeout(Duration::from_secs(3), reader.read_exact(&mut first))
@@ -3085,23 +3358,7 @@ mod tests {
             } else {
                 assert_eq!(body["recordingState"], "incomplete");
             }
-            let duration = prefix
-                .iter()
-                .fold(Duration::ZERO, |sum, part| sum + part.span);
-            let mut expected = init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-                .expect("init")
-                .to_vec();
-            let mut origin = None;
-            for part in prefix {
-                expected.extend_from_slice(
-                    &rebase_part_for_file(
-                        &part.data,
-                        tracks.audio().map(|audio| audio.sample_rate),
-                        &mut origin,
-                    )
-                    .expect("accepted part"),
-                );
-            }
+            let expected = expected_file(&tracks, prefix);
             let written = tokio::fs::read(body["segmentPath"].as_str().expect("path"))
                 .await
                 .expect("synced prefix");
@@ -3281,10 +3538,22 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FaultFile {
         data: std::io::Cursor<Vec<u8>>,
+        /// The kind of call that fails; for "hang", syncs never end.
         fault: &'static str,
+        /// How many of those calls succeed first.
+        passes: usize,
         calls: Vec<&'static str>,
+    }
+    impl FaultFile {
+        /// Records a call, and whether it is to fail.
+        fn fails(&mut self, call: &'static str) -> bool {
+            self.calls.push(call);
+            let made = self.calls.iter().filter(|made| **made == call).count();
+            self.fault == call && made > self.passes
+        }
     }
     impl tokio::io::AsyncWrite for FaultFile {
         fn poll_write(
@@ -3293,8 +3562,7 @@ mod tests {
             bytes: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
             let this = self.get_mut();
-            this.calls.push("write");
-            std::task::Poll::Ready(if this.fault == "write" {
+            std::task::Poll::Ready(if this.fails("write") {
                 Err(std::io::Error::other("write fault"))
             } else {
                 std::io::Write::write(&mut this.data, bytes)
@@ -3305,8 +3573,7 @@ mod tests {
             _: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
             let this = self.get_mut();
-            this.calls.push("flush");
-            std::task::Poll::Ready(if this.fault == "flush" {
+            std::task::Poll::Ready(if this.fails("flush") {
                 Err(std::io::Error::other("flush fault"))
             } else {
                 Ok(())
@@ -3325,8 +3592,7 @@ mod tests {
             position: std::io::SeekFrom,
         ) -> std::io::Result<()> {
             let this = self.get_mut();
-            this.calls.push("seek");
-            if this.fault == "seek" {
+            if this.fails("seek") {
                 Err(std::io::Error::other("seek fault"))
             } else {
                 std::io::Seek::seek(&mut this.data, position).map(|_| ())
@@ -3340,15 +3606,20 @@ mod tests {
         }
     }
     impl RecordingFile for FaultFile {
-        fn sync_recording(
-            &mut self,
-        ) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
-            self.calls.push("sync");
-            std::future::ready(if self.fault == "sync" {
-                Err(std::io::Error::other("sync fault"))
-            } else {
-                Ok(())
-            })
+        async fn truncate_recording(&mut self, len: u64) -> std::io::Result<()> {
+            self.calls.push("truncate");
+            let len = usize::try_from(len).expect("test file length");
+            self.data.get_mut().truncate(len);
+            Ok(())
+        }
+        async fn sync_recording(&mut self) -> std::io::Result<()> {
+            if self.fails("sync") {
+                return Err(std::io::Error::other("sync fault"));
+            }
+            if self.fault == "hang" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
         }
     }
 
@@ -3382,7 +3653,7 @@ mod tests {
             let mut file = FaultFile {
                 data: std::io::Cursor::new(Vec::new()),
                 fault,
-                calls: Vec::new(),
+                ..FaultFile::default()
             };
             let gaps = [RecordingGap::bounded(900, Some(200))];
             assert!(
@@ -3437,14 +3708,16 @@ mod tests {
                 let mut file = FaultFile {
                     data: std::io::Cursor::new(Vec::new()),
                     fault: "none",
-                    calls: Vec::new(),
+                    ..FaultFile::default()
                 };
                 file.write_all(&init).await.expect("init write");
+                let mut index = index(init.len());
                 write_part(
                     &mut file,
                     retained,
                     tracks.audio().map(|audio| audio.sample_rate),
                     &mut None,
+                    &mut index,
                 )
                 .await
                 .expect("accepted prefix write");
@@ -3477,27 +3750,33 @@ mod tests {
                     recorder.mark_incomplete(IncompleteReason::MediaLoss);
                     assert!(!status.is_fatal(), "committed input decisions are frozen");
                 }
-                let mut receipt = WriteReceipt {
+                let receipt = WriteReceipt {
                     observation,
                     completed: false,
                 };
                 if let Some(complete) = decision {
                     assert!(!complete, "the synced low-space prefix stays incomplete");
                     publish_recording(
-                        &mut receipt,
-                        complete,
-                        status.reason(),
+                        &mut file,
+                        Written {
+                            receipt,
+                            complete,
+                            reason: status.reason(),
+                            duration: first.span,
+                            tracks: RecordingTracks::AudioVideo,
+                            gaps: vec![],
+                            index: index.finish(&final_init),
+                        },
                         &callbacks,
                         &scope.key().path,
                         Path::new("recording.mp4"),
-                        first.span,
-                        RecordingTracks::AudioVideo,
                         None,
-                        vec![],
                     )
                     .await;
+                    assert_eq!(kinds(&file.data.into_inner()), ["ftyp", "mdat", "moov"]);
+                } else {
+                    drop(receipt);
                 }
-                drop(receipt);
                 if fatal_first {
                     assert_eq!(callback_rx.len(), 0);
                     if scoped {
@@ -3535,7 +3814,7 @@ mod tests {
             let mut file = FaultFile {
                 data: std::io::Cursor::new(b"old-headmedia".to_vec()),
                 fault,
-                calls: Vec::new(),
+                ..FaultFile::default()
             };
             let result = finalise_file(
                 &mut file,
@@ -3703,6 +3982,264 @@ mod tests {
     /// A scoped completion whose body is refused (here its path is not the
     /// scope's) removes its entry before the writer returns, and never
     /// writes it `finished`: nothing is owed for it later.
+    /// A synced fragmented recording, and the index for it.
+    fn synced(file: &mut FaultFile) -> (Vec<u8>, HeldIndex) {
+        let (tracks, parts) = fixture_parts();
+        let duration = parts.iter().map(|part| part.span).sum();
+        let header = tracks.recording_init(duration).expect("recording header");
+        let mut index = index(header.len());
+        let mut data = header.to_vec();
+        let mut origin = None;
+        for part in &parts {
+            let fragment = rebase_part_for_file(&part.data, tracks.audio_rate(), &mut origin)
+                .expect("recording fragment");
+            index.add(&fragment);
+            data.extend_from_slice(&fragment);
+        }
+        file.data = std::io::Cursor::new(data.clone());
+        (data, index.finish(&header).expect("recording index"))
+    }
+
+    #[tokio::test]
+    async fn an_index_that_cannot_be_written_leaves_a_recording_that_plays() {
+        // Until the header is switched, whatever fails gives the old file back.
+        for (fault, passes) in [
+            ("seek", 0),
+            ("write", 0),
+            ("flush", 0),
+            ("sync", 0),
+            ("seek", 1),
+        ] {
+            let mut file = FaultFile {
+                fault,
+                passes,
+                ..FaultFile::default()
+            };
+            let (before, index) = synced(&mut file);
+            write_index(&mut file, &index.tail)
+                .await
+                .expect_err("a faulty disk");
+            assert!(
+                file.data.get_ref() == &before,
+                "{fault} after {passes}: the file as it was"
+            );
+        }
+        // From the switch on either header may be there: both need the index
+        // kept, so nothing is cut off.
+        for (fault, switched) in [("write", false), ("flush", true), ("sync", true)] {
+            let mut file = FaultFile {
+                fault,
+                passes: 1,
+                ..FaultFile::default()
+            };
+            let (mut whole, index) = synced(&mut file);
+            write_index(&mut file, &index.tail)
+                .await
+                .expect_err("a faulty disk");
+            whole.extend_from_slice(&index.tail.append);
+            if switched {
+                let at = usize::try_from(index.tail.switch_at).expect("header offset");
+                whole[at..at + 16].copy_from_slice(&index.tail.switch);
+                assert_eq!(kinds(&whole), ["ftyp", "mdat", "moov"]);
+            } else {
+                assert_eq!(kinds(&whole)[..3], ["ftyp", "moov", "moof"]);
+                assert_eq!(kinds(&whole).last().expect("a box"), "free");
+            }
+            assert!(!file.calls.contains(&"truncate"), "{fault}");
+            assert!(file.data.get_ref() == &whole, "{fault}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_is_not_added_to_a_file_of_another_length() {
+        for longer in [false, true] {
+            let mut file = FaultFile::default();
+            let (mut data, index) = synced(&mut file);
+            if longer {
+                data.push(0);
+            } else {
+                data.pop();
+            }
+            file.data = std::io::Cursor::new(data.clone());
+            let error = write_index(&mut file, &index.tail)
+                .await
+                .expect_err("not the file that was written");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(file.data.get_ref() == &data, "untouched");
+        }
+    }
+
+    /// Starts a recording of the fixture under `callbacks` and waits until
+    /// its outbox entry is there. The fixture comes back with it.
+    async fn recording_with_entry(
+        dir: &Path,
+        outbox: &Outbox,
+        path: &StreamPath,
+        callbacks: Callbacks,
+    ) -> (Recorder, Tracks, Vec<Arc<Part>>) {
+        let (tracks, parts) = fixture_parts();
+        let mut recorder = Recorder::start(dir, path, callbacks, 0);
+        recorder.feed(tracks.clone(), parts.clone());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while outbox.list(10).expect("list").0.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("entry written");
+        (recorder, tracks, parts)
+    }
+
+    #[tokio::test]
+    async fn a_recording_is_indexed_only_once_its_outcome_is_certain_to_be_stored() {
+        // A next start that found the entry still `open` would measure the
+        // file by its fragments.
+        for fault in ["none", "write", "directory"] {
+            let scratch = crate::recording_outbox::tests::Scratch::new("index-order");
+            let outbox = Arc::new(Outbox::open(&scratch.0).expect("outbox"));
+            let scope = crate::publish_observer::fixture_scope("a", 1, 11, 3);
+            let (callbacks, mut queue) = crate::callback::test_queue(scope.clone(), 4);
+            let callbacks = callbacks.with_outbox(outbox.clone());
+            let path = &scope.key().path;
+            let (recorder, tracks, parts) =
+                recording_with_entry(&scratch.0, &outbox, path, callbacks).await;
+            outbox.fail_writes.store(fault == "write", Ordering::SeqCst);
+            outbox
+                .fail_directory_sync
+                .store(fault == "directory", Ordering::SeqCst);
+            drop(recorder);
+            let queued = tokio::time::timeout(Duration::from_secs(3), queue.recv())
+                .await
+                .expect("callback deadline")
+                .expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&queued.body).expect("JSON");
+            assert_eq!(body["recordingState"], "finalised", "{fault}");
+            assert_eq!(scope.observations.recording_state(), "finalised");
+            let file = std::fs::read(body["segmentPath"].as_str().expect("path"))
+                .expect("finished recording");
+            let (names, _) = outbox.list(10).expect("list");
+            let finished = outbox.read(&names[0]).expect("entry").0.finished;
+            if fault == "none" {
+                assert!(finished.is_some());
+                assert!(file == expected_file(&tracks, &parts), "indexed");
+            } else {
+                assert_eq!(finished.is_some(), fault == "directory");
+                assert_eq!(kinds(&file)[..3], ["ftyp", "moov", "moof"], "{fault}");
+                assert_eq!(kinds(&file).last().expect("a box"), "mdat", "{fault}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_indexing_leaves_the_outcome_stored_and_the_file_playable() {
+        let scratch = crate::recording_outbox::tests::Scratch::new("index-stop");
+        let outbox = Arc::new(Outbox::open(&scratch.0).expect("outbox"));
+        let scope = crate::publish_observer::fixture_scope("a", 1, 11, 3);
+        let (callbacks, mut queue) = crate::callback::test_queue(scope.clone(), 4);
+        let callbacks = callbacks.with_outbox(outbox.clone());
+        let (callbacks, observation) = callbacks.for_recording().expect("recording");
+        let observation = observation.expect("scoped");
+        observation.active();
+        observation.finalising();
+        let scoped = callbacks
+            .recovery_identity(observation.id())
+            .expect("a sequence to reserve");
+        let name = format!("live/event-a/100-{}.mp4", observation.id());
+        let entry = OutboxEntry::open(
+            outbox.clone(),
+            Entry::new(name, true, true, Some(48_000), scoped),
+        )
+        .await;
+        let mut file = FaultFile {
+            fault: "hang",
+            ..FaultFile::default()
+        };
+        let (mut whole, index) = synced(&mut file);
+        whole.extend_from_slice(&index.tail.append);
+        let written = Written {
+            receipt: WriteReceipt {
+                observation: Some(observation),
+                completed: false,
+            },
+            complete: true,
+            reason: None,
+            duration: Duration::from_secs(3),
+            tracks: RecordingTracks::AudioVideo,
+            gaps: vec![],
+            index: Ok(index),
+        };
+        let (path, file_path) = (&scope.key().path, Path::new("recording.mp4"));
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            publish_recording(&mut file, written, &callbacks, path, file_path, Some(entry)),
+        )
+        .await
+        .expect_err("the index never reaches the disk");
+        assert_eq!(queue.len(), 0, "nobody is told of a file that may change");
+        assert_ne!(scope.observations.recording_state(), "finalised");
+        assert!(file.data.get_ref() == &whole, "the old header still stands");
+        let (names, _) = outbox.list(10).expect("list");
+        let stored = outbox.read(&names[0]).expect("entry").0;
+        assert!(
+            stored.finished.expect("the outcome").complete,
+            "the next start reports it, without measuring the file"
+        );
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_index_past_the_shared_limit_is_given_up_and_the_recording_goes_on() {
+        let (_, parts) = fixture_parts();
+        let shared = Arc::new(Semaphore::new(1));
+        let mut first = BoundedIndex::new(100, Some(48_000), shared.clone());
+        let mut second = BoundedIndex::new(100, Some(48_000), shared.clone());
+        first.add(&parts[0].data);
+        assert_eq!(shared.available_permits(), 0, "one step is enough");
+        second.add(&parts[0].data);
+        assert_eq!(second.tables.bytes(), 0, "its tables are gone");
+        assert_eq!(
+            second.finish(&[]).err(),
+            Some(IndexRefusal::TooLarge),
+            "and it says why"
+        );
+        assert_eq!(shared.available_permits(), 0, "the first keeps its share");
+        drop(first);
+        assert_eq!(shared.available_permits(), 1);
+
+        // The real writer gives its share back, and does without one.
+        for shares in [1, 0] {
+            let limits = Arc::new(RecordingLimits::new(1));
+            let all = limits.index.available_permits();
+            let taken = u32::try_from(all - shares).expect("limit");
+            let others = limits.index.clone().try_acquire_many_owned(taken);
+            let others = others.expect("the whole limit is free");
+            let scratch = ScopedScratch::new("index-share");
+            let scope = crate::publish_observer::fixture_scope("a", 1, 1, 1);
+            let (callbacks, mut receiver) = crate::callback::test_queue(scope.clone(), 2);
+            let path = &scope.key().path;
+            let mut recorder =
+                RecorderFactory::new(&scratch.0, path, callbacks, 0, limits.clone()).start();
+            let (tracks, parts) = fixture_parts();
+            recorder.feed(tracks.clone(), parts.clone());
+            drop(recorder);
+            let queued = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .expect("callback deadline")
+                .expect("completion");
+            let body: serde_json::Value = serde_json::from_slice(&queued.body).expect("JSON");
+            assert_eq!(body["recordingState"], "finalised");
+            let file = std::fs::read(body["segmentPath"].as_str().expect("path"))
+                .expect("finished recording");
+            if shares == 1 {
+                assert!(file == expected_file(&tracks, &parts), "indexed");
+            } else {
+                assert_eq!(kinds(&file)[..3], ["ftyp", "moov", "moof"]);
+            }
+            drop(others);
+            assert_eq!(limits.index.available_permits(), all);
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_completion_removes_its_entry_before_returning() {
         let scratch = crate::recording_outbox::tests::Scratch::new("refused-body");
@@ -3723,21 +4260,29 @@ mod tests {
         )
         .await;
         assert_eq!(outbox.list(10).expect("list").0.len(), 1);
-        let mut receipt = WriteReceipt {
-            observation: Some(observation),
-            completed: false,
+        let mut file = FaultFile {
+            data: std::io::Cursor::new(Vec::new()),
+            fault: "none",
+            ..FaultFile::default()
         };
         publish_recording(
-            &mut receipt,
-            true,
-            None,
+            &mut file,
+            Written {
+                receipt: WriteReceipt {
+                    observation: Some(observation),
+                    completed: false,
+                },
+                complete: true,
+                reason: None,
+                duration: Duration::from_secs(1),
+                tracks: RecordingTracks::AudioVideo,
+                gaps: vec![],
+                index: Err(IndexRefusal::EmptyTrack),
+            },
             &callbacks,
             &StreamPath::parse("live/event-b").expect("another path"),
             Path::new("recording.mp4"),
-            Duration::from_secs(1),
-            RecordingTracks::AudioVideo,
             Some(entry),
-            vec![],
         )
         .await;
         assert!(queue.try_recv().is_err(), "nothing queued");

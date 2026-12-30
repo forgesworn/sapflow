@@ -71,35 +71,13 @@ fn feed(publication: &mut Publication, wire: &[u8]) {
 }
 
 pub(crate) fn recording_samples(body: &serde_json::Value) -> usize {
-    fn runs(bytes: &[u8]) -> usize {
-        let mut at = 0;
-        let mut count = 0;
-        while at < bytes.len() {
-            assert!(bytes.len() - at >= 8);
-            let length =
-                u32::from_be_bytes(bytes[at..at + 4].try_into().expect("box length")) as usize;
-            assert!(length >= 8 && length <= bytes.len() - at);
-            match &bytes[at + 4..at + 8] {
-                b"moof" | b"traf" => count += runs(&bytes[at + 8..at + length]),
-                b"trun" => {
-                    assert!(length >= 16);
-                    count += u32::from_be_bytes(
-                        bytes[at + 12..at + 16].try_into().expect("sample count"),
-                    ) as usize;
-                }
-                _ => {}
-            }
-            at += length;
-        }
-        count
-    }
-    let bytes = std::fs::read(
+    let file = std::fs::read(
         body["segmentPath"]
             .as_str()
             .expect("private generated path"),
     )
     .expect("actual synced file");
-    runs(&bytes)
+    crate::recorder::tests::indexed_samples(&file)
 }
 
 async fn completion(fixture: &mut Fixture, state: &str) -> serde_json::Value {
@@ -484,24 +462,7 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
     let stream = old.stream.clone();
     old.end();
     let (tracks, parts) = stream.parts_after(None).expect("sealed old epoch");
-    let duration = parts
-        .iter()
-        .fold(Duration::ZERO, |sum, part| sum + part.span);
-    let mut expected =
-        sapflow_hls::fmp4::init_segment_for_tracks(tracks.video(), tracks.audio(), duration)
-            .expect("old initialization")
-            .to_vec();
-    let mut origin = None;
-    for part in parts {
-        expected.extend(
-            sapflow_hls::fmp4::rebase_part_for_file(
-                &part.data,
-                tracks.audio().map(|a| a.sample_rate),
-                &mut origin,
-            )
-            .expect("accepted old fragment"),
-        );
-    }
+    let expected = crate::recorder::tests::expected_file(&tracks, &parts);
     let mut next = fixture.begin();
     let (mut wire, pid) = tables();
     let mut audio = ADTS44.to_vec();
@@ -538,8 +499,8 @@ async fn terminal_codec_change_then_error_cannot_append_new_aac_under_old_file_i
     assert!(!lone.windows(4).any(|name| name == b"avc1"));
     let file =
         std::fs::read(body["segmentPath"].as_str().expect("old file")).expect("synced prefix");
-    assert_eq!(
-        file, expected,
+    assert!(
+        file == expected,
         "do not append changed-ASC bytes to old file"
     );
     assert_eq!(fixture.scope.observations.counts().recordings_finalised, 0);

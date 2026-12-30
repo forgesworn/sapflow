@@ -430,7 +430,7 @@ while encoders connect:
   `segmentDuration`, `segmentPath`, optional `recordingGaps` and, for a
   scoped recording, identity and `eventSequence`.
 - A file whose writer never finished (SIGKILL, OOM kill, crash, power cut,
-  or a stop whose deadline came first) gets `recordingState: "incomplete"`
+  or a stop whose deadline came first) stays a fragmented MP4 and gets `recordingState: "incomplete"`
   with `recordingReason: "server-interrupted"` and, as `segmentDuration`,
   the media of the file's whole fragments. The file is never rewritten,
   truncated or copied: it plays, and v4v can copy it, as it is; a player
@@ -527,6 +527,42 @@ v4v rejects a callback whose path does not match the prepared session.
 - v4v only reads files under `PULSEWIRE_LIVE_RECORDING_DIR` (its mount of the
   same directory, read-only) and copies them into its own store.
 - mediamtx keeps its copy for 7 days (`recordDeleteAfter: 7d`).
+
+sapflow writes fragmented MP4 while a show runs, then normally turns the
+finished file into an ordinary MP4 with one index at its end (`ftyp`, `mdat`,
+`moov`), whether it is reported `finalised` or `incomplete`. A player reads the
+index first, so a replay can start, and be skipped through, without reading the
+rest. Without an index Chrome and WebKit read the whole file before showing a
+picture. The media is
+not copied or altered, and the file does not change again once its callback has
+been sent. A consumer must still accept a fragmented file, which sapflow leaves
+when:
+
+- its writer never finished (see
+  [recordings reported after a restart](#recordings-reported-after-a-restart));
+- the index could not be written, or the recording's outcome could not be
+  stored safely first;
+- the index would take more memory than it is allowed (32 MiB for one
+  recording, and a sixteenth of the memory limit, at most 256 MiB, for all of
+  them), or the file's timestamps cannot be indexed.
+
+The log says `recording indexed`, or why not. A file recorded by an earlier
+sapflow is not converted.
+
+Re-encoding a recording with FFmpeg: give it `-enc_time_base:v demux`, or a
+frame rate of your own. Left to guess the rate, FFmpeg can pick a clock on which
+two frames share one time when some frames came late, and then fails with
+`Non-monotonic DTS`. In tests it did so with an indexed file where the
+fragmented one had passed, if a frame every two seconds was 10 ms late or more;
+steady jitter of up to 8 ms and dropped frames were fine either way.
+
+Sound after lost packets: when packets are lost for good while the encoder stays
+connected, the recording has a hole in it. Every sample keeps its correct time
+in the file, but after a hole in the sound browsers play the rest of it early,
+by about the length of the hole. In tests Chrome did this with fragmented and
+indexed files alike; WebKit kept a fragmented file in time and did it only with
+an indexed one. No fix that works in both is known yet. A dropped connection
+that comes back leaves almost no hole, so it is not affected.
 
 The one-file-per-show description above is historical legacy behaviour, not a
 guarantee of current scoped recording. Current codec epochs can produce separate

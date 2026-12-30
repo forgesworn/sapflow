@@ -34,7 +34,7 @@ have not been rechecked. Since then:
 
 sapflow is a small live media server written in Rust for one job: take a
 publisher over SRT or RTMP, serve it as one Low-Latency HLS
-rendition, record it to fragmented MP4, and send an HTTP callback about its
+rendition, record it to MP4, and send an HTTP callback about its
 health. It was written to replace mediamtx behind the v4v live stage, and it
 is deliberately narrow. mediamtx is a general media router: it ingests RTSP,
 WebRTC, SRT, RTMP, HLS, MPEG-TS, RTP and Media-over-QUIC, serves most of them
@@ -96,7 +96,7 @@ the file at tag v1.21.2.
 | Viewer authentication | ✗ HLS is public by design; the application in front gates access (`docs/v4v-contract.md`). | ✓ Same authentication system covers read (mediamtx.yml). |
 | Credentials in the RTMP key | ✓ `<id>?user=<user>&pass=<pass>` (`crates/sapflow-core/src/lib.rs`). | ✓ The same form is what v4v hands out for mediamtx (`docs/v4v-contract.md`). |
 | SRT encryption | ✓ AES-128 or AES-256 in CTR mode, one server-wide passphrase that every caller must then use, or, with `SAPFLOW_SRT_ENCRYPTION=optional`, that callers may also omit; an encrypting caller is never downgraded (`SAPFLOW_SRT_PASSPHRASE`, `SAPFLOW_SRT_PBKEYLEN`, `docs/own-origin-encryption.md`). Stream ID stays in clear. | ✓ Per-path `srtPublishPassphrase` and `srtReadPassphrase`; mediamtx.yml has no key-length setting. Its library (gosrt) supports 16, 24 and 32 byte keys. |
-| Recording | ✓ One fragmented MP4 file per show, named by start time. Per-path skip list, expiry (`SAPFLOW_RECORD_DELETE_AFTER`, default 7d), refuses to record below 2 GB free by default (`docs/threat-model.md` T10). Off unless `SAPFLOW_RECORDINGS` is set. | ✓ fMP4 or MPEG-TS; `recordSegmentDuration: 1h` splits long shows; `recordDeleteAfter: 1d`; off by default (`record: false`). Plus a playback server (`playback`, :9996) and `alwaysAvailableRecorded` (mediamtx.yml). |
+| Recording | ✓ One MP4 file per show, named by start time: fragmented while it is written, given one index when it finishes. Per-path skip list, expiry (`SAPFLOW_RECORD_DELETE_AFTER`, default 7d), refuses to record below 2 GB free by default (`docs/threat-model.md` T10). Off unless `SAPFLOW_RECORDINGS` is set. | ✓ fMP4 or MPEG-TS; `recordSegmentDuration: 1h` splits long shows; `recordDeleteAfter: 1d`; off by default (`record: false`). Plus a playback server (`playback`, :9996) and `alwaysAvailableRecorded` (mediamtx.yml). |
 | Playback of recordings | ✗ Files only. | ✓ Playback server (README). |
 | Events and hooks | partial. An HTTP POST webhook to one URL with a shared token: `publish`, `unpublish`, `recordSegmentComplete` and a periodic `health` (bitrate, keyframe interval, audio, breaks, dropped packets, players served) (`docs/v4v-contract.md`). Cannot run a command. | partial, different mechanism. Hooks run external commands: `runOnInit`, `runOnDemand`, `runOnAvailable`, `runOnUnavailable`, `runOnOnline`, `runOnOffline`, `runOnRead`, `runOnUnread`, `runOnRecordSegmentCreate`, `runOnRecordSegmentComplete`, `runOnConnect`, `runOnDisconnect` (mediamtx.yml). mediamtx.yml has an HTTP address for authentication but no HTTP event callback. In 1.19.1 the ready and not-ready hooks were `runOnReady` and `runOnNotReady`; 1.21.2 names them `runOnAvailable` and `runOnUnavailable`. |
 | Control API | ✗ The loopback control API exists only to provision scoped SRT publishing sessions. | ✓ `api` (:9997, off by default) (mediamtx.yml). |

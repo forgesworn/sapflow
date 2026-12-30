@@ -280,7 +280,11 @@ Topology describes the stored file's tracks, not decoding, complete-show
 coverage or permission to publish an incomplete recording.
 
 Completion requires successful
-header finalisation, flush and file sync. An interrupted accepted prefix can be
+header finalisation, flush and file sync. The writer then adds the index that
+makes the file an ordinary MP4, and only after that, or after giving it up,
+does the session show the outcome and the callback go: from then on the file
+does not change. A recording that could not be indexed is still complete, and
+stays fragmented. An interrupted accepted prefix can be
 reported incomplete; it must never advertise a complete-show replay. Orientation
 or reconnect can produce multiple files. A finalised epoch file alone does not
 prove that every epoch of the show was aggregated.

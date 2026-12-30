@@ -1,8 +1,8 @@
 //! Bounded aggregate receipts, captured by an immutable connection scope.
 //! No credentials, media, per-show lists or network/file operations live here.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use sapflow_core::publish_session::{ConnectionLease, MAX_JS_INTEGER, SessionKey};
 use sha2::{Digest, Sha256};
@@ -209,7 +209,7 @@ impl CallbackScope {
             id,
             scope: self.clone(),
             phase: Mutex::new(RecordingPhase::NeverStarted),
-            synced: AtomicBool::new(false),
+            decided: OnceLock::new(),
         })))
     }
 }
@@ -228,7 +228,8 @@ struct RecordingProgress {
     id: String,
     scope: Arc<CallbackScope>,
     phase: Mutex<RecordingPhase>,
-    synced: AtomicBool,
+    /// Whether its synced file is complete, once the writer has said.
+    decided: OnceLock<bool>,
 }
 
 impl RecordingProgress {
@@ -293,12 +294,22 @@ impl RecordingObservation {
     pub(crate) fn finalising(&self) {
         self.0.transition(RecordingPhase::Finalising);
     }
+    /// The file is synced and its outcome decided, so its callback can be
+    /// made. The session shows that outcome only with [`finalised`] or
+    /// [`synced_incomplete`], once the file will not change again.
+    ///
+    /// [`finalised`]: Self::finalised
+    /// [`synced_incomplete`]: Self::synced_incomplete
+    pub(crate) fn decided(&self, complete: bool) {
+        // The first decision stands.
+        let _ = self.0.decided.set(complete);
+    }
     pub(crate) fn finalised(&self) {
-        self.0.synced.store(true, Ordering::Release);
+        self.decided(true);
         self.0.transition(RecordingPhase::Finalised);
     }
     pub(crate) fn synced_incomplete(&self) {
-        self.0.synced.store(true, Ordering::Release);
+        self.decided(false);
         self.0.transition(RecordingPhase::Incomplete);
     }
     pub(crate) fn failed(&self) {
@@ -308,9 +319,7 @@ impl RecordingObservation {
         self.0.transition(RecordingPhase::Incomplete);
     }
     pub(crate) fn completion_state(&self) -> Option<&'static str> {
-        if !self.0.synced.load(Ordering::Acquire) {
-            return None;
-        }
+        let complete = *self.0.decided.get()?;
         match *self
             .0
             .phase
@@ -319,7 +328,9 @@ impl RecordingObservation {
         {
             RecordingPhase::Finalised => Some("finalised"),
             RecordingPhase::Incomplete => Some("incomplete"),
-            _ => None,
+            RecordingPhase::Active | RecordingPhase::Finalising if complete => Some("finalised"),
+            RecordingPhase::Active | RecordingPhase::Finalising => Some("incomplete"),
+            RecordingPhase::NeverStarted | RecordingPhase::Failed => None,
         }
     }
 }
@@ -436,6 +447,21 @@ mod tests {
         third.failed();
         assert_eq!(scope.observations.recording_state(), "failed");
         assert_eq!(scope.observations.counts().recordings_active, 0);
+    }
+    #[test]
+    fn a_decided_recording_has_its_callback_state_before_the_session_shows_it() {
+        for (complete, state) in [(true, "finalised"), (false, "incomplete")] {
+            let scope = fixture_scope("a", 1, 1, 1);
+            let recording = scope.recording().expect("recording");
+            recording.active();
+            recording.finalising();
+            assert_eq!(recording.completion_state(), None, "nothing decided");
+            recording.decided(complete);
+            assert_eq!(recording.completion_state(), Some(state));
+            assert_eq!(scope.observations.recording_state(), "finalising");
+            recording.failed();
+            assert_eq!(recording.completion_state(), None, "nor once it failed");
+        }
     }
     #[test]
     fn recording_ids_are_bounded_and_distinct_across_epochs_sessions_and_counters() {
